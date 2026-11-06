@@ -10,3 +10,9 @@ class User(AbstractUser):
     """
 
     handle = models.CharField(max_length=63, unique=True)
+    # Shown on https://<handle>.vpages.site/ . Empty display_name falls back to the handle.
+    display_name = models.CharField(max_length=80, blank=True)
+    bio = models.TextField(blank=True)
+    # Private-bucket key. The picture is public, but the bucket is not: the app serves it.
+    picture_key = models.CharField(max_length=80, blank=True)
+    picture_type = models.CharField(max_length=64, blank=True)

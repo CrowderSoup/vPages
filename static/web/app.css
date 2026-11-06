@@ -55,6 +55,30 @@ button.text { background: transparent; color: var(--accent); border: 0; padding:
 .url input { flex: 1; min-width: 12rem; }
 .hp { position: absolute; left: -10000px; height: 0; overflow: hidden; }
 
+textarea {
+  font: inherit;
+  color: var(--ink);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 0.3rem;
+  padding: 0.35rem 0.6rem;
+  width: 100%;
+  min-height: 7rem;
+  resize: vertical;
+}
+label.stack { flex-direction: column; align-items: stretch; }
+.avatar {
+  width: 6.5rem;
+  height: 6.5rem;
+  object-fit: cover;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: var(--card);
+  display: block;
+}
+.bio { white-space: pre-wrap; }
+.works { padding-left: 1.2rem; }
+
 .project, .waitlist {
   background: var(--card);
   border: 1px solid var(--line);

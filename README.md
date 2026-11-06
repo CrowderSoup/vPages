@@ -7,7 +7,7 @@ The handle comes from their Pocket ID login. Callers never pass it. Each person 
 ## What v1 does
 
 - Landing page: Pocket ID login, and a waitlist (username, email, confirmation link, honeypot, rate limit). The sign-in provider is inferred from the email domain.
-- Dashboard, once you are logged in: copy a project URL, open it, change public/private, share a private project with a Pocket ID email, delete it in two steps. No uploader.
+- Dashboard, once you are logged in: copy a project URL, open it, change public/private, share a private project with a Pocket ID email, delete it in two steps. No uploader. The same page sets the name, bio, and picture for `https://<handle>.vpages.site/`, which lists public projects only.
 - MCP tools on `/mcp`: `publish`, `list`, `set_visibility`, `delete`. `delete` returns a confirm token first.
 - Files are static. A project is replaced wholesale and must include `index.html`. Private projects are served by this app after a host-only cookie on that project path. The dashboard session cookie is never scoped at `.vpages.site`.
 

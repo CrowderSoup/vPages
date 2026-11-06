@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}{{ profile.display_name|default:profile.handle }} · vPages{% endblock %}
+{% block head %}
+  <meta name="description" content="{{ share_text }}">
+  <meta property="og:title" content="{{ profile.display_name|default:profile.handle }}">
+  <meta property="og:description" content="{{ share_text }}">
+  <meta property="og:url" content="{{ profile_url }}">
+  <meta property="og:type" content="profile">
+  {% if profile.picture_key %}
+    <meta property="og:image" content="{{ profile_url }}_picture?v={{ picture_version }}">
+    <meta name="twitter:card" content="summary_large_image">
+  {% else %}
+    <meta name="twitter:card" content="summary">
+  {% endif %}
+{% endblock %}
+{% block content %}
+  <article class="profile">
+    {% if profile.picture_key %}
+      <img class="avatar" src="/_picture?v={{ picture_version }}" alt="">
+    {% endif %}
+    <h1>{{ profile.display_name|default:profile.handle }}</h1>
+    <p class="muted">{{ profile_host }}</p>
+    <p class="url">
+      <input readonly value="{{ profile_url }}" aria-label="Profile URL">
+      <button type="button" data-copy="{{ profile_url }}">Copy</button>
+    </p>
+    {% if profile.bio %}<p class="bio">{{ profile.bio }}</p>{% endif %}
+    <h2>Public projects</h2>
+    {% if not projects %}
+      <p class="muted">Nothing public yet.</p>
+    {% else %}
+      <ul class="works">
+        {% for project in projects %}
+          <li><a href="/{{ project.slug }}/">{{ project.slug }}</a></li>
+        {% endfor %}
+      </ul>
+    {% endif %}
+  </article>
+{% endblock %}

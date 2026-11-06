@@ -1,11 +1,12 @@
 from urllib.parse import urlencode
 
+from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError
 from django.http import Http404, HttpResponse
 from django.shortcuts import redirect, render
-from django.views.decorators.http import require_http_methods, require_POST
+from django.views.decorators.http import require_http_methods, require_POST, require_safe
 
 from apps.pages import services
 from apps.pages.access import (
@@ -21,12 +22,23 @@ from apps.pages.access import (
 from apps.pages.models import Project
 from apps.pages.names import is_label
 from apps.pages.storage import get_store
+from apps.users.models import User
+from apps.users.profile import (
+    PICTURE_MAX_BYTES,
+    picture_version,
+    profile_url,
+    public_projects,
+    share_text,
+    update_profile,
+)
 from apps.waitlist import services as waitlist
 from apps.web.hosts import parent_only, user_only
 
 
-@require_http_methods(["GET"])
+@require_safe
 def home(request):
+    if request.vpages_kind == "user":
+        return profile(request)
     if request.vpages_kind != "parent":
         raise Http404()
     if request.user.is_authenticated:
@@ -49,8 +61,80 @@ def _dashboard(request):
     return render(
         request,
         "web/dashboard.html",
-        {"projects": projects, "confirmed": confirmed, "pending": pending},
+        {
+            "projects": projects,
+            "confirmed": confirmed,
+            "pending": pending,
+            "profile_url": profile_url(request.user.handle),
+            "picture_version": picture_version(request.user),
+        },
     )
+
+
+@require_safe
+def profile(request):
+    """Public page for one handle. The parent session is a different host, so ignore it."""
+    handle = request.vpages_handle or ""
+    if not is_label(handle):
+        raise Http404()
+    owner = User.objects.filter(handle=handle, is_active=True).first()
+    if owner is None:
+        raise Http404()
+    response = render(
+        request,
+        "web/profile.html",
+        {
+            "profile": owner,
+            "projects": public_projects(owner),
+            "profile_url": profile_url(handle),
+            "profile_host": f"{handle}.{settings.PARENT_HOST}",
+            "share_text": share_text(owner),
+            "picture_version": picture_version(owner),
+        },
+    )
+    response["Cache-Control"] = "public, max-age=0, must-revalidate"
+    response["X-Content-Type-Options"] = "nosniff"
+    response["Referrer-Policy"] = "same-origin"
+    return response
+
+
+@user_only
+@require_http_methods(["GET", "HEAD"])
+def profile_picture(request):
+    handle = request.vpages_handle or ""
+    owner = User.objects.filter(handle=handle, is_active=True).exclude(picture_key="").first()
+    if owner is None:
+        raise Http404()
+    body = get_store().get(owner.picture_key)
+    response = HttpResponse(body, content_type=owner.picture_type or "application/octet-stream")
+    response["X-Content-Type-Options"] = "nosniff"
+    response["Content-Security-Policy"] = "default-src 'none'"
+    response["Cache-Control"] = "public, max-age=60"
+    response["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+@parent_only
+@login_required
+@require_POST
+def profile_save(request):
+    upload = request.FILES.get("picture")
+    if upload is not None and upload.size > PICTURE_MAX_BYTES:
+        messages.error(request, "That picture is over 2 MB.")
+        return redirect("home")
+    try:
+        update_profile(
+            request.user,
+            display_name=request.POST.get("display_name", ""),
+            bio=request.POST.get("bio", ""),
+            picture=upload.read() if upload is not None and upload.size else None,
+            remove_picture=request.POST.get("remove_picture") == "on",
+        )
+    except ValidationError as exc:
+        messages.error(request, exc.messages[0])
+    else:
+        messages.success(request, "Profile saved.")
+    return redirect("home")
 
 
 @parent_only
