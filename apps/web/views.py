@@ -2,6 +2,7 @@ from urllib.parse import urlencode
 
 from django.conf import settings
 from django.contrib import messages
+from oauth2_provider.models import RefreshToken
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import RequestDataTooBig, ValidationError
 from django.http import Http404, HttpResponse, JsonResponse
@@ -66,6 +67,10 @@ def _dashboard(request):
             "projects": projects,
             "profile_url": profile_url(request.user.handle),
             "picture_version": picture_version(request.user),
+            "mcp_url": settings.MCP_RESOURCE_URL,
+            "claude_connected": RefreshToken.objects.filter(
+                user=request.user, revoked__isnull=True
+            ).exists(),
         },
     )
 

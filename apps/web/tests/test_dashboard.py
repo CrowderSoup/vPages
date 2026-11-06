@@ -37,6 +37,32 @@ def test_dashboard_lists_only_your_projects_and_deletes_in_two_steps(alice):
     assert not alice.projects.exists()
 
 
+def test_dashboard_shows_how_to_connect_claude(alice):
+    client = Client()
+    client.force_login(alice)
+    body = client.get("/").content.decode()
+    assert "http://testserver/mcp" in body
+    assert "Register automatically" in body
+    assert "https://claude.ai/customize/connectors" in body
+    assert "Add the connector above" in body
+    assert "<details open>" in body
+
+    from oauth2_provider.models import get_application_model
+    from oauth2_provider.models import RefreshToken
+
+    app = get_application_model().objects.create(
+        name="Claude",
+        client_type="public",
+        authorization_grant_type="authorization-code",
+        redirect_uris="https://claude.ai/api/mcp/auth_callback",
+    )
+    RefreshToken.objects.create(user=alice, token="refresh-token", application=app)
+    connected = client.get("/").content.decode()
+    assert "Claude has signed in as you" in connected
+    assert "<details open>" not in connected
+    assert "http://testserver/mcp" in connected
+
+
 def test_profile_editor_is_its_own_page(alice):
     client = Client()
     client.force_login(alice)

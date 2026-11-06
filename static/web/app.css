@@ -261,6 +261,11 @@ form.inline input[type="email"] { width: 16rem; max-width: 100%; }
   font-size: 0.86rem;
 }
 
+.connect ol { margin: 0.5rem 0 0.2rem; padding-left: 1.25rem; }
+.connect li { margin: 0.4rem 0; }
+.connect summary { cursor: pointer; color: var(--accent); }
+.connect .hint { display: block; margin-top: 0.7rem; }
+
 .empty {
   border: 1px dashed var(--line);
   border-radius: 0.8rem;

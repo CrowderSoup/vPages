@@ -6,6 +6,31 @@
   <h1>Your pages</h1>
   <p class="lede">Publishing happens from Claude. This page is your links and who can see a project.</p>
 
+  <section class="panel connect" id="connect">
+    <h2>Connect Claude</h2>
+    {% if claude_connected %}
+      <p class="muted">Claude has signed in as you. Ask it to publish from a chat, with this connector turned on.</p>
+    {% else %}
+      <p>Add vPages in Claude once. Then ask it to publish a project. There is no uploader here.</p>
+    {% endif %}
+    <div class="linkrow">
+      <code>{{ mcp_url }}</code>
+      <button class="ghost" type="button" data-copy="{{ mcp_url }}">Copy</button>
+    </div>
+    <details {% if not claude_connected %}open{% endif %}>
+      <summary>How to add it</summary>
+      <ol>
+        <li>In Claude, open <a href="https://claude.ai/customize/connectors" target="_blank" rel="noopener">Customize, then Connectors</a>.</li>
+        <li>Choose <strong>Add custom connector</strong>. If the menu says Custom, pick <strong>Web</strong>.</li>
+        <li>Name it vPages and paste the address above.</li>
+        <li>Choose to sign in. For the OAuth client, choose <strong>Register automatically</strong>. Leave the client fields blank. Claude's published identity does not work here.</li>
+        <li>When vPages asks, choose <strong>Connect</strong>. That signs Claude in as {{ request.user.handle }}.</li>
+        <li>In a chat, open <strong>+</strong>, then <strong>Connectors</strong>, and turn vPages on.</li>
+      </ol>
+      <p class="hint">On a Team or Enterprise plan, an owner adds the connector first. You still sign in with your own account.</p>
+    </details>
+  </section>
+
   <section class="panel identity">
     <div class="identity-top">
       {% if request.user.picture_key %}
@@ -28,7 +53,7 @@
 
   <h2 class="section">Projects</h2>
   {% if not projects %}
-    <p class="empty">Nothing published yet. Tell Claude to publish a project to vPages.</p>
+    <p class="empty">Nothing published yet. Add the connector above, then ask Claude to publish a project.</p>
   {% endif %}
   {% for row in projects %}
     <article class="project">
