@@ -163,6 +163,44 @@ def test_discovery_advertises_the_code_grant_only(db):
     assert "none" in data["token_endpoint_auth_methods_supported"]
 
 
+class _Discovery:
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return {
+            "authorization_endpoint": "https://id.example.test/authorize",
+            "token_endpoint": "https://id.example.test/token",
+            "userinfo_endpoint": "https://id.example.test/userinfo",
+            "jwks_uri": "https://id.example.test/jwks",
+            "issuer": "https://id.example.test",
+        }
+
+
+def test_login_post_redirects_to_pocket_id(db, monkeypatch):
+    def fake_get(self, url, *args, **kwargs):
+        assert url == "https://id.example.test/.well-known/openid-configuration"
+        return _Discovery()
+
+    monkeypatch.setattr("requests.Session.get", fake_get)
+    client = Client()
+    landing = client.get("/")
+    assert b'method="post"' in landing.content
+    started = client.post("/accounts/oidc/pocketid/login/")
+    assert started.status_code == 302
+    location = started["Location"]
+    assert location.startswith("https://id.example.test/authorize?")
+    assert "redirect_uri=" in location
+    assert "code_challenge=" in location
+
+    page = client.get("/accounts/oidc/pocketid/login/")
+    body = page.content.decode()
+    assert "web/app.css" in body
+    assert "Continue" in body
+    assert "Menu:" not in body
+    assert "form-action 'self' https://id.example.test" in page["Content-Security-Policy"]
+
+
 def test_login_next_stays_on_the_parent_host():
     assert safe_redirect("/o/authorize/?redirect_uri=https://claude.ai/api/mcp/auth_callback")
     assert safe_redirect("/_profile")
@@ -177,6 +215,7 @@ def test_login_next_stays_on_the_parent_host():
     assert stolen.status_code == 200
     assert b"alice.testserver" not in stolen.content
     home = client.get("/login/", {"next": "/_profile"})
+    assert b'action="/accounts/oidc/pocketid/login/?next=%2F_profile"' in home.content
     assert b"next=%2F_profile" in home.content
 
 

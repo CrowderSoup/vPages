@@ -15,6 +15,7 @@ def test_logged_out_landing_has_login_and_waitlist(db):
     body = response.content.decode()
     assert response.status_code == 200
     assert "Log in with Pocket ID" in body
+    assert 'action="/accounts/oidc/pocketid/login/"' in body
     assert "Join the waitlist" in body
     assert 'name="company"' in body
 

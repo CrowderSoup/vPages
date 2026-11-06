@@ -5,14 +5,36 @@ from urllib.parse import urlparse
 from django.conf import settings
 
 
+def _idp_origin() -> str:
+    """Origin of Pocket ID, or empty when it is not configured.
+
+    Login posts to this site and the response redirects to Pocket ID. Browsers
+    apply form-action to that redirect, so the IdP origin has to be listed or
+    the redirect is dropped and the page just reloads.
+    """
+    parts = urlparse(getattr(settings, "POCKET_ID_URL", "") or "")
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        return ""
+    host = parts.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    return f"{parts.scheme}://{host}"
+
+
 def _parent_csp() -> str:
     scheme = urlparse(settings.PUBLIC_URL).scheme or "https"
     host = settings.PARENT_HOST
+    form_action = "form-action 'self'"
+    origin = _idp_origin()
+    if origin:
+        form_action = f"{form_action} {origin}"
     return (
         "default-src 'self'; "
         f"img-src 'self' {scheme}://*.{host}; "
         "script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; "
-        "base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
+        f"base-uri 'self'; {form_action}; frame-ancestors 'none'; object-src 'none'"
     )
 
 

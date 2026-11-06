@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Log in · vPages{% endblock %}
+{% block content %}
+  <section class="narrow">
+    {% if process == "connect" %}
+      <h1>Connect {{ provider.name }}</h1>
+      <p class="lede">This adds {{ provider.name }} to the account you are using.</p>
+    {% else %}
+      <h1>Log in</h1>
+      <p class="lede">Continue to {{ provider.name }} to sign in.</p>
+    {% endif %}
+    <form method="post">
+      {% csrf_token %}
+      <button type="submit">Continue</button>
+    </form>
+  </section>
+{% endblock %}

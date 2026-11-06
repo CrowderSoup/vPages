@@ -30,7 +30,7 @@ Pocket ID has to be configured (`POCKET_ID_URL`, client id, secret) before login
 
 Claude registers its own OAuth client. The only redirect URIs accepted are `https://claude.ai/api/mcp/auth_callback`, `https://claude.com/api/mcp/auth_callback`, and a loopback `http://127.0.0.1:<port>/callback`, `http://localhost:<port>/callback`, or `http://[::1]:<port>/callback` for Claude Code. An access token has to name this server as its audience. The HTML form for creating OAuth clients by hand is off. Django admin requires both staff and a handle in `ADMIN_HANDLES`.
 
-Sign-in redirects stay on the parent host. Login, OAuth, and admin routes do not run on a user subdomain. The dashboard session cookie is host-only and uses the `__Host-` prefix, so a published page cannot plant it. Projects under one handle share an origin, so a public page on that host is sent the viewer cookie for a sibling private path.
+Sign-in redirects stay on the parent host. A login form posts on this site and the response redirects to Pocket ID, so parent pages list that origin in `form-action`. Login, OAuth, and admin routes do not run on a user subdomain. The dashboard session cookie is host-only and uses the `__Host-` prefix, so a published page cannot plant it. Projects under one handle share an origin, so a public page on that host is sent the viewer cookie for a sibling private path.
 
 ## Not done yet
 

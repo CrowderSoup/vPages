@@ -12,7 +12,10 @@
       <h2>Log in</h2>
       <p>Accounts are Pocket ID for now. After you sign in, the dashboard shows how to connect Claude.</p>
       {% if pocket_id_configured %}
-        <p><a class="button" href="{% url 'login' %}">Log in with Pocket ID</a></p>
+        <form method="post" action="{% url 'openid_connect_login' provider_id='pocketid' %}">
+          {% csrf_token %}
+          <button type="submit">Log in with Pocket ID</button>
+        </form>
       {% else %}
         <p class="muted">Pocket ID is not configured on this server yet.</p>
       {% endif %}
