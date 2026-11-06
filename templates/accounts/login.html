@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}Log in · vPages{% endblock %}
+{% block content %}
+  <h1>Log in</h1>
+  {% if pocket_id_configured %}
+    <p><a class="button" href="{{ start_url }}">Continue with Pocket ID</a></p>
+  {% else %}
+    <p class="error">Pocket ID is not configured on this server.</p>
+  {% endif %}
+{% endblock %}

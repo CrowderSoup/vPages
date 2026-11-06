@@ -1,0 +1,29 @@
+# vPages
+
+A static site host with an MCP server. Someone tells Claude "publish this to vPages" and gets `https://<handle>.vpages.site/<project>/`.
+
+The handle comes from their Pocket ID login. Callers never pass it. Each person has their own subdomain so one person's pages cannot read another's. The landing page and the dashboard stay on `vpages.site`.
+
+## What v1 does
+
+- Landing page: Pocket ID login, and a waitlist (username, email, confirmation link, honeypot, rate limit). The sign-in provider is inferred from the email domain.
+- Dashboard, once you are logged in: copy a project URL, open it, change public/private, share a private project with a Pocket ID email, delete it in two steps. No uploader.
+- MCP tools on `/mcp`: `publish`, `list`, `set_visibility`, `delete`. `delete` returns a confirm token first.
+- Files are static. A project is replaced wholesale and must include `index.html`. Private projects are served by this app after a host-only cookie on that project path. The dashboard session cookie is never scoped at `.vpages.site`.
+
+## Run
+
+```sh
+uv sync
+cp .env.example .env
+uv run python manage.py migrate
+uv run uvicorn config.asgi:application --reload
+```
+
+Tests: `uv run pytest`.
+
+Pocket ID has to be configured (`POCKET_ID_URL`, client id, secret) before login works. The waitlist email uses the Resend SMTP settings in `.env`. With the console backend, the confirmation link is printed instead of sent.
+
+## Not done yet
+
+Deploy with `kamal deploy` from a checkout that has `.kamal/secrets`. The wildcard certificate is not issued by Kamal. `SSL_CERTIFICATE_PEM` and `SSL_PRIVATE_KEY_PEM` are a DNS-01 certificate for `vpages.site` and `*.vpages.site`. Renew it before it expires and deploy again. The app serves files itself so a private project can be gated. A public CDN in front is a later choice.

@@ -1,0 +1,110 @@
+"""Private-project viewing.
+
+The dashboard session stays on the parent host. A published page must not
+be able to call it. Viewing a private project sets a separate HttpOnly
+cookie on the user host, scoped to that project's path, so a sibling
+project on the same origin does not receive it.
+"""
+
+from __future__ import annotations
+
+from django.conf import settings
+from django.core import signing
+from django.urls import reverse
+
+from .services import project_url
+
+VIEWER_COOKIE = "vpages_view"
+VIEWER_SALT = "vpages.view"
+VIEWER_MAX_AGE = 12 * 60 * 60
+HANDOFF_SALT = "vpages.handoff"
+HANDOFF_MAX_AGE = 60
+
+
+def safe_next(slug: str, next_path: str) -> str:
+    prefix = f"/{slug}/"
+    if not isinstance(next_path, str) or not next_path.startswith(prefix):
+        return prefix
+    if "\\" in next_path or "//" in next_path or any(part == ".." for part in next_path.split("/")):
+        return prefix
+    return next_path
+
+
+def make_handoff(user, handle: str, slug: str, next_path: str) -> str:
+    return signing.dumps(
+        {"u": user.pk, "h": handle, "s": slug, "n": safe_next(slug, next_path)},
+        salt=HANDOFF_SALT,
+    )
+
+
+def read_handoff(token: str, handle: str) -> dict | None:
+    try:
+        data = signing.loads(token, salt=HANDOFF_SALT, max_age=HANDOFF_MAX_AGE)
+    except signing.BadSignature:
+        return None
+    if data.get("h") != handle:
+        return None
+    return data
+
+
+def viewer_cookie_value(user, handle: str, slug: str) -> str:
+    return signing.dumps({"u": user.pk, "h": handle, "s": slug}, salt=VIEWER_SALT)
+
+
+def read_viewer_cookie(request, handle: str, slug: str):
+    raw = request.COOKIES.get(VIEWER_COOKIE)
+    if not raw:
+        return None
+    try:
+        data = signing.loads(raw, salt=VIEWER_SALT, max_age=VIEWER_MAX_AGE)
+    except signing.BadSignature:
+        return None
+    if data.get("h") != handle or data.get("s") != slug:
+        return None
+    from django.contrib.auth import get_user_model
+
+    return get_user_model().objects.filter(pk=data.get("u"), is_active=True).first()
+
+
+def set_viewer_cookie(response, user, handle: str, slug: str) -> None:
+    response.set_cookie(
+        VIEWER_COOKIE,
+        viewer_cookie_value(user, handle, slug),
+        max_age=VIEWER_MAX_AGE,
+        httponly=True,
+        secure=not settings.DEBUG,
+        samesite="Lax",
+        path=f"/{slug}/",
+    )
+
+
+def parent_view_url(handle: str, slug: str, next_path: str) -> str:
+    from urllib.parse import urlencode
+
+    query = urlencode({"handle": handle, "slug": slug, "next": safe_next(slug, next_path)})
+    return f"{settings.PUBLIC_URL}{reverse('auth-view')}?{query}"
+
+
+def accept_url(handle: str, token: str, next_path: str) -> str:
+    from urllib.parse import urlencode, urlparse
+
+    scheme = urlparse(settings.PUBLIC_URL).scheme or "https"
+    query = urlencode({"token": token, "next": next_path})
+    return f"{scheme}://{handle}.{settings.PARENT_HOST}{reverse('auth-accept')}?{query}"
+
+
+def can_view(user, project) -> bool:
+    if user is None or not user.is_active:
+        return False
+    if user.pk == project.owner_id:
+        return True
+    if project.visibility != "private":
+        return True
+    email = (user.email or "").strip().lower()
+    if not email:
+        return False
+    return project.grants.filter(email=email).exists()
+
+
+def project_link(project) -> str:
+    return project_url(project.owner.handle, project.slug)

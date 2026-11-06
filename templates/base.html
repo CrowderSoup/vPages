@@ -1,0 +1,26 @@
+{% load static %}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}vPages{% endblock %}</title>
+  <link rel="stylesheet" href="{% static 'web/app.css' %}">
+</head>
+<body>
+  <header class="top">
+    <a class="mark" href="/">vPages</a>
+    {% if user.is_authenticated and request.vpages_kind == "parent" %}
+      <form method="post" action="{% url 'logout' %}">{% csrf_token %}<button class="text" type="submit">Log out</button></form>
+    {% endif %}
+  </header>
+  <main>
+    {% if messages %}
+      <ul class="messages">
+        {% for message in messages %}<li class="{{ message.tags }}">{{ message }}</li>{% endfor %}
+      </ul>
+    {% endif %}
+    {% block content %}{% endblock %}
+  </main>
+  <script src="{% static 'web/app.js' %}"></script>
+</body>
+</html>

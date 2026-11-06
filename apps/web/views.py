@@ -1,0 +1,271 @@
+from urllib.parse import urlencode
+
+from django.contrib import messages
+from django.contrib.auth.decorators import login_required
+from django.core.exceptions import ValidationError
+from django.http import Http404, HttpResponse
+from django.shortcuts import redirect, render
+from django.views.decorators.http import require_http_methods, require_POST
+
+from apps.pages import services
+from apps.pages.access import (
+    accept_url,
+    can_view,
+    make_handoff,
+    parent_view_url,
+    read_handoff,
+    read_viewer_cookie,
+    safe_next,
+    set_viewer_cookie,
+)
+from apps.pages.models import Project
+from apps.pages.names import is_label
+from apps.pages.storage import get_store
+from apps.waitlist import services as waitlist
+from apps.web.hosts import parent_only, user_only
+
+
+@require_http_methods(["GET"])
+def home(request):
+    if request.vpages_kind != "parent":
+        raise Http404()
+    if request.user.is_authenticated:
+        return _dashboard(request)
+    return render(request, "web/landing.html")
+
+
+def _dashboard(request):
+    projects = []
+    for project in Project.objects.filter(owner=request.user).prefetch_related("files", "grants"):
+        projects.append(
+            {
+                "project": project,
+                "url": services.project_url(request.user.handle, project.slug),
+                "bytes": sum(f.size for f in project.files.all()),
+                "allowlist": [g.email for g in project.grants.all()],
+            }
+        )
+    confirmed, pending = waitlist.review_rows()
+    return render(
+        request,
+        "web/dashboard.html",
+        {"projects": projects, "confirmed": confirmed, "pending": pending},
+    )
+
+
+@parent_only
+@require_http_methods(["POST"])
+def waitlist_join(request):
+    if request.POST.get("company"):
+        waitlist.rate_limited(waitlist.client_ip(request), "")
+        return render(request, "web/waitlist_done.html", {"status": "joined"})
+    try:
+        status = waitlist.join(
+            waitlist.client_ip(request),
+            request.POST.get("username", ""),
+            request.POST.get("email", ""),
+        )
+    except ValidationError as exc:
+        return render(
+            request,
+            "web/landing.html",
+            {"error": exc.messages[0], "username": request.POST.get("username", ""), "email": request.POST.get("email", "")},
+            status=400,
+        )
+    return render(request, "web/waitlist_done.html", {"status": status})
+
+
+@parent_only
+@require_http_methods(["GET"])
+def waitlist_confirm(request, token):
+    try:
+        entry = waitlist.confirm(token)
+    except ValidationError as exc:
+        return render(request, "web/waitlist_done.html", {"status": "error", "error": exc.messages[0]}, status=400)
+    return render(request, "web/waitlist_done.html", {"status": "confirmed", "entry": entry})
+
+
+@parent_only
+@login_required
+@require_http_methods(["GET"])
+def auth_view(request):
+    handle = request.GET.get("handle", "")
+    slug = request.GET.get("slug", "")
+    next_path = safe_next(slug, request.GET.get("next", ""))
+    if not is_label(handle):
+        raise Http404()
+    try:
+        project = Project.objects.prefetch_related("grants").get(owner__handle=handle, slug=slug)
+    except Project.DoesNotExist:
+        raise Http404() from None
+    if project.visibility != Project.PRIVATE or not can_view(request.user, project):
+        raise Http404()
+    token = make_handoff(request.user, handle, slug, next_path)
+    return redirect(accept_url(handle, token, next_path))
+
+
+@user_only
+@require_http_methods(["GET"])
+def auth_accept(request):
+    data = read_handoff(request.GET.get("token", ""), request.vpages_handle)
+    if data is None:
+        raise Http404()
+    from django.contrib.auth import get_user_model
+
+    user = get_user_model().objects.filter(pk=data.get("u"), is_active=True).first()
+    if user is None:
+        raise Http404()
+    next_path = safe_next(data["s"], data.get("n") or "")
+    response = redirect(next_path)
+    set_viewer_cookie(response, user, data["h"], data["s"])
+    return response
+
+
+@parent_only
+@login_required
+@require_POST
+def visibility(request, slug):
+    try:
+        services.set_visibility(
+            request.user,
+            slug,
+            request.POST.get("visibility", ""),
+            None if "allowlist" in request.POST else _current_allowlist(request.user, slug),
+        )
+    except ValidationError as exc:
+        messages.error(request, exc.messages[0])
+    else:
+        messages.success(request, "Visibility updated.")
+    return redirect("home")
+
+
+def _current_allowlist(user, slug: str) -> list[str]:
+    try:
+        project = services.get_owned(user, slug)
+    except ValidationError:
+        return []
+    return [g.email for g in project.grants.all()]
+
+
+@parent_only
+@login_required
+@require_POST
+def share(request, slug):
+    try:
+        project = services.get_owned(request.user, slug)
+        if project.visibility != Project.PRIVATE:
+            raise ValidationError("Sharing is for private projects. Make it private first.")
+        services.add_grant(request.user, slug, request.POST.get("email", ""))
+    except ValidationError as exc:
+        messages.error(request, exc.messages[0])
+    else:
+        messages.success(request, "Shared.")
+    return redirect("home")
+
+
+@parent_only
+@login_required
+@require_POST
+def unshare(request, slug):
+    try:
+        services.remove_grant(request.user, slug, request.POST.get("email", ""))
+    except ValidationError as exc:
+        messages.error(request, exc.messages[0])
+    else:
+        messages.success(request, "Removed.")
+    return redirect("home")
+
+
+@parent_only
+@login_required
+@require_http_methods(["GET", "POST"])
+def delete_project(request, slug):
+    try:
+        project = services.get_owned(request.user, slug)
+    except ValidationError:
+        raise Http404() from None
+    if request.method == "GET":
+        return render(
+            request,
+            "web/delete.html",
+            {"project": project, "token": services.make_delete_token(request.user, project.slug)},
+        )
+    try:
+        services.delete_project(request.user, slug, request.POST.get("confirm_token", ""))
+    except ValidationError as exc:
+        messages.error(request, exc.messages[0])
+        return redirect("project-delete", slug=slug)
+    messages.success(request, f"Deleted {project.slug}.")
+    return redirect("home")
+
+
+@require_http_methods(["GET", "HEAD"])
+def serve(request, path):
+    """Published files. The parent host never reaches here with a real page."""
+    if request.vpages_kind != "user":
+        raise Http404()
+    handle = request.vpages_handle
+    if not is_label(handle):
+        raise Http404()
+    slug, relative, ended_slash = _split(path)
+    if slug is None:
+        raise Http404()
+    try:
+        project = Project.objects.prefetch_related("files", "grants").get(owner__handle=handle, slug=slug)
+    except Project.DoesNotExist:
+        raise Http404() from None
+
+    file_path, redirect_to = _locate(project, slug, relative, ended_slash)
+    if redirect_to:
+        return redirect(redirect_to)
+    if project.visibility == Project.PRIVATE:
+        viewer = read_viewer_cookie(request, handle, slug)
+        # The parent session is a different origin. Ignore request.user here
+        # even if a confused client sends that cookie along.
+        if viewer is None:
+            return redirect(parent_view_url(handle, slug, f"/{slug}/{relative}" if relative else f"/{slug}/"))
+        if not can_view(viewer, project):
+            raise Http404()
+    stored = project.files.get(path=file_path)
+    body = get_store().get(stored.storage_key)
+    response = HttpResponse(body, content_type=stored.content_type)
+    response["X-Content-Type-Options"] = "nosniff"
+    response["Referrer-Policy"] = "same-origin"
+    if project.visibility == Project.PRIVATE:
+        response["Cache-Control"] = "private, no-store"
+    else:
+        response["Cache-Control"] = "public, max-age=60"
+    if stored.content_type == "application/octet-stream":
+        response["Content-Disposition"] = "attachment"
+    return response
+
+
+def _split(raw: str) -> tuple[str | None, str, bool]:
+    if not raw or "\\" in raw or "\x00" in raw:
+        return None, "", False
+    ended = raw.endswith("/")
+    parts = [part for part in raw.split("/") if part != ""]
+    if not parts or any(part in (".", "..") for part in parts):
+        return None, "", False
+    slug, rest = parts[0], parts[1:]
+    if not is_label(slug):
+        return None, "", False
+    return slug, "/".join(rest), ended
+
+
+def _locate(project, slug: str, relative: str, ended_slash: bool) -> tuple[str | None, str | None]:
+    files = {item.path for item in project.files.all()}
+    if not relative:
+        if not ended_slash:
+            return None, f"/{slug}/"
+        if "index.html" not in files:
+            raise Http404()
+        return "index.html", None
+    if relative in files and not ended_slash:
+        return relative, None
+    index = f"{relative}/index.html"
+    if index in files:
+        if not ended_slash:
+            return None, f"/{slug}/{relative}/"
+        return index, None
+    raise Http404()

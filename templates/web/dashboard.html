@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block title %}Your projects · vPages{% endblock %}
+{% block content %}
+  <h1>Your projects</h1>
+  <p class="muted">Publishing happens from Claude. This page copies links, changes who can see a project, and deletes it.</p>
+  {% if not projects %}
+    <p>Nothing published yet. Tell Claude to publish a project to vPages.</p>
+  {% endif %}
+  {% for row in projects %}
+    <article class="project">
+      <header>
+        <h2>{{ row.project.slug }}</h2>
+        <p class="url">
+          <input readonly value="{{ row.url }}" aria-label="URL for {{ row.project.slug }}">
+          <button type="button" data-copy="{{ row.url }}">Copy</button>
+          <a href="{{ row.url }}" target="_blank" rel="noopener">Open</a>
+        </p>
+        <p class="muted">{{ row.project.get_visibility_display }} · {{ row.bytes }} bytes</p>
+      </header>
+      <form method="post" action="{% url 'project-visibility' row.project.slug %}">
+        {% csrf_token %}
+        <label>Visibility
+          <select name="visibility">
+            <option value="public" {% if row.project.visibility == "public" %}selected{% endif %}>Public</option>
+            <option value="private" {% if row.project.visibility == "private" %}selected{% endif %}>Private</option>
+          </select>
+        </label>
+        <button type="submit">Save</button>
+      </form>
+      {% if row.project.visibility == "private" %}
+        <div class="share">
+          <h3>Shared with</h3>
+          {% if not row.allowlist %}<p class="muted">Only you.</p>{% endif %}
+          <ul>
+            {% for email in row.allowlist %}
+              <li>
+                {{ email }}
+                <form method="post" action="{% url 'project-unshare' row.project.slug %}">
+                  {% csrf_token %}
+                  <input type="hidden" name="email" value="{{ email }}">
+                  <button class="text" type="submit">Remove</button>
+                </form>
+              </li>
+            {% endfor %}
+          </ul>
+          <form method="post" action="{% url 'project-share' row.project.slug %}">
+            {% csrf_token %}
+            <label>Share to a Pocket ID email <input name="email" type="email" required></label>
+            <button type="submit">Share</button>
+          </form>
+        </div>
+      {% endif %}
+      <p><a href="{% url 'project-delete' row.project.slug %}">Delete</a></p>
+    </article>
+  {% endfor %}
+
+  <section class="waitlist">
+    <h2>Waitlist</h2>
+    <p class="muted">{{ confirmed|length }} confirmed. A collision means two people asked for the same name, or someone asked for a name that already has an account.</p>
+    {% if not confirmed and not pending %}<p>No one is waiting.</p>{% endif %}
+    {% if confirmed %}
+      <table>
+        <thead><tr><th>Username</th><th>Email</th><th>Sign-in</th><th></th></tr></thead>
+        <tbody>
+          {% for row in confirmed %}
+            <tr>
+              <td>{{ row.entry.preferred_username }}</td>
+              <td>{{ row.entry.email }}</td>
+              <td>{{ row.entry.provider }}</td>
+              <td>{% if row.collision %}collision{% endif %}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% endif %}
+    {% if pending %}
+      <h3>Waiting on confirmation</h3>
+      <ul>{% for entry in pending %}<li>{{ entry.preferred_username }} · {{ entry.email }} · {{ entry.provider }}</li>{% endfor %}</ul>
+    {% endif %}
+  </section>
+{% endblock %}

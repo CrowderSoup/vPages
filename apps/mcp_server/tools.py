@@ -1,0 +1,152 @@
+"""MCP tools. The signed-in person is the Pocket ID user on the token.
+
+Callers never pass a username. publish replaces the whole project.
+delete asks for a confirm token first.
+"""
+
+from __future__ import annotations
+
+import builtins
+from functools import wraps
+
+from asgiref.sync import sync_to_async
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError
+from django.db import close_old_connections, transaction
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.auth.settings import AuthSettings
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+
+from apps.pages import services
+
+from .auth import SCOPE, DjangoTokenVerifier
+
+INSTRUCTIONS = """\
+vPages publishes a static site for the signed-in person. Their address is \
+https://<their-handle>.vpages.site/<project>/. You do not choose or pass the \
+username; it comes from their login.
+
+publish replaces the whole project. Send every file. One of them must be \
+index.html at the project root. Use text for HTML, CSS, and JS, and \
+content_base64 for images and other binary files. visibility is "public" \
+or "private".
+
+set_visibility replaces the allowlist. The allowlist is email addresses of \
+Pocket ID users who may view a private project. It does nothing for a public \
+project until the project is private.
+
+delete is two steps. Call it with the project name and no confirm_token. \
+Read the summary, then call it again with the confirm_token you were given \
+to actually delete it. There is no partial save. To change a site, publish \
+the whole thing again."""
+
+server = MCPServer(
+    "vpages",
+    instructions=INSTRUCTIONS,
+    token_verifier=DjangoTokenVerifier(),
+    auth=AuthSettings(
+        issuer_url=f"{settings.PUBLIC_URL}/o",
+        resource_server_url=settings.MCP_RESOURCE_URL,
+        required_scopes=[SCOPE],
+        validate_token_resource=False,
+    ),
+)
+
+READ_ONLY = ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=False)
+EDIT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
+
+
+def current_user():
+    token = get_access_token()
+    if token is None or not token.subject:
+        raise ToolError("not signed in")
+    try:
+        return get_user_model().objects.get(pk=token.subject, is_active=True)
+    except get_user_model().DoesNotExist:
+        raise ToolError("not signed in") from None
+
+
+def tool(annotations: ToolAnnotations, name: str | None = None):
+    def decorate(fn):
+        @wraps(fn)
+        async def run(*args, **kwargs):
+            return await sync_to_async(_call, thread_sensitive=True)(fn, args, kwargs)
+
+        import inspect
+
+        sig = inspect.signature(fn)
+        run.__signature__ = sig.replace(parameters=builtins.list(sig.parameters.values())[1:])
+        return server.tool(name=name, annotations=annotations)(run)
+
+    return decorate
+
+
+def _call(fn, args, kwargs):
+    close_old_connections()
+    try:
+        return _run(fn, args, kwargs)
+    finally:
+        close_old_connections()
+
+
+def _run(fn, args, kwargs):
+    user = current_user()
+    try:
+        with transaction.atomic():
+            return fn(user, *args, **kwargs)
+    except ValidationError as exc:
+        raise ToolError("; ".join(exc.messages)) from None
+
+
+@tool(EDIT)
+def publish(user, project: str, files: list[dict], visibility: str) -> dict:
+    """Create or overwrite one of your projects.
+
+    `project` is the name in the URL. `files` is a list of {path, text} or
+    {path, content_base64}. Include index.html. `visibility` is public or private.
+    """
+    saved = services.publish(user, project, files, visibility)
+    return services.list_projects(user) and _one(user, saved.slug)
+
+
+def _one(user, slug: str) -> dict:
+    for item in services.list_projects(user):
+        if item["project"] == slug:
+            return item
+    return {"project": slug}
+
+
+@tool(READ_ONLY, name="list")
+def list_projects(user) -> dict:
+    """Your projects: name, URL, visibility, size, files, and allowlist."""
+    return {"projects": services.list_projects(user)}
+
+
+@tool(EDIT)
+def set_visibility(user, project: str, visibility: str, allowlist: list[str]) -> dict:
+    """Set a project public or private, and replace who else can view it.
+
+    `allowlist` is a list of email addresses. Sharing applies when the project
+    is private. Pass an empty list to keep it visible only to you.
+    """
+    return services.set_visibility(user, project, visibility, allowlist)
+
+
+@tool(DESTRUCTIVE)
+def delete(user, project: str, confirm_token: str = "") -> dict:
+    """Delete one of your projects.
+
+    Call once without confirm_token to get a summary and a token. Call again
+    with that confirm_token to delete the project and its files.
+    """
+    owned = services.get_owned(user, project)
+    if not confirm_token:
+        summary = _one(user, owned.slug)
+        summary["confirm_token"] = services.make_delete_token(user, owned.slug)
+        summary["deleted"] = False
+        return summary
+    return services.delete_project(user, project, confirm_token)

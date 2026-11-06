@@ -1,0 +1,57 @@
+import uuid
+
+from django.conf import settings
+from django.db import models
+
+
+class Project(models.Model):
+    PUBLIC = "public"
+    PRIVATE = "private"
+    VISIBILITY = [(PUBLIC, "Public"), (PRIVATE, "Private")]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="projects")
+    slug = models.CharField(max_length=63)
+    visibility = models.CharField(max_length=16, choices=VISIBILITY, default=PUBLIC)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["owner", "slug"], name="unique_project_slug"),
+        ]
+        ordering = ["slug"]
+
+    def __str__(self):
+        return f"{self.owner.handle}/{self.slug}"
+
+
+class ProjectFile(models.Model):
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="files")
+    path = models.CharField(max_length=240)
+    storage_key = models.CharField(max_length=255)
+    size = models.PositiveIntegerField()
+    content_type = models.CharField(max_length=128)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["project", "path"], name="unique_file_path"),
+        ]
+
+    def __str__(self):
+        return self.path
+
+
+class ProjectGrant(models.Model):
+    """A Pocket ID person, by email, who may view one private project."""
+
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="grants")
+    email = models.EmailField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["project", "email"], name="unique_grant_email"),
+        ]
+
+    def __str__(self):
+        return self.email

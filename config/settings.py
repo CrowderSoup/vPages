@@ -1,0 +1,213 @@
+from pathlib import Path
+from urllib.parse import urlparse
+
+import environ
+
+env = environ.Env(
+    DEBUG=(bool, False),
+    ALLOWED_HOSTS=(list, ["localhost", "127.0.0.1"]),
+    CSRF_TRUSTED_ORIGINS=(list, []),
+)
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+environ.Env.read_env(BASE_DIR / ".env")
+
+SECRET_KEY = env("SECRET_KEY", default="django-insecure-change-me-in-production")
+DEBUG = env("DEBUG")
+# Production sets REQUIRE_SECRET_KEY (config/deploy.yml). The image build
+# runs collectstatic without one.
+if env.bool("REQUIRE_SECRET_KEY", default=False) and (not SECRET_KEY or SECRET_KEY.startswith("django-insecure")):
+    raise RuntimeError("SECRET_KEY must be set")
+
+ALLOWED_HOSTS = env("ALLOWED_HOSTS")
+CSRF_TRUSTED_ORIGINS = env("CSRF_TRUSTED_ORIGINS")
+
+# Apex of the product. Project sites are https://<handle>.<this host>/<project>/.
+# The landing page and the dashboard are this origin. User HTML is not.
+PUBLIC_URL = env("PUBLIC_URL", default="http://localhost:8000").rstrip("/")
+PARENT_HOST = urlparse(PUBLIC_URL).hostname or "localhost"
+MCP_RESOURCE_URL = f"{PUBLIC_URL}/mcp"
+
+# kamal-proxy terminates TLS and sets X-Forwarded-Proto.
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+# One proxy hop appends the client to X-Forwarded-For. The waitlist rate
+# limit uses the last address. Tests leave this off and use REMOTE_ADDR.
+TRUST_X_FORWARDED_FOR = env.bool("TRUST_X_FORWARDED_FOR", default=not DEBUG)
+
+# Host-only cookies. A Domain of .vpages.site would send the dashboard
+# session to every user's published pages. Never set that.
+SESSION_COOKIE_DOMAIN = None
+CSRF_COOKIE_DOMAIN = None
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = "Lax"
+CSRF_COOKIE_SAMESITE = "Lax"
+if not DEBUG:
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_CONTENT_TYPE_NOSNIFF = True
+    SECURE_HSTS_SECONDS = env.int("SECURE_HSTS_SECONDS", default=60 * 60 * 24 * 365)
+
+INSTALLED_APPS = [
+    "apps.users.apps.UsersConfig",
+    "apps.pages.apps.PagesConfig",
+    "apps.waitlist.apps.WaitlistConfig",
+    "apps.accounts.apps.AccountsConfig",
+    "apps.web.apps.WebConfig",
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "django.contrib.sessions",
+    "django.contrib.messages",
+    "django.contrib.staticfiles",
+    "whitenoise.runserver_nostatic",
+    "allauth",
+    "allauth.account",
+    "allauth.socialaccount",
+    "allauth.socialaccount.providers.openid_connect",
+    "oauth2_provider",
+]
+
+MIDDLEWARE = [
+    "django.middleware.security.SecurityMiddleware",
+    "whitenoise.middleware.WhiteNoiseMiddleware",
+    "apps.web.hosts.HostMiddleware",
+    "django.contrib.sessions.middleware.SessionMiddleware",
+    "django.middleware.common.CommonMiddleware",
+    "django.middleware.csrf.CsrfViewMiddleware",
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "django.contrib.messages.middleware.MessageMiddleware",
+    "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    "allauth.account.middleware.AccountMiddleware",
+]
+
+ROOT_URLCONF = "config.urls"
+
+TEMPLATES = [
+    {
+        "BACKEND": "django.template.backends.django.DjangoTemplates",
+        "DIRS": [BASE_DIR / "templates"],
+        "APP_DIRS": True,
+        "OPTIONS": {
+            "context_processors": [
+                "django.template.context_processors.request",
+                "apps.accounts.context_processors.sign_in",
+                "django.contrib.auth.context_processors.auth",
+                "django.contrib.messages.context_processors.messages",
+            ],
+        },
+    },
+]
+
+WSGI_APPLICATION = "config.wsgi.application"
+ASGI_APPLICATION = "config.asgi.application"
+
+DATABASES = {
+    "default": env.db("DATABASE_URL", default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}"),
+}
+
+AUTH_USER_MODEL = "users.User"
+AUTHENTICATION_BACKENDS = [
+    "django.contrib.auth.backends.ModelBackend",
+    "allauth.account.auth_backends.AuthenticationBackend",
+]
+LOGIN_URL = "/login/"
+LOGIN_REDIRECT_URL = "/"
+LOGOUT_REDIRECT_URL = "/"
+
+# Pocket ID is the only sign-in. There is no public registration. Who may
+# use the OIDC client is decided in Pocket ID, which for now is Aaron and Avery.
+POCKET_ID_URL = env("POCKET_ID_URL", default="")
+POCKET_ID_CLIENT_ID = env("POCKET_ID_CLIENT_ID", default="")
+POCKET_ID_CLIENT_SECRET = env("POCKET_ID_CLIENT_SECRET", default="")
+POCKET_ID_PROVIDER_ID = "pocketid"
+SOCIALACCOUNT_ONLY = True
+SOCIALACCOUNT_AUTO_SIGNUP = True
+SOCIALACCOUNT_EMAIL_AUTHENTICATION = False
+SOCIALACCOUNT_STORE_TOKENS = False
+SOCIALACCOUNT_ADAPTER = "apps.accounts.adapters.SocialAccountAdapter"
+ACCOUNT_ADAPTER = "apps.accounts.adapters.AccountAdapter"
+ACCOUNT_EMAIL_VERIFICATION = "none"
+ACCOUNT_UNIQUE_EMAIL = False
+ACCOUNT_LOGOUT_ON_GET = False
+SOCIALACCOUNT_PROVIDERS = {
+    "openid_connect": {
+        "OAUTH_PKCE_ENABLED": True,
+        "SCOPE": ["openid", "profile", "email"],
+        "APPS": [
+            {
+                "provider_id": POCKET_ID_PROVIDER_ID,
+                "name": "Pocket ID",
+                "client_id": POCKET_ID_CLIENT_ID,
+                "secret": POCKET_ID_CLIENT_SECRET,
+                "settings": {"server_url": POCKET_ID_URL.rstrip("/"), "oauth_pkce_enabled": True},
+            }
+        ]
+        if POCKET_ID_URL and POCKET_ID_CLIENT_ID and POCKET_ID_CLIENT_SECRET
+        else [],
+    }
+}
+
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+LANGUAGE_CODE = "en-us"
+TIME_ZONE = "UTC"
+USE_I18N = True
+USE_TZ = True
+
+STATIC_URL = "/static/"
+STATIC_ROOT = BASE_DIR / "staticfiles"
+STATICFILES_DIRS = [BASE_DIR / "static"]
+STORAGES = {
+    "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+    "staticfiles": {"BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage"},
+}
+
+# Published files. "local" is for development and tests. Production is a
+# private Spaces bucket; the app serves bytes after the auth check, so the
+# bucket is not public.
+FILE_STORE = env("FILE_STORE", default="local")
+FILE_STORE_DIR = Path(env("FILE_STORE_DIR", default=str(BASE_DIR / "var" / "files")))
+FILE_STORE_S3 = {
+    "bucket": env("FILE_STORE_S3_BUCKET", default=""),
+    "endpoint_url": env("FILE_STORE_S3_ENDPOINT", default="https://sfo3.digitaloceanspaces.com"),
+    "region_name": env("FILE_STORE_S3_REGION", default="sfo3"),
+    "access_key_id": env("FILE_STORE_S3_ACCESS_KEY_ID", default=""),
+    "secret_access_key": env("FILE_STORE_S3_SECRET_ACCESS_KEY", default=""),
+}
+
+# Caps. A project is one republish of a small site, not a file host.
+MAX_FILE_BYTES = env.int("MAX_FILE_BYTES", default=5 * 1024 * 1024)
+MAX_PROJECT_BYTES = env.int("MAX_PROJECT_BYTES", default=20 * 1024 * 1024)
+MAX_USER_BYTES = env.int("MAX_USER_BYTES", default=200 * 1024 * 1024)
+MAX_FILES_PER_PROJECT = env.int("MAX_FILES_PER_PROJECT", default=200)
+
+# Resend SMTP. Username is the literal "resend". The password is the API key.
+EMAIL_BACKEND = env("EMAIL_BACKEND", default="django.core.mail.backends.console.EmailBackend")
+EMAIL_HOST = env("EMAIL_HOST", default="")
+EMAIL_PORT = env.int("EMAIL_PORT", default=587)
+EMAIL_HOST_USER = env("EMAIL_HOST_USER", default="")
+EMAIL_HOST_PASSWORD = env("EMAIL_HOST_PASSWORD", default="")
+EMAIL_USE_TLS = env.bool("EMAIL_USE_TLS", default=False)
+EMAIL_USE_SSL = env.bool("EMAIL_USE_SSL", default=False)
+DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", default="vPages <noreply@vpages.site>")
+SERVER_EMAIL = DEFAULT_FROM_EMAIL
+WAITLIST_CONFIRM_HOURS = env.int("WAITLIST_CONFIRM_HOURS", default=48)
+
+# OAuth 2.1 authorization server for MCP clients (the claude.ai connector).
+# The token's user is the publisher. Tools never take a username argument.
+OAUTH2_PROVIDER = {
+    "PKCE_REQUIRED": True,
+    "SCOPES": {"vpages": "Publish and manage your vPages projects"},
+    "DEFAULT_SCOPES": ["vpages"],
+    "ACCESS_TOKEN_EXPIRE_SECONDS": 3600,
+    "REFRESH_TOKEN_EXPIRE_SECONDS": 60 * 60 * 24 * 30,
+    "ROTATE_REFRESH_TOKEN": True,
+    "REFRESH_TOKEN_REUSE_PROTECTION": True,
+    "DCR_ENABLED": True,
+    "DCR_REGISTRATION_PERMISSION_CLASSES": ("oauth2_provider.dcr.AllowAllDCRPermission",),
+    "COMPLIANT_BCP_RFC9700_IMPLICIT_GRANT": True,
+    "COMPLIANT_BCP_RFC9700_PASSWORD_GRANT": True,
+    "COMPLIANT_BCP_RFC9700_PKCE_METHOD": True,
+    "COMPLIANT_BCP_RFC9700_ACCESS_TOKEN_TRANSPORT": True,
+    "COMPLIANT_BCP_RFC9700_AUTHZ_RESPONSE_ISS": True,
+    "COMPLIANT_BCP_RFC9700_TOKEN_STORAGE": True,
+}

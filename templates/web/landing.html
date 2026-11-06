@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}vPages{% endblock %}
+{% block content %}
+  <section class="intro">
+    <h1>A site, at your own address.</h1>
+    <p>vPages hosts a small static site and gives it a subdomain that belongs to you. Tell Claude to publish it. The page is HTML, CSS, and JavaScript, and nothing on the server runs your code.</p>
+  </section>
+  <section class="split">
+    <div>
+      <h2>Log in</h2>
+      <p>Accounts are Pocket ID for now. If you already have one, sign in to see your projects.</p>
+      {% if pocket_id_configured %}
+        <p><a class="button" href="{% url 'login' %}">Log in with Pocket ID</a></p>
+      {% else %}
+        <p class="muted">Pocket ID is not configured on this server yet.</p>
+      {% endif %}
+    </div>
+    <div>
+      <h2>Join the waitlist</h2>
+      <p>Leave the username you want and an email. Confirming the email holds your place. It does not create a site.</p>
+      <form method="post" action="{% url 'waitlist-join' %}">
+        {% csrf_token %}
+        <label>Username <input name="username" autocomplete="off" required value="{{ username|default:'' }}"></label>
+        <label>Email <input name="email" type="email" autocomplete="email" required value="{{ email|default:'' }}"></label>
+        <div class="hp" aria-hidden="true">
+          <label>Company <input name="company" tabindex="-1" autocomplete="off"></label>
+        </div>
+        {% if error %}<p class="error">{{ error }}</p>{% endif %}
+        <button type="submit">Join the waitlist</button>
+      </form>
+    </div>
+  </section>
+{% endblock %}

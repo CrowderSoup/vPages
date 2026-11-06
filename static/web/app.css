@@ -1,0 +1,70 @@
+:root {
+  color-scheme: light;
+  --ink: #1c1915;
+  --muted: #5e584f;
+  --paper: #f6f1e7;
+  --card: #fffdf8;
+  --line: #ddd4c4;
+  --accent: #8c3d22;
+  --ok: #1f6b45;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font: 18px/1.5 "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  color: var(--ink);
+  background: var(--paper);
+}
+
+.top, main { width: min(46rem, calc(100% - 2rem)); margin: 0 auto; }
+
+.top {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  padding: 1.25rem 0 0.5rem;
+}
+
+.mark { color: inherit; font-weight: 700; text-decoration: none; letter-spacing: -0.03em; }
+
+h1 { font-size: 2.2rem; line-height: 1.15; letter-spacing: -0.03em; margin: 0.2rem 0 0.6rem; }
+h2 { font-size: 1.3rem; margin: 0 0 0.4rem; }
+h3 { font-size: 1rem; margin: 0.8rem 0 0.3rem; }
+
+a { color: var(--accent); }
+p { margin: 0.4rem 0 0.8rem; }
+.muted { color: var(--muted); }
+.error { color: var(--accent); }
+
+.split { display: grid; gap: 1.5rem; }
+@media (min-width: 800px) { .split { grid-template-columns: 1fr 1fr; } }
+
+form label, .url { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; margin: 0.5rem 0; }
+input, select, button, .button {
+  font: inherit;
+  color: var(--ink);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 0.3rem;
+  padding: 0.35rem 0.6rem;
+}
+button, .button { background: var(--ink); color: var(--paper); text-decoration: none; cursor: pointer; }
+button.text { background: transparent; color: var(--accent); border: 0; padding: 0; }
+.url input { flex: 1; min-width: 12rem; }
+.hp { position: absolute; left: -10000px; height: 0; overflow: hidden; }
+
+.project, .waitlist {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  padding: 1rem 1.1rem;
+  margin: 1rem 0;
+}
+.share ul { list-style: none; padding: 0; }
+.share li { display: flex; gap: 0.8rem; align-items: center; }
+.messages { list-style: none; padding: 0; }
+.messages .success { color: var(--ok); }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 0.3rem 0.4rem 0.3rem 0; border-bottom: 1px solid var(--line); font-size: 0.95rem; }
