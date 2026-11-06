@@ -1,0 +1,207 @@
+"""OAuth registration, login redirects, and the staff gate."""
+
+import base64
+import hashlib
+import json
+import secrets
+from datetime import timedelta
+
+import pytest
+from django.test import Client
+from django.utils import timezone
+from oauth2_provider.models import get_access_token_model, get_application_model, set_token_value
+
+from apps.accounts.oauth import redirect_uri_allowed
+from apps.accounts.redirects import safe_redirect
+from apps.mcp_server.auth import _lookup
+from apps.users.models import User
+
+CLAUDE = "https://claude.ai/api/mcp/auth_callback"
+LOOPBACK = "http://127.0.0.1:4321/callback"
+
+
+def _register(payload):
+    return Client().post("/o/register/", data=json.dumps(payload), content_type="application/json")
+
+
+def _public_client(**extra):
+    body = {
+        "client_name": "Claude",
+        "redirect_uris": [CLAUDE],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+    }
+    body.update(extra)
+    return body
+
+
+@pytest.fixture
+def alice(db):
+    return User.objects.create_user("alice", email="alice@example.com", handle="alice")
+
+
+def test_redirect_allowlist_is_claude_or_loopback():
+    assert redirect_uri_allowed(CLAUDE)
+    assert redirect_uri_allowed("https://claude.com/api/mcp/auth_callback")
+    assert redirect_uri_allowed(LOOPBACK)
+    assert redirect_uri_allowed("http://localhost:4312/callback")
+    assert redirect_uri_allowed("http://[::1]:4312/callback")
+    assert not redirect_uri_allowed("https://evil.example/callback")
+    assert not redirect_uri_allowed("https://claude.ai/api/mcp/auth_callback.evil")
+    assert not redirect_uri_allowed("https://claude.ai.evil.com/api/mcp/auth_callback")
+    assert not redirect_uri_allowed("http://127.0.0.1:4321/steal")
+    assert not redirect_uri_allowed("http://localhost.evil.com/callback")
+    assert not redirect_uri_allowed("http://user:pass@127.0.0.1/callback")
+    assert not redirect_uri_allowed("http://127.0.0.1:4321/callback?next=1")
+    assert not redirect_uri_allowed("javascript:alert(1)")
+    assert not redirect_uri_allowed("http://127.0.0.1:4321/callback\n")
+
+
+def test_registration_rejects_an_outside_redirect(db):
+    before = get_application_model().objects.count()
+    response = _register(_public_client(redirect_uris=["https://evil.example/callback"]))
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_client_metadata"
+    assert get_application_model().objects.count() == before
+
+
+@pytest.mark.parametrize(
+    "redirect_uris",
+    [
+        [CLAUDE],
+        [LOOPBACK],
+        ["http://localhost:4312/callback"],
+        ["http://[::1]:4312/callback"],
+    ],
+)
+def test_registration_accepts_claude_and_loopback(db, redirect_uris):
+    response = _register(_public_client(redirect_uris=redirect_uris))
+    assert response.status_code == 201, response.content
+    assert response.json()["redirect_uris"] == redirect_uris
+
+
+def test_registration_rejects_other_grants_and_implicit(db):
+    grants = _register(_public_client(grant_types=["client_credentials"]))
+    assert grants.status_code == 400
+    implicit = _register(_public_client(response_types=["token"]))
+    assert implicit.status_code == 400
+    assert get_application_model().objects.count() == 0
+
+
+def test_a_hand_built_client_cannot_send_the_code_off_site(alice):
+    Application = get_application_model()
+    app = Application.objects.create(
+        name="bad",
+        user=alice,
+        client_type=Application.CLIENT_PUBLIC,
+        authorization_grant_type=Application.GRANT_AUTHORIZATION_CODE,
+        redirect_uris="https://evil.example/callback",
+        skip_authorization=True,
+    )
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    params = {
+        "response_type": "code",
+        "client_id": app.client_id,
+        "redirect_uri": "https://evil.example/callback",
+        "scope": "vpages",
+        "state": "st",
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    }
+    client = Client()
+    client.force_login(alice)
+    started = client.get("/o/authorize/", params)
+    approved = client.post("/o/authorize/", {**params, "allow": "Authorize"})
+    for response in (started, approved):
+        assert "evil.example" not in response.get("Location", "")
+
+
+def test_access_token_must_name_this_server(alice, settings):
+    Application = get_application_model()
+    app = Application.objects.create(
+        name="claude",
+        user=alice,
+        client_type=Application.CLIENT_PUBLIC,
+        authorization_grant_type=Application.GRANT_AUTHORIZATION_CODE,
+        redirect_uris=CLAUDE,
+    )
+    AccessToken = get_access_token_model()
+
+    def issue(raw, resource):
+        token = AccessToken(
+            user=alice,
+            application=app,
+            scope="vpages",
+            expires=timezone.now() + timedelta(hours=1),
+            resource=resource,
+        )
+        set_token_value(token, raw)
+        token.save()
+
+    issue("empty-audience", [])
+    issue("other-audience", ["https://evil.example/mcp"])
+    issue("this-server", [settings.MCP_RESOURCE_URL])
+    assert _lookup("empty-audience") is None
+    assert _lookup("other-audience") is None
+    found = _lookup("this-server")
+    assert found is not None
+    assert found.subject == str(alice.pk)
+
+
+def test_discovery_advertises_the_code_grant_only(db):
+    response = Client().get("/.well-known/oauth-authorization-server")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["response_types_supported"] == ["code"]
+    assert "authorization_code" in data["grant_types_supported"]
+    assert "refresh_token" in data["grant_types_supported"]
+    assert "implicit" not in data["grant_types_supported"]
+    assert "password" not in data["grant_types_supported"]
+    assert "client_credentials" not in data["grant_types_supported"]
+    assert "none" in data["token_endpoint_auth_methods_supported"]
+
+
+def test_login_next_stays_on_the_parent_host():
+    assert safe_redirect("/o/authorize/?redirect_uri=https://claude.ai/api/mcp/auth_callback")
+    assert safe_redirect("/_profile")
+    assert not safe_redirect("https://alice.testserver/phish")
+    assert not safe_redirect("https://evil.example/phish")
+    assert not safe_redirect("//evil.example")
+    assert not safe_redirect("/\\evil.example")
+    assert not safe_redirect("javascript:alert(1)")
+
+    client = Client()
+    stolen = client.get("/login/", {"next": "https://alice.testserver/phish"})
+    assert stolen.status_code == 200
+    assert b"alice.testserver" not in stolen.content
+    home = client.get("/login/", {"next": "/_profile"})
+    assert b"next=%2F_profile" in home.content
+
+
+def test_logged_in_people_cannot_mint_oauth_clients_by_hand(alice):
+    client = Client()
+    client.force_login(alice)
+    assert client.get("/o/applications/register/").status_code == 404
+    assert client.get("/o/applications/").status_code == 404
+
+
+def test_django_admin_requires_staff_and_the_operator_handle(db):
+    staff = User.objects.create_user("bob", email="bob@example.com", handle="bob", is_staff=True)
+    operator = User.objects.create_user(
+        "crowdersoup",
+        email="aaron@example.com",
+        handle="crowdersoup",
+        is_staff=True,
+    )
+    outsider = Client()
+    outsider.force_login(staff)
+    denied = outsider.get("/admin/", follow=True)
+    assert b"not authorized" in denied.content
+    assert b"Recent actions" not in denied.content
+    allowed = Client()
+    allowed.force_login(operator)
+    page = allowed.get("/admin/")
+    assert page.status_code == 200
+    assert b"Recent actions" in page.content

@@ -39,6 +39,12 @@ def test_honeypot_is_dropped(db):
     assert not WaitlistEntry.objects.exists()
 
 
+def test_email_header_breaks_are_rejected(db):
+    with pytest.raises(ValidationError, match="Enter an email address."):
+        join("127.0.0.1", "ada", "a@b.com\nBcc:x@y.com")
+    assert not WaitlistEntry.objects.exists()
+
+
 def test_reserved_and_taken_names_are_rejected(db):
     User.objects.create_user("alice", email="alice@example.com", handle="alice")
     with pytest.raises(ValidationError, match="reserved"):

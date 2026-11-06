@@ -8,11 +8,16 @@ project on the same origin does not receive it.
 
 from __future__ import annotations
 
+import re
+
 from django.conf import settings
 from django.core import signing
 from django.urls import reverse
 
 from .services import project_url
+
+# The handoff only ever sends the browser back to a file in that project.
+_NEXT_PATH = re.compile(r"^/[A-Za-z0-9._~/-]+$")
 
 VIEWER_COOKIE = "vpages_view"
 VIEWER_SALT = "vpages.view"
@@ -25,7 +30,9 @@ def safe_next(slug: str, next_path: str) -> str:
     prefix = f"/{slug}/"
     if not isinstance(next_path, str) or not next_path.startswith(prefix):
         return prefix
-    if "\\" in next_path or "//" in next_path or any(part == ".." for part in next_path.split("/")):
+    if not _NEXT_PATH.fullmatch(next_path) or "//" in next_path:
+        return prefix
+    if any(part in (".", "..") for part in next_path.split("/")):
         return prefix
     return next_path
 

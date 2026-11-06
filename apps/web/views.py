@@ -97,6 +97,7 @@ def profile(request):
         },
     )
     response["Cache-Control"] = "public, max-age=0, must-revalidate"
+    response["Vary"] = "Host"
     response["X-Content-Type-Options"] = "nosniff"
     response["Referrer-Policy"] = "same-origin"
     return response
@@ -361,10 +362,16 @@ def serve(request, path):
     response = HttpResponse(body, content_type=stored.content_type)
     response["X-Content-Type-Options"] = "nosniff"
     response["Referrer-Policy"] = "same-origin"
+    # No default-src here: these are the user's pages and their scripts have to run.
+    # base-uri and frame-ancestors still stop a page from retargeting itself or being framed.
+    response["Content-Security-Policy"] = "base-uri 'none'; object-src 'none'; frame-ancestors 'none'"
     if project.visibility == Project.PRIVATE:
         response["Cache-Control"] = "private, no-store"
+        response["Referrer-Policy"] = "no-referrer"
+        response["Cross-Origin-Resource-Policy"] = "same-origin"
     else:
         response["Cache-Control"] = "public, max-age=60"
+        response["Vary"] = "Host"
     if stored.content_type == "application/octet-stream":
         response["Content-Disposition"] = "attachment"
     return response

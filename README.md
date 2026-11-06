@@ -26,6 +26,12 @@ Tests: `uv run pytest`.
 
 Pocket ID has to be configured (`POCKET_ID_URL`, client id, secret) before login works. The waitlist email uses the Resend SMTP settings in `.env`. With the console backend, the confirmation link is printed instead of sent.
 
+## Security
+
+Claude registers its own OAuth client. The only redirect URIs accepted are `https://claude.ai/api/mcp/auth_callback`, `https://claude.com/api/mcp/auth_callback`, and a loopback `http://127.0.0.1:<port>/callback`, `http://localhost:<port>/callback`, or `http://[::1]:<port>/callback` for Claude Code. An access token has to name this server as its audience. The HTML form for creating OAuth clients by hand is off. Django admin requires both staff and a handle in `ADMIN_HANDLES`.
+
+Sign-in redirects stay on the parent host. Login, OAuth, and admin routes do not run on a user subdomain. The dashboard session cookie is host-only and uses the `__Host-` prefix, so a published page cannot plant it. Projects under one handle share an origin, so a public page on that host is sent the viewer cookie for a sibling private path.
+
 ## Not done yet
 
 Deploy with `kamal deploy` from a checkout that has `.kamal/secrets`. The wildcard certificate is not issued by Kamal. `SSL_CERTIFICATE_PEM` and `SSL_PRIVATE_KEY_PEM` are a DNS-01 certificate for `vpages.site` and `*.vpages.site`. Renew it before it expires and deploy again. The app serves files itself so a private project can be gated. A public CDN in front is a later choice.

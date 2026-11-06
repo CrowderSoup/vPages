@@ -1,7 +1,28 @@
 from functools import wraps
 
 from django.conf import settings
-from django.http import Http404
+from django.http import Http404, HttpResponseNotFound
+
+# These routes belong to the parent host. On a user host they would share an
+# origin with that person's published pages, and a project slug cannot use them
+# anyway because the same paths are registered first.
+_USER_HOST_BLOCKED = (
+    "/admin",
+    "/accounts",
+    "/login",
+    "/logout",
+    "/o",
+    "/_profile",
+    "/_admin",
+    "/_upload",
+    "/auth",
+    "/projects",
+    "/waitlist",
+)
+
+
+def _blocked_on_user_host(path: str) -> bool:
+    return any(path == prefix or path.startswith(prefix + "/") for prefix in _USER_HOST_BLOCKED)
 
 
 def split_host(host: str) -> tuple[str, str | None]:
@@ -25,6 +46,8 @@ class HostMiddleware:
         kind, handle = split_host(request.get_host())
         request.vpages_kind = kind
         request.vpages_handle = handle
+        if kind == "user" and _blocked_on_user_host(request.path):
+            return HttpResponseNotFound()
         return self.get_response(request)
 
 

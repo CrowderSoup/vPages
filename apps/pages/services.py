@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import re
 import secrets
 import uuid
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from urllib.parse import urlparse
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core import signing
+from django.core.validators import validate_email
 from django.db import transaction
 from django.db.models import Sum
 from django.http import Http404
@@ -24,6 +26,8 @@ from .models import Project, ProjectFile, ProjectGrant, Upload
 from .names import RESERVED, is_label, normalize_label
 from .storage import get_store
 
+# One path segment. Spaces, quotes, and encoded separators are not file names.
+PATH_SEGMENT = re.compile(r"^[A-Za-z0-9._~-]+$")
 DELETE_SALT = "vpages.delete"
 DELETE_MAX_AGE = 600
 MAX_GRANTS = 50
@@ -45,7 +49,7 @@ def normalize_project_path(raw: str) -> str:
     for part in raw.replace("\\", "/").split("/"):
         if part in ("", "."):
             continue
-        if part == "..":
+        if part == ".." or not PATH_SEGMENT.fullmatch(part):
             raise ValidationError(f"{raw!r} is not a safe path.")
         parts.append(part)
     if not parts:
@@ -143,8 +147,10 @@ def _normalize_allowlist(emails: list[str] | None, owner_email: str) -> list[str
         if not isinstance(raw, str):
             raise ValidationError("allowlist entries must be email addresses.")
         email = raw.strip().lower()
-        if "@" not in email or email.startswith("@") or email.endswith("@") or " " in email:
-            raise ValidationError(f"{raw!r} is not an email address.")
+        try:
+            validate_email(email)
+        except ValidationError:
+            raise ValidationError(f"{raw!r} is not an email address.") from None
         if email == owner:
             continue
         if email not in seen:

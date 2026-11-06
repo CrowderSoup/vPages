@@ -8,6 +8,7 @@ from datetime import timedelta
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.mail import send_mail
+from django.core.validators import validate_email
 from django.db import transaction
 from django.db.models import Count
 from django.urls import reverse
@@ -59,8 +60,10 @@ def rate_limited(ip: str, email: str) -> bool:
 def join(ip: str, username: str, email: str) -> str:
     """Returns 'confirmed', 'joined', or raises ValidationError. 'limited' is also raised as ValidationError."""
     email = (email or "").strip().lower()
-    if "@" not in email or email.startswith("@") or " " in email:
-        raise ValidationError("Enter an email address.")
+    try:
+        validate_email(email)
+    except ValidationError as exc:
+        raise ValidationError("Enter an email address.") from exc
     if rate_limited(ip, email):
         raise ValidationError("Too many attempts from here. Try again later.")
     label = check_username(username)

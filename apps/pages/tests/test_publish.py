@@ -43,8 +43,35 @@ def test_republish_replaces_files(alice):
 def test_rejects_traversal_and_server_files(alice):
     with pytest.raises(ValidationError, match="safe path"):
         services.publish(alice, "hello", [_page(), {"path": "../etc/passwd", "text": "x"}], "public")
+    with pytest.raises(ValidationError, match="safe path"):
+        services.publish(alice, "hello", [_page(), {"path": "a<script>.html", "text": "x"}], "public")
+    with pytest.raises(ValidationError, match="safe path"):
+        services.publish(alice, "hello", [_page(), {"path": "my file.html", "text": "x"}], "public")
     with pytest.raises(ValidationError, match="static"):
         services.publish(alice, "hello", [_page(), {"path": "shell.php", "text": "<?php"}], "public")
+
+
+def test_safe_next_stays_inside_the_project():
+    from apps.pages.access import safe_next
+
+    assert safe_next("hello", "/hello/index.html") == "/hello/index.html"
+    assert safe_next("hello", "/hello/") == "/hello/"
+    for bad in (
+        "https://evil.example",
+        "//evil.example",
+        "/other/",
+        "/hello/a b",
+        "/hello/a\nb",
+        "/hello/%2e%2e/x",
+        "/hello/../../etc/passwd",
+    ):
+        assert safe_next("hello", bad) == "/hello/"
+
+
+def test_allowlist_rejects_a_header_break(alice):
+    services.publish(alice, "hello", [_page()], "private")
+    with pytest.raises(ValidationError, match="not an email"):
+        services.add_grant(alice, "hello", "a@b.com\nBcc:x@y.com")
 
 
 def test_size_cap(alice, settings):

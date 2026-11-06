@@ -7,12 +7,16 @@ comes from `preferred_username` on the first sign-in.
 from allauth.account.adapter import DefaultAccountAdapter
 from allauth.socialaccount.adapter import DefaultSocialAccountAdapter
 
+from apps.accounts.redirects import safe_redirect
 from apps.pages.names import handle_for_new_user
 
 
 class AccountAdapter(DefaultAccountAdapter):
     def is_open_for_signup(self, request):
         return False
+
+    def is_safe_url(self, url: str) -> bool:
+        return safe_redirect(url)
 
 
 class SocialAccountAdapter(DefaultSocialAccountAdapter):

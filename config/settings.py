@@ -40,16 +40,26 @@ TRUST_X_FORWARDED_FOR = env.bool("TRUST_X_FORWARDED_FOR", default=not DEBUG)
 
 # Host-only cookies. A Domain of .vpages.site would send the dashboard
 # session to every user's published pages. Never set that.
+# The __Host- prefix makes the browser reject a Domain attribute, so a
+# page on a user subdomain cannot plant this cookie. Path must stay /.
+SESSION_COOKIE_NAME = "__Host-sessionid"
+CSRF_COOKIE_NAME = "__Host-csrftoken"
+SESSION_COOKIE_PATH = "/"
+CSRF_COOKIE_PATH = "/"
 SESSION_COOKIE_DOMAIN = None
 CSRF_COOKIE_DOMAIN = None
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"
 CSRF_COOKIE_SAMESITE = "Lax"
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
+CSRF_COOKIE_HTTPONLY = True
 if not DEBUG:
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
-    SECURE_CONTENT_TYPE_NOSNIFF = True
+    SECURE_SSL_REDIRECT = True
     SECURE_HSTS_SECONDS = env.int("SECURE_HSTS_SECONDS", default=60 * 60 * 24 * 365)
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
 
 INSTALLED_APPS = [
     "apps.users.apps.UsersConfig",
@@ -75,6 +85,7 @@ MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
     "apps.web.hosts.HostMiddleware",
+    "apps.web.headers.SecurityHeadersMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -201,7 +212,17 @@ WAITLIST_CONFIRM_HOURS = env.int("WAITLIST_CONFIRM_HOURS", default=48)
 # OAuth 2.1 authorization server for MCP clients (the claude.ai connector).
 # The token's user is the publisher. Tools never take a username argument.
 OAUTH2_PROVIDER = {
+    "OAUTH2_VALIDATOR_CLASS": "apps.accounts.oauth.VPagesOAuthValidator",
     "PKCE_REQUIRED": True,
+    # localhost is a loopback name for Claude Code. The port changes every launch.
+    "ALLOW_LOCALHOST_LOOPBACK": True,
+    "OAUTH2_RESPONSE_TYPES_SUPPORTED": ["code"],
+    "OAUTH2_GRANT_TYPES_SUPPORTED": ["authorization_code", "refresh_token"],
+    "OAUTH2_TOKEN_ENDPOINT_AUTH_METHODS_SUPPORTED": [
+        "none",
+        "client_secret_basic",
+        "client_secret_post",
+    ],
     "SCOPES": {"vpages": "Publish and manage your vPages projects"},
     "DEFAULT_SCOPES": ["vpages"],
     "ACCESS_TOKEN_EXPIRE_SECONDS": 3600,
