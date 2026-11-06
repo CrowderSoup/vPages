@@ -166,11 +166,18 @@ def _check_mode(mode: str) -> str:
 
 
 @transaction.atomic
-def publish(user, slug: str, files: list[dict], visibility: str, mode: str = "replace") -> Project:
-    """Write a project. replace drops files you do not send. patch keeps them."""
+def publish(user, slug: str, files: list[dict], visibility: str | None = None, mode: str = "replace") -> Project:
+    """Write a project. replace drops files you do not send. patch keeps them.
+
+    visibility is stored only when the project is created. A later publish
+    leaves it alone, so a file refresh cannot flip a public project back.
+    """
     slug = _check_slug(slug)
-    visibility = _check_visibility(visibility)
     mode = _check_mode(mode)
+    if visibility:
+        visibility = _check_visibility(visibility)
+    else:
+        visibility = None
     if not isinstance(files, list) or not files:
         raise ValidationError("files must be a non-empty list.")
     if len(files) > settings.MAX_FILES_PER_PROJECT:
@@ -210,7 +217,12 @@ def publish(user, slug: str, files: list[dict], visibility: str, mode: str = "re
     if used + total > settings.MAX_USER_BYTES:
         raise ValidationError("This would put you over the per-user size cap.")
 
-    project = existing or Project.objects.create(owner=user, slug=slug, visibility=visibility)
+    if existing is None:
+        if visibility is None:
+            raise ValidationError("A new project needs visibility: public or private.")
+        project = Project.objects.create(owner=user, slug=slug, visibility=visibility)
+    else:
+        project = existing
     if mode == "replace":
         old_keys = list(project.files.values_list("storage_key", flat=True))
     else:
@@ -248,8 +260,7 @@ def publish(user, slug: str, files: list[dict], visibility: str, mode: str = "re
         staged.upload.consumed_at = now
         staged.upload.storage_key = ""
         staged.upload.save(update_fields=["consumed_at", "storage_key"])
-    project.visibility = visibility
-    project.save(update_fields=["visibility", "updated_at"])
+    project.save(update_fields=["updated_at"])
 
     def _drop_old():
         for key in old_keys:

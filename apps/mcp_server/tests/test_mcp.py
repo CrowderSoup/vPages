@@ -80,6 +80,31 @@ def test_delete_is_two_steps(alice, connect):
     assert not alice.projects.exists()
 
 
+def test_an_update_does_not_change_visibility(alice, connect):
+    client = connect(alice)
+    client.call(
+        "publish",
+        project="plan",
+        files=[{"path": "index.html", "text": "first"}],
+        visibility="public",
+    )
+    updated = client.call(
+        "publish",
+        project="plan",
+        files=[{"path": "index.html", "text": "second"}],
+        visibility="private",
+        mode="replace",
+    )
+    assert updated["visibility"] == "public"
+    patched = client.call(
+        "publish",
+        project="plan",
+        files=[{"path": "app.css", "text": "body{}"}],
+        mode="patch",
+    )
+    assert patched["visibility"] == "public"
+
+
 def test_set_visibility(alice, connect):
     client = connect(alice)
     client.call("publish", project="plan", files=[{"path": "index.html", "text": "x"}], visibility="public")

@@ -32,12 +32,20 @@ def test_publish_requires_index_and_stores_bytes(alice):
     assert set(project.files.values_list("path", flat=True)) == {"index.html", "app.css"}
 
 
-def test_republish_replaces_files(alice):
+def test_republish_replaces_files_and_keeps_visibility(alice):
     services.publish(alice, "hello", [_page(), {"path": "old.css", "text": "a"}], "public")
     services.publish(alice, "hello", [_page("updated")], "private")
     paths = set(ProjectFile.objects.filter(project__slug="hello").values_list("path", flat=True))
     assert paths == {"index.html"}
-    assert ProjectFile.objects.get(path="index.html").project.visibility == "private"
+    assert ProjectFile.objects.get(path="index.html").project.visibility == "public"
+    services.publish(alice, "hello", [_page("again")])
+    assert ProjectFile.objects.get(path="index.html").project.visibility == "public"
+
+
+def test_a_new_project_uses_the_visibility_it_was_given(alice):
+    assert services.publish(alice, "hello", [_page()], "private").visibility == "private"
+    with pytest.raises(ValidationError, match="visibility"):
+        services.publish(alice, "notes", [_page()])
 
 
 def test_rejects_traversal_and_server_files(alice):

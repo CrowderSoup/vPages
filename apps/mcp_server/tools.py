@@ -39,9 +39,10 @@ Each file object is one of {path, text}, {path, content_base64}, or \
 publish writes a project. mode "replace" (the default) sends every file and \
 drops the rest. mode "patch" writes only the files you send and keeps the \
 others. To refresh one file, patch that file. The result must include \
-index.html at the project root. visibility is "public" or "private". \
-publish and list return bytes and sha256 for every file so you can compare \
-them with sha256sum.
+index.html at the project root. Pass visibility ("public" or "private") only \
+when creating a project. An update leaves the current visibility alone. Call \
+set_visibility to change it. publish and list return bytes and sha256 for \
+every file so you can compare them with sha256sum.
 
 set_visibility replaces the allowlist. The allowlist is email addresses of \
 Pocket ID users who may view a private project. It does nothing for a public \
@@ -123,7 +124,13 @@ def create_upload(user) -> dict:
 
 
 @tool(EDIT)
-def publish(user, project: str, files: list[dict], visibility: str, mode: str = "replace") -> dict:
+def publish(
+    user,
+    project: str,
+    files: list[dict],
+    visibility: str = "",
+    mode: str = "replace",
+) -> dict:
     """Create or update one of your projects.
 
     `project` is the name in the URL. Each file is {path, text},
@@ -132,11 +139,13 @@ def publish(user, project: str, files: list[dict], visibility: str, mode: str = 
 
     mode "replace" (default) drops files you do not send. mode "patch" keeps
     them, so a refresh can send only the file that changed. The result must
-    include index.html. `visibility` is public or private.
+    include index.html. Pass `visibility` (public or private) only when
+    creating the project. Leave it empty on an update: this tool does not
+    change who can see a project that already exists. Use set_visibility for that.
 
     The result lists every file with bytes and sha256.
     """
-    saved = services.publish(user, project, files, visibility, mode)
+    saved = services.publish(user, project, files, visibility or None, mode)
     return services.list_projects(user) and _one(user, saved.slug)
 
 
