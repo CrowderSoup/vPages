@@ -3,16 +3,23 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f3efe6">
   <title>{% block title %}vPages{% endblock %}</title>
   {% block head %}{% endblock %}
+  <link rel="icon" href="{% static 'web/favicon.svg' %}">
   <link rel="stylesheet" href="{% static 'web/app.css' %}">
 </head>
-<body>
+<body class="{% block body %}{% endblock %}">
   <header class="top">
-    <a class="mark" href="/">vPages</a>
-    {% if user.is_authenticated and request.vpages_kind == "parent" %}
-      <form method="post" action="{% url 'logout' %}">{% csrf_token %}<button class="text" type="submit">Log out</button></form>
-    {% endif %}
+    <div class="bar">
+      <a class="mark" href="{% if request.vpages_kind == 'user' %}{{ public_url }}/{% else %}/{% endif %}"><span class="badge" aria-hidden="true"></span>vPages</a>
+      {% if user.is_authenticated and request.vpages_kind == "parent" %}
+        <div class="account">
+          <span class="handle">{{ user.handle }}</span>
+          <form method="post" action="{% url 'logout' %}">{% csrf_token %}<button class="text" type="submit">Log out</button></form>
+        </div>
+      {% endif %}
+    </div>
   </header>
   <main>
     {% if messages %}

@@ -1,66 +1,81 @@
 {% extends "base.html" %}
+{% load ui %}
 {% block title %}Your pages · vPages{% endblock %}
+{% block body %}dash{% endblock %}
 {% block content %}
   <h1>Your pages</h1>
-  <section class="project">
-    <h2>Profile</h2>
-    <p class="muted">{{ profile_url }} lists your picture, bio, and public projects. Private projects stay off it.</p>
-    <p class="url">
-      <input readonly value="{{ profile_url }}" aria-label="Profile URL">
-      <button type="button" data-copy="{{ profile_url }}">Copy</button>
-      <a href="{{ profile_url }}" target="_blank" rel="noopener">Open</a>
-    </p>
-    {% if request.user.picture_key %}
-      <img class="avatar" src="{{ profile_url }}_picture?v={{ picture_version }}" alt="">
-    {% endif %}
-    <form method="post" action="{% url 'profile-save' %}" enctype="multipart/form-data">
+  <p class="lede">Publishing happens from Claude. This page is your profile, your links, and who can see a project.</p>
+
+  <section class="panel identity">
+    <div class="identity-top">
+      {% if request.user.picture_key %}
+        <img class="avatar" src="{{ profile_url }}_picture?v={{ picture_version }}" alt="">
+      {% else %}
+        <div class="avatar letter" aria-hidden="true">{{ request.user.handle|slice:":1"|upper }}</div>
+      {% endif %}
+      <div>
+        <h2>Profile</h2>
+        <p class="muted">Public projects, your name, and a picture. Private projects stay off it.</p>
+        <div class="linkrow">
+          <code>{{ profile_url }}</code>
+          <button class="ghost" type="button" data-copy="{{ profile_url }}">Copy</button>
+          <a class="ghost" href="{{ profile_url }}" target="_blank" rel="noopener">Open</a>
+        </div>
+      </div>
+    </div>
+    <form class="fields" method="post" action="{% url 'profile-save' %}" enctype="multipart/form-data">
       {% csrf_token %}
       <label>Name <input name="display_name" maxlength="80" value="{{ request.user.display_name }}"></label>
-      <label class="stack">Bio
+      <label>Bio
         <textarea name="bio" maxlength="500" rows="5">{{ request.user.bio }}</textarea>
       </label>
-      <label>Picture <input name="picture" type="file" accept="image/png,image/jpeg,image/gif,image/webp"></label>
+      <label>Picture
+        <span class="hint">PNG, JPEG, GIF, or WebP. Up to 2 MB.</span>
+        <input name="picture" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
+      </label>
       {% if request.user.picture_key %}
-        <label><input type="checkbox" name="remove_picture"> Remove picture</label>
+        <label class="check"><input type="checkbox" name="remove_picture"> Remove picture</label>
       {% endif %}
       <button type="submit">Save profile</button>
     </form>
   </section>
 
-  <h2>Projects</h2>
-  <p class="muted">Publishing happens from Claude. This page copies links, changes who can see a project, and deletes it.</p>
+  <h2 class="section">Projects</h2>
   {% if not projects %}
-    <p>Nothing published yet. Tell Claude to publish a project to vPages.</p>
+    <p class="empty">Nothing published yet. Tell Claude to publish a project to vPages.</p>
   {% endif %}
   {% for row in projects %}
     <article class="project">
-      <header>
+      <header class="project-head">
         <h2>{{ row.project.slug }}</h2>
-        <p class="url">
-          <input readonly value="{{ row.url }}" aria-label="URL for {{ row.project.slug }}">
-          <button type="button" data-copy="{{ row.url }}">Copy</button>
-          <a href="{{ row.url }}" target="_blank" rel="noopener">Open</a>
-        </p>
-        <p class="muted">{{ row.project.get_visibility_display }} · {{ row.bytes }} bytes</p>
+        <span class="meta"><span>{{ row.bytes|filesize }}</span><span class="pill {{ row.project.visibility }}">{{ row.project.get_visibility_display }}</span></span>
       </header>
-      <form method="post" action="{% url 'project-visibility' row.project.slug %}">
-        {% csrf_token %}
-        <label>Visibility
-          <select name="visibility">
-            <option value="public" {% if row.project.visibility == "public" %}selected{% endif %}>Public</option>
-            <option value="private" {% if row.project.visibility == "private" %}selected{% endif %}>Private</option>
-          </select>
-        </label>
-        <button type="submit">Save</button>
-      </form>
+      <div class="linkrow">
+        <code>{{ row.url }}</code>
+        <button class="ghost" type="button" data-copy="{{ row.url }}">Copy</button>
+        <a class="ghost" href="{{ row.url }}" target="_blank" rel="noopener">Open</a>
+      </div>
+      <div class="toolbar">
+        <form class="inline" method="post" action="{% url 'project-visibility' row.project.slug %}">
+          {% csrf_token %}
+          <label>Visibility
+            <select name="visibility">
+              <option value="public" {% if row.project.visibility == "public" %}selected{% endif %}>Public</option>
+              <option value="private" {% if row.project.visibility == "private" %}selected{% endif %}>Private</option>
+            </select>
+          </label>
+          <button class="ghost" type="submit">Save</button>
+        </form>
+        <a class="text danger" href="{% url 'project-delete' row.project.slug %}">Delete</a>
+      </div>
       {% if row.project.visibility == "private" %}
         <div class="share">
           <h3>Shared with</h3>
           {% if not row.allowlist %}<p class="muted">Only you.</p>{% endif %}
-          <ul>
+          <ul class="chips">
             {% for email in row.allowlist %}
               <li>
-                {{ email }}
+                <span>{{ email }}</span>
                 <form method="post" action="{% url 'project-unshare' row.project.slug %}">
                   {% csrf_token %}
                   <input type="hidden" name="email" value="{{ email }}">
@@ -69,39 +84,41 @@
               </li>
             {% endfor %}
           </ul>
-          <form method="post" action="{% url 'project-share' row.project.slug %}">
+          <form class="inline" method="post" action="{% url 'project-share' row.project.slug %}">
             {% csrf_token %}
-            <label>Share to a Pocket ID email <input name="email" type="email" required></label>
-            <button type="submit">Share</button>
+            <label>Pocket ID email <input name="email" type="email" required></label>
+            <button class="ghost" type="submit">Share</button>
           </form>
         </div>
       {% endif %}
-      <p><a href="{% url 'project-delete' row.project.slug %}">Delete</a></p>
     </article>
   {% endfor %}
 
-  <section class="waitlist">
+  <section class="panel">
+    <p class="kicker">Inbox</p>
     <h2>Waitlist</h2>
     <p class="muted">{{ confirmed|length }} confirmed. A collision means two people asked for the same name, or someone asked for a name that already has an account.</p>
     {% if not confirmed and not pending %}<p>No one is waiting.</p>{% endif %}
     {% if confirmed %}
-      <table>
-        <thead><tr><th>Username</th><th>Email</th><th>Sign-in</th><th></th></tr></thead>
-        <tbody>
-          {% for row in confirmed %}
-            <tr>
-              <td>{{ row.entry.preferred_username }}</td>
-              <td>{{ row.entry.email }}</td>
-              <td>{{ row.entry.provider }}</td>
-              <td>{% if row.collision %}collision{% endif %}</td>
-            </tr>
-          {% endfor %}
-        </tbody>
-      </table>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>Username</th><th>Email</th><th>Sign-in</th><th></th></tr></thead>
+          <tbody>
+            {% for row in confirmed %}
+              <tr>
+                <td>{{ row.entry.preferred_username }}</td>
+                <td>{{ row.entry.email }}</td>
+                <td>{{ row.entry.provider }}</td>
+                <td>{% if row.collision %}<span class="error">collision</span>{% endif %}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
     {% endif %}
     {% if pending %}
       <h3>Waiting on confirmation</h3>
-      <ul>{% for entry in pending %}<li>{{ entry.preferred_username }} · {{ entry.email }} · {{ entry.provider }}</li>{% endfor %}</ul>
+      <ul class="chips">{% for entry in pending %}<li><span>{{ entry.preferred_username }} · {{ entry.email }} · {{ entry.provider }}</span></li>{% endfor %}</ul>
     {% endif %}
   </section>
 {% endblock %}

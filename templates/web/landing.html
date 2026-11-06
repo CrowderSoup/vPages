@@ -1,12 +1,14 @@
 {% extends "base.html" %}
 {% block title %}vPages{% endblock %}
+{% block body %}home{% endblock %}
 {% block content %}
-  <section class="intro">
+  <section class="hero">
     <h1>A site, at your own address.</h1>
-    <p>vPages hosts a small static site and gives it a subdomain that belongs to you. Tell Claude to publish it. The page is HTML, CSS, and JavaScript, and nothing on the server runs your code.</p>
+    <p class="lede">vPages hosts a small static site and gives it a subdomain that belongs to you. Tell Claude to publish it. The page is HTML, CSS, and JavaScript, and nothing on the server runs your code.</p>
+    <p class="example"><span>you</span>.vpages.site/<span>project</span>/</p>
   </section>
   <section class="split">
-    <div>
+    <section class="panel">
       <h2>Log in</h2>
       <p>Accounts are Pocket ID for now. If you already have one, sign in to see your projects.</p>
       {% if pocket_id_configured %}
@@ -14,8 +16,8 @@
       {% else %}
         <p class="muted">Pocket ID is not configured on this server yet.</p>
       {% endif %}
-    </div>
-    <div>
+    </section>
+    <section class="panel">
       <h2>Join the waitlist</h2>
       <p>Leave the username you want and an email. Confirming the email holds your place. It does not create a site.</p>
       <form method="post" action="{% url 'waitlist-join' %}">
@@ -28,6 +30,6 @@
         {% if error %}<p class="error">{{ error }}</p>{% endif %}
         <button type="submit">Join the waitlist</button>
       </form>
-    </div>
+    </section>
   </section>
 {% endblock %}

@@ -14,26 +14,27 @@
   {% endif %}
 {% endblock %}
 {% block content %}
-  <article class="profile">
+  <article class="who">
     {% if profile.picture_key %}
-      <img class="avatar" src="/_picture?v={{ picture_version }}" alt="">
+      <img class="avatar lg" src="/_picture?v={{ picture_version }}" alt="">
+    {% else %}
+      <div class="avatar lg letter" aria-hidden="true">{{ profile.handle|slice:":1"|upper }}</div>
     {% endif %}
     <h1>{{ profile.display_name|default:profile.handle }}</h1>
-    <p class="muted">{{ profile_host }}</p>
-    <p class="url">
-      <input readonly value="{{ profile_url }}" aria-label="Profile URL">
-      <button type="button" data-copy="{{ profile_url }}">Copy</button>
-    </p>
+    <p class="host">{{ profile_host }}</p>
     {% if profile.bio %}<p class="bio">{{ profile.bio }}</p>{% endif %}
+    <p><button class="ghost" type="button" data-copy="{{ profile_url }}">Copy link</button></p>
+  </article>
+  <section>
     <h2>Public projects</h2>
     {% if not projects %}
       <p class="muted">Nothing public yet.</p>
     {% else %}
       <ul class="works">
         {% for project in projects %}
-          <li><a href="/{{ project.slug }}/">{{ project.slug }}</a></li>
+          <li><a href="/{{ project.slug }}/"><span>{{ project.slug }}</span><span class="go">Open</span></a></li>
         {% endfor %}
       </ul>
     {% endif %}
-  </article>
+  </section>
 {% endblock %}
