@@ -46,6 +46,7 @@ ssh:
 env:
   clear:
     PUBLIC_URL: https://vpages.site
+    ADMIN_HANDLES: crowdersoup
     # Leading dot covers <handle>.vpages.site. Do not set SESSION_COOKIE_DOMAIN.
     ALLOWED_HOSTS: .vpages.site
     CSRF_TRUSTED_ORIGINS: https://vpages.site

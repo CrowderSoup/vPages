@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Profile · vPages{% endblock %}
+{% block content %}
+  <h1>Profile</h1>
+  <p class="lede">This is what people see at your address. Private projects stay off it.</p>
+
+  <section class="panel identity">
+    <div class="identity-top">
+      {% if request.user.picture_key %}
+        <img class="avatar lg" src="{{ profile_url }}_picture?v={{ picture_version }}" alt="">
+      {% else %}
+        <div class="avatar lg letter" aria-hidden="true">{{ request.user.handle|slice:":1"|upper }}</div>
+      {% endif %}
+      <div>
+        <p class="muted">Name, bio, and picture for the public page.</p>
+        <div class="linkrow">
+          <code>{{ profile_url }}</code>
+          <button class="ghost" type="button" data-copy="{{ profile_url }}">Copy</button>
+          <a class="ghost" href="{{ profile_url }}" target="_blank" rel="noopener">Open</a>
+        </div>
+      </div>
+    </div>
+    <form class="fields" method="post" action="{% url 'profile-edit' %}" enctype="multipart/form-data">
+      {% csrf_token %}
+      <label>Name <input name="display_name" maxlength="80" value="{{ request.user.display_name }}"></label>
+      <label>Bio
+        <textarea name="bio" maxlength="500" rows="5">{{ request.user.bio }}</textarea>
+      </label>
+      <label>Picture
+        <span class="hint">PNG, JPEG, GIF, or WebP. Up to 2 MB.</span>
+        <input name="picture" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
+      </label>
+      {% if request.user.picture_key %}
+        <label class="check"><input type="checkbox" name="remove_picture"> Remove picture</label>
+      {% endif %}
+      <button type="submit">Save profile</button>
+    </form>
+  </section>
+{% endblock %}

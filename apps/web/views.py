@@ -22,6 +22,7 @@ from apps.pages.access import (
 )
 from apps.pages.models import Project
 from apps.pages.names import is_label
+from apps.accounts.operators import is_operator
 from apps.pages.storage import get_store
 from apps.users.models import User
 from apps.users.profile import (
@@ -58,14 +59,11 @@ def _dashboard(request):
                 "allowlist": [g.email for g in project.grants.all()],
             }
         )
-    confirmed, pending = waitlist.review_rows()
     return render(
         request,
         "web/dashboard.html",
         {
             "projects": projects,
-            "confirmed": confirmed,
-            "pending": pending,
             "profile_url": profile_url(request.user.handle),
             "picture_version": picture_version(request.user),
         },
@@ -136,25 +134,48 @@ def profile_picture(request):
 
 @parent_only
 @login_required
-@require_POST
-def profile_save(request):
-    upload = request.FILES.get("picture")
-    if upload is not None and upload.size > PICTURE_MAX_BYTES:
-        messages.error(request, "That picture is over 2 MB.")
-        return redirect("home")
-    try:
-        update_profile(
-            request.user,
-            display_name=request.POST.get("display_name", ""),
-            bio=request.POST.get("bio", ""),
-            picture=upload.read() if upload is not None and upload.size else None,
-            remove_picture=request.POST.get("remove_picture") == "on",
-        )
-    except ValidationError as exc:
-        messages.error(request, exc.messages[0])
-    else:
-        messages.success(request, "Profile saved.")
-    return redirect("home")
+@require_http_methods(["GET", "POST"])
+def profile_edit(request):
+    if request.method == "POST":
+        upload = request.FILES.get("picture")
+        if upload is not None and upload.size > PICTURE_MAX_BYTES:
+            messages.error(request, "That picture is over 2 MB.")
+            return redirect("profile-edit")
+        try:
+            update_profile(
+                request.user,
+                display_name=request.POST.get("display_name", ""),
+                bio=request.POST.get("bio", ""),
+                picture=upload.read() if upload is not None and upload.size else None,
+                remove_picture=request.POST.get("remove_picture") == "on",
+            )
+        except ValidationError as exc:
+            messages.error(request, exc.messages[0])
+        else:
+            messages.success(request, "Profile saved.")
+        return redirect("profile-edit")
+    return render(
+        request,
+        "web/profile_edit.html",
+        {
+            "profile_url": profile_url(request.user.handle),
+            "picture_version": picture_version(request.user),
+        },
+    )
+
+
+@parent_only
+@login_required
+@require_safe
+def admin_home(request):
+    if not is_operator(request.user):
+        raise Http404()
+    confirmed, pending = waitlist.review_rows()
+    return render(
+        request,
+        "web/admin.html",
+        {"confirmed": confirmed, "pending": pending},
+    )
 
 
 @parent_only

@@ -7,7 +7,8 @@ urlpatterns = [
     # Underscore paths are not project slugs, so these don't shadow a published site.
     path("_picture", views.profile_picture, name="profile-picture"),
     path("_upload/<str:token>", views.receive_upload, name="upload"),
-    path("_profile", views.profile_save, name="profile-save"),
+    path("_profile", views.profile_edit, name="profile-edit"),
+    path("_admin", views.admin_home, name="admin-home"),
     path("waitlist/", views.waitlist_join, name="waitlist-join"),
     path("waitlist/confirm/<str:token>/", views.waitlist_confirm, name="waitlist-confirm"),
     path("auth/view/", views.auth_view, name="auth-view"),

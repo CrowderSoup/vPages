@@ -4,7 +4,7 @@
 {% block body %}dash{% endblock %}
 {% block content %}
   <h1>Your pages</h1>
-  <p class="lede">Publishing happens from Claude. This page is your profile, your links, and who can see a project.</p>
+  <p class="lede">Publishing happens from Claude. This page is your links and who can see a project.</p>
 
   <section class="panel identity">
     <div class="identity-top">
@@ -21,23 +21,9 @@
           <button class="ghost" type="button" data-copy="{{ profile_url }}">Copy</button>
           <a class="ghost" href="{{ profile_url }}" target="_blank" rel="noopener">Open</a>
         </div>
+        <p><a href="{% url 'profile-edit' %}">Edit profile</a></p>
       </div>
     </div>
-    <form class="fields" method="post" action="{% url 'profile-save' %}" enctype="multipart/form-data">
-      {% csrf_token %}
-      <label>Name <input name="display_name" maxlength="80" value="{{ request.user.display_name }}"></label>
-      <label>Bio
-        <textarea name="bio" maxlength="500" rows="5">{{ request.user.bio }}</textarea>
-      </label>
-      <label>Picture
-        <span class="hint">PNG, JPEG, GIF, or WebP. Up to 2 MB.</span>
-        <input name="picture" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
-      </label>
-      {% if request.user.picture_key %}
-        <label class="check"><input type="checkbox" name="remove_picture"> Remove picture</label>
-      {% endif %}
-      <button type="submit">Save profile</button>
-    </form>
   </section>
 
   <h2 class="section">Projects</h2>
@@ -93,32 +79,4 @@
       {% endif %}
     </article>
   {% endfor %}
-
-  <section class="panel">
-    <p class="kicker">Inbox</p>
-    <h2>Waitlist</h2>
-    <p class="muted">{{ confirmed|length }} confirmed. A collision means two people asked for the same name, or someone asked for a name that already has an account.</p>
-    {% if not confirmed and not pending %}<p>No one is waiting.</p>{% endif %}
-    {% if confirmed %}
-      <div class="tablewrap">
-        <table>
-          <thead><tr><th>Username</th><th>Email</th><th>Sign-in</th><th></th></tr></thead>
-          <tbody>
-            {% for row in confirmed %}
-              <tr>
-                <td>{{ row.entry.preferred_username }}</td>
-                <td>{{ row.entry.email }}</td>
-                <td>{{ row.entry.provider }}</td>
-                <td>{% if row.collision %}<span class="error">collision</span>{% endif %}</td>
-              </tr>
-            {% endfor %}
-          </tbody>
-        </table>
-      </div>
-    {% endif %}
-    {% if pending %}
-      <h3>Waiting on confirmation</h3>
-      <ul class="chips">{% for entry in pending %}<li><span>{{ entry.preferred_username }} · {{ entry.email }} · {{ entry.provider }}</span></li>{% endfor %}</ul>
-    {% endif %}
-  </section>
 {% endblock %}

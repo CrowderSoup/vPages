@@ -15,6 +15,8 @@
       <a class="mark" href="{% if request.vpages_kind == 'user' %}{{ public_url }}/{% else %}/{% endif %}"><span class="badge" aria-hidden="true"></span>vPages</a>
       {% if user.is_authenticated and request.vpages_kind == "parent" %}
         <div class="account">
+          <a class="nav" href="{% url 'profile-edit' %}">Profile</a>
+          {% if is_operator %}<a class="nav" href="{% url 'admin-home' %}">Admin</a>{% endif %}
           <span class="handle">{{ user.handle }}</span>
           <form method="post" action="{% url 'logout' %}">{% csrf_token %}<button class="text" type="submit">Log out</button></form>
         </div>

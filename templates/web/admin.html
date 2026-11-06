@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Admin · vPages{% endblock %}
+{% block body %}dash{% endblock %}
+{% block content %}
+  <p class="kicker">Admin</p>
+  <h1>Waitlist</h1>
+  <p class="muted">{{ confirmed|length }} confirmed. A collision means two people asked for the same name, or someone asked for a name that already has an account.</p>
+  {% if not confirmed and not pending %}<p>No one is waiting.</p>{% endif %}
+  {% if confirmed %}
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>Username</th><th>Email</th><th>Sign-in</th><th></th></tr></thead>
+        <tbody>
+          {% for row in confirmed %}
+            <tr>
+              <td>{{ row.entry.preferred_username }}</td>
+              <td>{{ row.entry.email }}</td>
+              <td>{{ row.entry.provider }}</td>
+              <td>{% if row.collision %}<span class="error">collision</span>{% endif %}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% endif %}
+  {% if pending %}
+    <h2>Waiting on confirmation</h2>
+    <ul class="chips">{% for entry in pending %}<li><span>{{ entry.preferred_username }} · {{ entry.email }} · {{ entry.provider }}</span></li>{% endfor %}</ul>
+  {% endif %}
+{% endblock %}

@@ -27,6 +27,10 @@ CSRF_TRUSTED_ORIGINS = env("CSRF_TRUSTED_ORIGINS")
 PUBLIC_URL = env("PUBLIC_URL", default="http://localhost:8000").rstrip("/")
 PARENT_HOST = urlparse(PUBLIC_URL).hostname or "localhost"
 MCP_RESOURCE_URL = f"{PUBLIC_URL}/mcp"
+# Waitlist review lives at /_admin. Other logged-in people do not see it.
+ADMIN_HANDLES = frozenset(
+    part.strip().lower() for part in env.list("ADMIN_HANDLES", default=["crowdersoup"]) if part.strip()
+)
 
 # kamal-proxy terminates TLS and sets X-Forwarded-Proto.
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
