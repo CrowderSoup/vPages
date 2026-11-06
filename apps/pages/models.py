@@ -31,6 +31,7 @@ class ProjectFile(models.Model):
     path = models.CharField(max_length=240)
     storage_key = models.CharField(max_length=255)
     size = models.PositiveIntegerField()
+    sha256 = models.CharField(max_length=64, blank=True)
     content_type = models.CharField(max_length=128)
 
     class Meta:
@@ -55,3 +56,20 @@ class ProjectGrant(models.Model):
 
     def __str__(self):
         return self.email
+
+
+class Upload(models.Model):
+    """One file staged by PUT, then named by publish. The URL token is the secret."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="uploads")
+    token_hash = models.CharField(max_length=64, unique=True)
+    storage_key = models.CharField(max_length=255, blank=True)
+    size = models.PositiveIntegerField(null=True, blank=True)
+    sha256 = models.CharField(max_length=64, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    consumed_at = models.DateTimeField(null=True, blank=True)
+
+    def __str__(self):
+        return str(self.id)

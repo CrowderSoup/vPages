@@ -1,8 +1,12 @@
+import hashlib
+
 import pytest
 from django.core.exceptions import ValidationError
+from django.test import Client
 
 from apps.pages import services
 from apps.pages.models import ProjectFile
+from apps.pages.storage import get_store
 from apps.users.models import User
 
 
@@ -80,6 +84,63 @@ def test_delete_needs_a_matching_token(alice):
         services.delete_project(alice, "hello", "nope")
     services.delete_project(alice, "hello", token)
     assert not alice.projects.exists()
+
+
+def test_publish_reports_size_and_sha256(alice):
+    project = services.publish(alice, "hello", [_page("hi")], "public")
+    summary = services.list_projects(alice)[0]
+    digest = hashlib.sha256(b"hi").hexdigest()
+    assert summary["files"] == [{"path": "index.html", "bytes": 2, "sha256": digest}]
+    assert project.files.get().sha256 == digest
+
+
+def _put(slot, body, host=None):
+    token = slot["url"].rsplit("/", 1)[-1]
+    kwargs = {"content_type": "application/octet-stream"}
+    if host:
+        kwargs["HTTP_HOST"] = host
+    return Client().put(f"/_upload/{token}", data=body, **kwargs)
+
+
+def test_upload_is_published_by_id_and_patch_keeps_the_rest(alice):
+    slot = services.create_upload(alice)
+    body = b'{"route":"long"}'
+    put = _put(slot, body)
+    assert put.status_code == 200
+    assert put.json()["sha256"] == hashlib.sha256(body).hexdigest()
+    assert _put(slot, body, host="alice.testserver").status_code == 404
+    services.publish(
+        alice,
+        "hello",
+        [_page("home"), {"path": "data.json", "upload_id": slot["id"]}],
+        "public",
+    )
+    css = services.create_upload(alice)
+    assert _put(css, b"body{}").status_code == 200
+    services.publish(alice, "hello", [{"path": "app.css", "upload_id": css["id"]}], "public", mode="patch")
+    files = {item.path: item for item in ProjectFile.objects.filter(project__slug="hello")}
+    assert set(files) == {"index.html", "data.json", "app.css"}
+    assert get_store().get(files["data.json"].storage_key) == body
+    assert get_store().get(files["index.html"].storage_key) == b"home"
+    assert _put(slot, b"again").status_code == 404
+
+
+def test_upload_must_belong_to_you_and_be_filled(alice):
+    other = User.objects.create_user("sam", email="sam@example.com", handle="sam")
+    slot = services.create_upload(alice)
+    with pytest.raises(ValidationError, match="uploaded"):
+        services.publish(other, "hello", [_page(), {"path": "data.json", "upload_id": slot["id"]}], "public")
+    with pytest.raises(ValidationError, match="uploaded"):
+        services.publish(alice, "hello", [_page(), {"path": "data.json", "upload_id": slot["id"]}], "public")
+
+
+def test_patch_requires_an_index_somewhere(alice):
+    with pytest.raises(ValidationError, match="index.html"):
+        services.publish(alice, "hello", [{"path": "app.css", "text": "body{}"}], "public", mode="patch")
+    services.publish(alice, "hello", [_page("stay")], "public")
+    services.publish(alice, "hello", [{"path": "app.css", "text": "body{}"}], "public", mode="patch")
+    stored = {item.path: item for item in ProjectFile.objects.filter(project__owner=alice)}
+    assert get_store().get(stored["index.html"].storage_key) == b"stay"
 
 
 def test_allowlist_replaces_and_skips_the_owner(alice):

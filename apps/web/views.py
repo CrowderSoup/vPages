@@ -3,8 +3,9 @@ from urllib.parse import urlencode
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
-from django.core.exceptions import ValidationError
-from django.http import Http404, HttpResponse
+from django.core.exceptions import RequestDataTooBig, ValidationError
+from django.http import Http404, HttpResponse, JsonResponse
+from django.views.decorators.csrf import csrf_exempt
 from django.shortcuts import redirect, render
 from django.views.decorators.http import require_http_methods, require_POST, require_safe
 
@@ -96,6 +97,25 @@ def profile(request):
     response["X-Content-Type-Options"] = "nosniff"
     response["Referrer-Policy"] = "same-origin"
     return response
+
+
+@csrf_exempt
+@parent_only
+@require_http_methods(["PUT", "POST"])
+def receive_upload(request, token):
+    """Raw bytes for one create_upload URL. The token is the credential, not the session."""
+    try:
+        length = request.META.get("CONTENT_LENGTH") or ""
+        if length.isdigit() and int(length) > settings.MAX_FILE_BYTES:
+            raise ValidationError("That file is over the per-file size cap.")
+        try:
+            body = request.body
+        except RequestDataTooBig as exc:
+            raise ValidationError("That file is over the per-file size cap.") from exc
+        result = services.write_upload(token, body)
+    except ValidationError as exc:
+        return HttpResponse(exc.messages[0], status=400, content_type="text/plain")
+    return JsonResponse(result)
 
 
 @user_only

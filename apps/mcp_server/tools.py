@@ -1,7 +1,7 @@
 """MCP tools. The signed-in person is the Pocket ID user on the token.
 
-Callers never pass a username. publish replaces the whole project.
-delete asks for a confirm token first.
+Callers never pass a username. Large files go up with create_upload, then
+publish names them. delete asks for a confirm token first.
 """
 
 from __future__ import annotations
@@ -29,10 +29,19 @@ vPages publishes a static site for the signed-in person. Their address is \
 https://<their-handle>.vpages.site/<project>/. You do not choose or pass the \
 username; it comes from their login.
 
-publish replaces the whole project. Send every file. One of them must be \
-index.html at the project root. Use text for HTML, CSS, and JS, and \
-content_base64 for images and other binary files. visibility is "public" \
-or "private".
+Do not paste a file into a tool call when it is already on disk. Call \
+create_upload once per file, PUT the raw bytes to the returned url \
+(curl -sS -T ./data.json "<url>"), then publish with {path, upload_id}. \
+text and content_base64 are only for short files you are writing in the call. \
+Each file object is one of {path, text}, {path, content_base64}, or \
+{path, upload_id}.
+
+publish writes a project. mode "replace" (the default) sends every file and \
+drops the rest. mode "patch" writes only the files you send and keeps the \
+others. To refresh one file, patch that file. The result must include \
+index.html at the project root. visibility is "public" or "private". \
+publish and list return bytes and sha256 for every file so you can compare \
+them with sha256sum.
 
 set_visibility replaces the allowlist. The allowlist is email addresses of \
 Pocket ID users who may view a private project. It does nothing for a public \
@@ -40,8 +49,7 @@ project until the project is private.
 
 delete is two steps. Call it with the project name and no confirm_token. \
 Read the summary, then call it again with the confirm_token you were given \
-to actually delete it. There is no partial save. To change a site, publish \
-the whole thing again."""
+to actually delete it."""
 
 server = MCPServer(
     "vpages",
@@ -103,13 +111,32 @@ def _run(fn, args, kwargs):
 
 
 @tool(EDIT)
-def publish(user, project: str, files: list[dict], visibility: str) -> dict:
-    """Create or overwrite one of your projects.
+def create_upload(user) -> dict:
+    """Reserve a one-file upload URL.
 
-    `project` is the name in the URL. `files` is a list of {path, text} or
-    {path, content_base64}. Include index.html. `visibility` is public or private.
+    PUT the raw file bytes to `url` from disk. Do not paste the file into a
+    tool argument. Then pass `id` to publish as upload_id.
+
+    curl -sS -T ./data.json "<url>"
     """
-    saved = services.publish(user, project, files, visibility)
+    return services.create_upload(user)
+
+
+@tool(EDIT)
+def publish(user, project: str, files: list[dict], visibility: str, mode: str = "replace") -> dict:
+    """Create or update one of your projects.
+
+    `project` is the name in the URL. Each file is {path, text},
+    {path, content_base64}, or {path, upload_id}. For a file already on disk,
+    create_upload and curl it, then pass upload_id. Do not paste large files.
+
+    mode "replace" (default) drops files you do not send. mode "patch" keeps
+    them, so a refresh can send only the file that changed. The result must
+    include index.html. `visibility` is public or private.
+
+    The result lists every file with bytes and sha256.
+    """
+    saved = services.publish(user, project, files, visibility, mode)
     return services.list_projects(user) and _one(user, saved.slug)
 
 
@@ -122,7 +149,7 @@ def _one(user, slug: str) -> dict:
 
 @tool(READ_ONLY, name="list")
 def list_projects(user) -> dict:
-    """Your projects: name, URL, visibility, size, files, and allowlist."""
+    """Your projects: name, URL, visibility, size, files (path, bytes, sha256), and allowlist."""
     return {"projects": services.list_projects(user)}
 
 

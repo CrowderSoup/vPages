@@ -179,6 +179,8 @@ MAX_FILE_BYTES = env.int("MAX_FILE_BYTES", default=5 * 1024 * 1024)
 MAX_PROJECT_BYTES = env.int("MAX_PROJECT_BYTES", default=20 * 1024 * 1024)
 MAX_USER_BYTES = env.int("MAX_USER_BYTES", default=200 * 1024 * 1024)
 MAX_FILES_PER_PROJECT = env.int("MAX_FILES_PER_PROJECT", default=200)
+# A staged upload is one published file, sent as the raw request body.
+DATA_UPLOAD_MAX_MEMORY_SIZE = MAX_FILE_BYTES
 
 # Resend SMTP. Username is the literal "resend". The password is the API key.
 EMAIL_BACKEND = env("EMAIL_BACKEND", default="django.core.mail.backends.console.EmailBackend")

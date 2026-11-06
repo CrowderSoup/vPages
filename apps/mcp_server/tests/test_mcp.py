@@ -1,4 +1,8 @@
+import hashlib
+from urllib.parse import urlparse
+
 import pytest
+from django.test import Client
 
 from apps.users.models import User
 
@@ -33,6 +37,33 @@ def test_publish_uses_the_token_user_not_a_passed_name(alice, avery, connect):
     assert saved["project"] == "plan"
     assert client.call("list")["projects"][0]["project"] == "plan"
     assert avery.projects.count() == 0
+
+
+def test_create_upload_then_patch_from_the_tool(alice, connect):
+    client = connect(alice)
+    slot = client.call("create_upload")
+    body = b'{"laps":[1,2,3]}'
+    put = Client().put(urlparse(slot["url"]).path, data=body, content_type="application/octet-stream")
+    assert put.status_code == 200
+    saved = client.call(
+        "publish",
+        project="plan",
+        files=[{"path": "index.html", "upload_id": slot["id"]}],
+        visibility="public",
+    )
+    assert saved["files"] == [
+        {"path": "index.html", "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+    ]
+    css = client.call("create_upload")
+    Client().put(urlparse(css["url"]).path, data=b"body{}", content_type="application/octet-stream")
+    patched = client.call(
+        "publish",
+        project="plan",
+        files=[{"path": "app.css", "upload_id": css["id"]}],
+        visibility="public",
+        mode="patch",
+    )
+    assert [item["path"] for item in patched["files"]] == ["app.css", "index.html"]
 
 
 def test_delete_is_two_steps(alice, connect):
