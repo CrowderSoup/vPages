@@ -44,7 +44,8 @@ def test_dashboard_shows_how_to_connect_claude(alice):
     assert "http://testserver/mcp" in body
     assert "Register automatically" in body
     assert "https://claude.ai/customize/connectors" in body
-    assert "Add the connector above" in body
+    assert "Add the connector below" in body
+    assert body.index(">Projects<") < body.index('id="connect"')
     assert "<details open>" in body
 
     from oauth2_provider.models import get_application_model
