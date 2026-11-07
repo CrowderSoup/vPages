@@ -24,6 +24,10 @@ proxy:
   # TLS on stops kamal-proxy from forwarding X-Forwarded-For unless this
   # is set. The waitlist rate limit reads that header.
   forward_headers: true
+  # Claude holds subscriptions/listen open as an event stream. Buffering the
+  # response hides that stream until it ends, so Claude waits out its read timeout.
+  buffering:
+    responses: false
   app_port: 8000
   healthcheck:
     path: /healthz

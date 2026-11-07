@@ -34,4 +34,4 @@ Sign-in redirects stay on the parent host. Login and Connect post on this site, 
 
 ## Not done yet
 
-Deploy with `kamal deploy` from a checkout that has `.kamal/secrets`. The wildcard certificate is not issued by Kamal. `SSL_CERTIFICATE_PEM` and `SSL_PRIVATE_KEY_PEM` are a DNS-01 certificate for `vpages.site` and `*.vpages.site`. Renew it before it expires and deploy again. The app serves files itself so a private project can be gated. A public CDN in front is a later choice.
+Deploy with `kamal deploy` from a checkout that has `.kamal/secrets`. The proxy does not buffer responses, so Claude's subscription stream is delivered while it is still open. The wildcard certificate is not issued by Kamal. `SSL_CERTIFICATE_PEM` and `SSL_PRIVATE_KEY_PEM` are a DNS-01 certificate for `vpages.site` and `*.vpages.site`. Renew it before it expires and deploy again. The app serves files itself so a private project can be gated. A public CDN in front is a later choice.
