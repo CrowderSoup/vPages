@@ -4,7 +4,7 @@
 {% block content %}
   <p class="kicker">Admin</p>
   <h1>Waitlist</h1>
-  <p class="muted">{{ confirmed|length }} confirmed. A collision means two people asked for the same name, or someone asked for a name that already has an account.</p>
+  <p class="muted">{{ confirmed|length }} confirmed. A confirmed username is held. A collision means that name is also an account, or more than one confirmed row has it.</p>
   {% if not confirmed and not pending %}<p>No one is waiting.</p>{% endif %}
   {% if confirmed %}
     <div class="tablewrap">

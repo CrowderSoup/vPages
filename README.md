@@ -6,7 +6,7 @@ The handle comes from their Pocket ID login. Callers never pass it. Each person 
 
 ## What v1 does
 
-- Landing page: Pocket ID login, and a waitlist (username, email, confirmation link, honeypot, rate limit). The sign-in provider is inferred from the email domain.
+- Landing page: Pocket ID login, and a waitlist (username, email, confirmation link, honeypot, rate limit). Confirming the email holds that username. Joining does not create a site. The sign-in provider is inferred from the email domain.
 - Dashboard, once you are logged in: copy a project URL, open it, change public/private, share a private project with a Pocket ID email, delete it in two steps. No uploader. The same page explains how to add the Claude connector. The remote MCP address is `{PUBLIC_URL}/mcp`. Claude has to register itself (dynamic client registration). Its published client identity is not accepted. Name, bio, and picture for `https://<handle>.vpages.site/` are edited at `/_profile`. That public page lists public projects only.
 - Waitlist review is `/_admin`, and only the handles in `ADMIN_HANDLES` (default `crowdersoup`) can open it. Other logins get a 404. Joining the list stays on the public landing page.
 - MCP tools on `/mcp`: `create_upload`, `publish`, `list`, `set_visibility`, `delete`. `delete` returns a confirm token first. `publish` sets visibility only when it creates a project. An update leaves that setting alone.

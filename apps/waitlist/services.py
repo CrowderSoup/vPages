@@ -1,4 +1,4 @@
-"""Waitlist joins. A row counts only after the person opens the confirmation link."""
+"""Waitlist joins. A row counts, and holds its username, only after confirmation."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.mail import send_mail
 from django.core.validators import validate_email
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Count
 from django.urls import reverse
 from django.utils import timezone
@@ -17,7 +17,7 @@ from django.utils import timezone
 from apps.pages.names import RESERVED, is_label, normalize_label, provider_for_email
 from apps.users.models import User
 
-from .models import WaitlistAttempt, WaitlistEntry, hash_token
+from .models import WaitlistAttempt, WaitlistEntry, hash_token, username_held_by_someone_else
 
 IP_LIMIT = 8
 IP_WINDOW = timedelta(hours=1)
@@ -34,7 +34,7 @@ def client_ip(request) -> str:
     return request.META.get("REMOTE_ADDR") or "0.0.0.0"
 
 
-def check_username(raw: str) -> str:
+def check_username(raw: str, email: str = "") -> str:
     label = normalize_label(raw)
     if not is_label(label) or label in RESERVED:
         raise ValidationError(
@@ -43,6 +43,8 @@ def check_username(raw: str) -> str:
         )
     if User.objects.filter(handle=label).exists():
         raise ValidationError(f"{label} is already in use.")
+    if username_held_by_someone_else(label, email):
+        raise ValidationError(f"{label} is already held.")
     return label
 
 
@@ -66,7 +68,7 @@ def join(ip: str, username: str, email: str) -> str:
         raise ValidationError("Enter an email address.") from exc
     if rate_limited(ip, email):
         raise ValidationError("Too many attempts from here. Try again later.")
-    label = check_username(username)
+    label = check_username(username, email)
     existing = WaitlistEntry.objects.filter(email=email).first()
     if existing and existing.confirmed:
         return "already"
@@ -99,15 +101,30 @@ def join(ip: str, username: str, email: str) -> str:
 
 
 def confirm(token: str) -> WaitlistEntry:
-    entry = WaitlistEntry.objects.filter(token_hash=hash_token(token or "")).first()
-    if entry is None:
-        raise ValidationError("This confirmation link doesn't work. Join the list again.")
-    if entry.confirmed_at:
-        return entry
-    if not entry.confirmation_open():
-        raise ValidationError("That link has expired. Join the list again.")
-    entry.confirmed_at = timezone.now()
-    entry.save(update_fields=["confirmed_at"])
+    with transaction.atomic():
+        entry = (
+            WaitlistEntry.objects.select_for_update()
+            .filter(token_hash=hash_token(token or ""))
+            .first()
+        )
+        if entry is None:
+            raise ValidationError("This confirmation link doesn't work. Join the list again.")
+        if entry.confirmed_at:
+            return entry
+        if not entry.confirmation_open():
+            raise ValidationError("That link has expired. Join the list again.")
+        if username_held_by_someone_else(entry.preferred_username, entry.email):
+            raise ValidationError(
+                f"{entry.preferred_username} is already held. Join the list again with a different username."
+            )
+        entry.confirmed_at = timezone.now()
+        try:
+            with transaction.atomic():
+                entry.save(update_fields=["confirmed_at"])
+        except IntegrityError:
+            raise ValidationError(
+                f"{entry.preferred_username} is already held. Join the list again with a different username."
+            ) from None
     return entry
 
 
@@ -139,6 +156,6 @@ def _message(entry: WaitlistEntry, token: str) -> str:
     return (
         f"Someone asked for the vPages username {entry.preferred_username} with this email address.\n\n"
         f"Confirm it: {link}\n\n"
-        "The link expires in two days. Confirming puts you on the waitlist. "
+        "The link expires in two days. Confirming holds this username for you. "
         "It does not create an account or a site.\n"
     )

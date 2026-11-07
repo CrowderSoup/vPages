@@ -4,12 +4,12 @@
   <section class="narrow">
     {% if status == "joined" %}
       <h1>Check your email.</h1>
-      <p class="lede">Open the confirmation link and the spot is yours. It expires in two days.</p>
+      <p class="lede">Open the confirmation link and that username is held for you. The link expires in two days.</p>
     {% elif status == "already" %}
       <h1>You're already on the list.</h1>
     {% elif status == "confirmed" %}
       <h1>You're on the list.</h1>
-      <p class="lede">{{ entry.preferred_username }} is the username you asked for, tied to {{ entry.email }}.</p>
+      <p class="lede">{{ entry.preferred_username }} is held for {{ entry.email }}. It does not create a site yet.</p>
     {% else %}
       <h1>That link didn't work.</h1>
       <p class="error">{{ error }}</p>

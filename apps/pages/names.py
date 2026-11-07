@@ -90,22 +90,35 @@ def provider_for_email(email: str) -> str:
 def handle_for_new_user(claims: dict, sub: str) -> str:
     """Pick a free subdomain for a first Pocket ID sign-in.
 
-    preferred_username wins. If it is missing, reserved, or already a
-    person's handle, derive a stable label from the Pocket ID `sub` so two
-    people never share an origin.
+    preferred_username wins. If it is missing, reserved, already a person's
+    handle, or held by someone else's confirmed waitlist row, derive a
+    stable label from the Pocket ID `sub` so two people never share an origin.
+    The person who confirmed that username still receives it.
     """
+    from apps.waitlist.models import username_held_by_someone_else
+
     User = get_user_model()
+    email = (claims.get("email") or "").strip().lower()
     raw = (claims.get("preferred_username") or "").strip()
-    if not raw and claims.get("email"):
-        raw = claims["email"].split("@", 1)[0]
+    if not raw and email:
+        raw = email.split("@", 1)[0]
     label = normalize_label(raw)
-    if is_label(label) and label not in RESERVED and not User.objects.filter(handle=label).exists():
+
+    def free(candidate: str) -> bool:
+        return (
+            is_label(candidate)
+            and candidate not in RESERVED
+            and not User.objects.filter(handle=candidate).exists()
+            and not username_held_by_someone_else(candidate, email)
+        )
+
+    if free(label):
         return label
     digest = hashlib.sha256((sub or label or "user").encode()).hexdigest()[:6]
     base = label if is_label(label) and label not in RESERVED else "user"
     base = base[:56].rstrip("-") or "user"
     candidate = f"{base}-{digest}"
-    if not User.objects.filter(handle=candidate).exists():
+    if free(candidate):
         return candidate
     extra = hashlib.sha256(f"{sub}:{candidate}".encode()).hexdigest()[:4]
     return f"{base[:51].rstrip('-')}-{digest}-{extra}"

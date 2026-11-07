@@ -15,6 +15,14 @@ class WaitlistEntry(models.Model):
 
     class Meta:
         ordering = ["-confirmed_at", "-created_at"]
+        constraints = [
+            # One confirmed row owns a username. Unconfirmed requests do not.
+            models.UniqueConstraint(
+                fields=["preferred_username"],
+                condition=models.Q(confirmed_at__isnull=False),
+                name="waitlist_confirmed_username_held",
+            )
+        ]
 
     @property
     def confirmed(self) -> bool:
@@ -34,3 +42,12 @@ class WaitlistAttempt(models.Model):
 
 def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def username_held_by_someone_else(label: str, email: str = "") -> bool:
+    """A confirmed waitlist row owns this name, and it is not this email's row."""
+    held = WaitlistEntry.objects.filter(preferred_username=label, confirmed_at__isnull=False)
+    owner = (email or "").strip().lower()
+    if owner:
+        held = held.exclude(email=owner)
+    return held.exists()

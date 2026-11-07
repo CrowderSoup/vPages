@@ -26,8 +26,8 @@ def test_join_sends_a_link_and_does_not_count_until_confirm(db):
     assert entry.preferred_username == "ada"
     assert entry.provider == "google"
     assert entry.confirmed_at is None
-    link = re.search(r"https?://\S+", mail.outbox[0].body).group(0)
-    token = link.rstrip("/").rsplit("/", 1)[-1]
+    assert "holds this username" in mail.outbox[0].body
+    token = _token(mail.outbox[0].body)
     confirmed = confirm(token)
     assert confirmed.confirmed_at is not None
     assert confirm(token).confirmed_at == confirmed.confirmed_at
@@ -53,16 +53,40 @@ def test_reserved_and_taken_names_are_rejected(db):
         join("10.0.0.2", "alice", "b@gmail.com")
 
 
-def test_two_people_can_ask_for_the_same_name(db):
+def _token(message: str) -> str:
+    link = re.search(r"https?://\S+", message).group(0)
+    return link.rstrip("/").rsplit("/", 1)[-1]
+
+
+def test_confirming_holds_the_username(db):
     join("127.0.0.1", "ada", "a@gmail.com")
     join("127.0.0.2", "ada", "b@outlook.com")
-    for entry in WaitlistEntry.objects.all():
-        entry.confirmed_at = timezone.now()
-        entry.save(update_fields=["confirmed_at"])
+    first, second = list(WaitlistEntry.objects.order_by("id"))
+    confirm(_token(mail.outbox[0].body))
+    with pytest.raises(ValidationError, match="already held"):
+        confirm(_token(mail.outbox[1].body))
+    first.refresh_from_db()
+    second.refresh_from_db()
+    assert first.confirmed_at is not None
+    assert second.confirmed_at is None
+    with pytest.raises(ValidationError, match="already held"):
+        join("127.0.0.3", "ada", "c@icloud.com")
     rows, pending = review_rows()
-    assert pending == []
-    assert len(rows) == 2
-    assert all(row["collision"] for row in rows)
+    assert len(rows) == 1
+    assert rows[0]["entry"].email == "a@gmail.com"
+    assert rows[0]["collision"] is False
+    assert [entry.email for entry in pending] == ["b@outlook.com"]
+
+
+def test_the_holder_can_sign_in_under_that_name(db):
+    from apps.pages.names import handle_for_new_user
+
+    join("127.0.0.1", "ada", "ada@gmail.com")
+    confirm(_token(mail.outbox[0].body))
+    assert handle_for_new_user({"preferred_username": "ada", "email": "ada@gmail.com"}, "sub-ada") == "ada"
+    other = handle_for_new_user({"preferred_username": "ada", "email": "other@example.com"}, "sub-other")
+    assert other != "ada"
+    assert other.startswith("ada-")
 
 
 def test_expired_link_does_not_confirm(db):
@@ -70,8 +94,7 @@ def test_expired_link_does_not_confirm(db):
     entry = WaitlistEntry.objects.get()
     entry.confirm_expires_at = timezone.now() - timedelta(hours=1)
     entry.save(update_fields=["confirm_expires_at"])
-    link = re.search(r"https?://\S+", mail.outbox[0].body).group(0)
-    token = link.rstrip("/").rsplit("/", 1)[-1]
+    token = _token(mail.outbox[0].body)
     with pytest.raises(ValidationError, match="expired"):
         confirm(token)
     assert WaitlistEntry.objects.get().confirmed_at is None

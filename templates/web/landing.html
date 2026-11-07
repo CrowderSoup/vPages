@@ -22,7 +22,7 @@
     </section>
     <section class="panel">
       <h2>Join the waitlist</h2>
-      <p>Leave the username you want and an email. Confirming the email holds your place. It does not create a site.</p>
+      <p>Leave the username you want and an email. Confirm the email and that username is held for you. It does not create a site.</p>
       <form method="post" action="{% url 'waitlist-join' %}">
         {% csrf_token %}
         <label>Username <input name="username" autocomplete="off" required value="{{ username|default:'' }}"></label>
