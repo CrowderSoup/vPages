@@ -75,10 +75,34 @@ def test_dashboard_saves_a_title_and_a_new_slug(alice):
     assert "http://alice.testserver/notes/" in body
     assert 'value="notes"' in body
     assert "Old addresses: hello" in body
+    assert 'aria-label="Title"' in body
+    assert 'aria-label="Slug"' in body
+    assert 'name="visibility" value="private"' in body
+    assert "<select" not in body
+    assert 'aria-label="Delete notes"' in body
     services.publish(alice, "other", [{"path": "index.html", "text": "x"}], "public")
     client.post("/projects/notes/details/", {"title": "Field notes", "slug": "other"})
     assert alice.projects.get(pk=project.pk).slug == "notes"
     assert "already a project" in client.get("/").content.decode()
+
+
+def test_visibility_toggle_keeps_the_allowlist(alice):
+    services.publish(alice, "hello", [{"path": "index.html", "text": "hi"}], "private")
+    services.add_grant(alice, "hello", "avery@example.com")
+    client = Client()
+    client.force_login(alice)
+    opened = client.post("/projects/hello/visibility/", {"visibility": "public"})
+    assert opened.status_code == 302
+    project = alice.projects.get(slug="hello")
+    assert project.visibility == "public"
+    assert list(project.grants.values_list("email", flat=True)) == ["avery@example.com"]
+    body = client.get("/").content.decode()
+    assert 'name="visibility" value="private"' in body
+    assert 'aria-label="Make private"' in body
+    client.post("/projects/hello/visibility/", {"visibility": "private"})
+    project.refresh_from_db()
+    assert project.visibility == "private"
+    assert list(project.grants.values_list("email", flat=True)) == ["avery@example.com"]
 
 
 def test_dashboard_shows_how_to_connect_claude(alice):

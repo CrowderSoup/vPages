@@ -33,40 +33,41 @@
   {% for row in projects %}
     <article class="project">
       <header class="project-head">
-        <div class="project-title">
-          <h2>{{ row.project.title|default:row.project.slug }}</h2>
-          {% if row.project.title %}<p class="slug">{{ row.project.slug }}</p>{% endif %}
-          <p class="when"><time class="updated" datetime="{{ row.project.updated_at|date:'c' }}">Updated {{ row.project.updated_at|date:"M j, Y, g:i A" }} UTC</time></p>
+        <form class="names" method="post" action="{% url 'project-details' row.project.slug %}">
+          {% csrf_token %}
+          <input class="title" name="title" maxlength="80" autocomplete="off" aria-label="Title" placeholder="{{ row.project.slug }}" value="{{ row.project.title }}">
+          <input class="slug" name="slug" maxlength="63" required autocapitalize="none" spellcheck="false" autocomplete="off" aria-label="Slug" title="The address. Changing it keeps this project, and the old address redirects." value="{{ row.project.slug }}">
+        </form>
+        <div class="project-actions">
+          <form method="post" action="{% url 'project-visibility' row.project.slug %}">
+            {% csrf_token %}
+            <input type="hidden" name="visibility" value="{% if row.project.visibility == 'public' %}private{% else %}public{% endif %}">
+            <button class="switch {{ row.project.visibility }}" type="submit" aria-pressed="{% if row.project.visibility == 'public' %}true{% else %}false{% endif %}" aria-label="{% if row.project.visibility == 'public' %}Make private{% else %}Make public{% endif %}">
+              <span class="knob" aria-hidden="true"></span>
+              {{ row.project.get_visibility_display }}
+            </button>
+          </form>
+          <a class="icon danger" href="{% url 'project-delete' row.project.slug %}" aria-label="Delete {{ row.project.slug }}">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 7h16"/>
+              <path d="M9 7V5h6v2"/>
+              <path d="M7 7l1 12h8l1-12"/>
+            </svg>
+          </a>
         </div>
-        <span class="meta"><span>{{ row.bytes|filesize }}</span><span class="pill {{ row.project.visibility }}">{{ row.project.get_visibility_display }}</span></span>
       </header>
-      <form class="names" method="post" action="{% url 'project-details' row.project.slug %}">
-        {% csrf_token %}
-        <label>Title <input name="title" maxlength="80" autocomplete="off" value="{{ row.project.title }}"></label>
-        <label>Slug <input name="slug" maxlength="63" required autocapitalize="none" spellcheck="false" autocomplete="off" value="{{ row.project.slug }}"></label>
-        <button class="ghost" type="submit">Save</button>
-        <p class="hint">The slug is the address. Changing it keeps this project. The old address redirects, and Claude can still refer to it.</p>
-        {% if row.project.aliases.all %}
-          <p class="hint">Old addresses: {% for alias in row.project.aliases.all %}{{ alias.slug }}{% if not forloop.last %}, {% endif %}{% endfor %}.</p>
-        {% endif %}
-      </form>
+      <p class="facts">
+        <time class="updated" datetime="{{ row.project.updated_at|date:'c' }}">Updated {{ row.project.updated_at|date:"M j, Y, g:i A" }} UTC</time>
+        <span aria-hidden="true">·</span>
+        <span>{{ row.bytes|filesize }}</span>
+      </p>
+      {% if row.project.aliases.all %}
+        <p class="hint">Old addresses: {% for alias in row.project.aliases.all %}{{ alias.slug }}{% if not forloop.last %}, {% endif %}{% endfor %}.</p>
+      {% endif %}
       <div class="linkrow">
         <code>{{ row.url }}</code>
         <button class="ghost" type="button" data-copy="{{ row.url }}">Copy</button>
         <a class="ghost" href="{{ row.url }}" target="_blank" rel="noopener">Open</a>
-      </div>
-      <div class="toolbar">
-        <form class="inline" method="post" action="{% url 'project-visibility' row.project.slug %}">
-          {% csrf_token %}
-          <label>Visibility
-            <select name="visibility">
-              <option value="public" {% if row.project.visibility == "public" %}selected{% endif %}>Public</option>
-              <option value="private" {% if row.project.visibility == "private" %}selected{% endif %}>Private</option>
-            </select>
-          </label>
-          <button class="ghost" type="submit">Save</button>
-        </form>
-        <a class="text danger" href="{% url 'project-delete' row.project.slug %}">Delete</a>
       </div>
       {% if row.project.visibility == "private" %}
         <div class="share">

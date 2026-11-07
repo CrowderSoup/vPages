@@ -19,6 +19,20 @@ if (waitlist && waitlist.querySelector(".error")) {
   waitlist.scrollIntoView();
 }
 
+document.querySelectorAll("form.names").forEach((form) => {
+  const fields = () => `${form.elements.title.value}\n${form.elements.slug.value}`;
+  const initial = fields();
+  form.addEventListener("focusout", (event) => {
+    if (form.contains(event.relatedTarget)) return;
+    if (fields() !== initial) form.requestSubmit();
+  });
+  form.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    form.requestSubmit();
+  });
+});
+
 document.querySelectorAll("[data-copy]").forEach((button) => {
   button.addEventListener("click", async () => {
     const url = button.getAttribute("data-copy");
