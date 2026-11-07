@@ -1,17 +1,12 @@
 """Headers for pages we render. Published project files set their own."""
 
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from django.conf import settings
 
 
 def _idp_origin() -> str:
-    """Origin of Pocket ID, or empty when it is not configured.
-
-    Login posts to this site and the response redirects to Pocket ID. Browsers
-    apply form-action to that redirect, so the IdP origin has to be listed or
-    the redirect is dropped and the page just reloads.
-    """
+    """Origin of Pocket ID, or empty when it is not configured."""
     parts = urlparse(getattr(settings, "POCKET_ID_URL", "") or "")
     if parts.scheme not in {"http", "https"} or not parts.hostname:
         return ""
@@ -23,18 +18,44 @@ def _idp_origin() -> str:
     return f"{parts.scheme}://{host}"
 
 
+def _form_action() -> str:
+    """Where a form on the parent site may send the browser.
+
+    Login and Connect both post to this site. The response then redirects to
+    Pocket ID or to Claude. Chrome applies form-action to that redirect, so a
+    missing origin drops the hop and the page just stays.
+    """
+    from apps.accounts.oauth import HOSTED_REDIRECTS, LOOPBACK_HOSTS
+
+    targets = ["'self'"]
+    origin = _idp_origin()
+    if origin:
+        targets.append(origin)
+    hosted = set()
+    for uri in HOSTED_REDIRECTS:
+        parts = urlsplit(uri)
+        hosted.add(f"{parts.scheme}://{parts.hostname}")
+    targets.extend(sorted(hosted))
+    loopback = []
+    for host in LOOPBACK_HOSTS:
+        if ":" in host:
+            host = f"[{host}]"
+        # A bare host covers the default port. The wildcard covers Claude
+        # Code, which picks a new loopback port every launch.
+        loopback.append(f"http://{host}")
+        loopback.append(f"http://{host}:*")
+    targets.extend(sorted(loopback))
+    return "form-action " + " ".join(targets)
+
+
 def _parent_csp() -> str:
     scheme = urlparse(settings.PUBLIC_URL).scheme or "https"
     host = settings.PARENT_HOST
-    form_action = "form-action 'self'"
-    origin = _idp_origin()
-    if origin:
-        form_action = f"{form_action} {origin}"
     return (
         "default-src 'self'; "
         f"img-src 'self' {scheme}://*.{host}; "
         "script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; "
-        f"base-uri 'self'; {form_action}; frame-ancestors 'none'; object-src 'none'"
+        f"base-uri 'self'; {_form_action()}; frame-ancestors 'none'; object-src 'none'"
     )
 
 

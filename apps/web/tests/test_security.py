@@ -19,7 +19,13 @@ def test_parent_pages_lock_scripts_to_this_host():
     assert "default-src 'self'" in policy
     assert "frame-ancestors 'none'" in policy
     assert "object-src 'none'" in policy
-    assert "form-action 'self' https://id.example.test" in policy
+    assert (
+        "form-action 'self' https://id.example.test "
+        "https://claude.ai https://claude.com "
+        "http://127.0.0.1 http://127.0.0.1:* "
+        "http://[::1] http://[::1]:* "
+        "http://localhost http://localhost:*"
+    ) in policy
     assert page["Permissions-Policy"].startswith("camera=()")
     assert page["Cross-Origin-Opener-Policy"] == "same-origin"
     assert page["X-Content-Type-Options"] == "nosniff"
