@@ -21,6 +21,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from apps.pages import services
+from apps.pages.moderation import ModerationBlock, apply_block
 
 from .auth import SCOPE, DjangoTokenVerifier
 
@@ -39,7 +40,8 @@ Each file object is one of {path, text}, {path, content_base64}, or \
 publish writes a project. mode "replace" (the default) sends every file and \
 drops the rest. mode "patch" writes only the files you send and keeps the \
 others. To refresh one file, patch that file. The result must include \
-index.html at the project root. Pass visibility ("public" or "private") only \
+index.html at the project root. vPages does not host sexual images. A refused \
+file is not stored. Pass visibility ("public" or "private") only \
 when creating a project. An update leaves the current visibility alone. Call \
 set_visibility to change it. publish and list return bytes and sha256 for \
 every file so you can compare them with sha256sum.
@@ -119,6 +121,10 @@ def _run(fn, args, kwargs):
     try:
         with transaction.atomic():
             return fn(user, *args, **kwargs)
+    except ModerationBlock as exc:
+        # The publish transaction has already rolled back. Record the suspension now.
+        apply_block(exc)
+        raise ToolError(exc.public_message) from None
     except ValidationError as exc:
         raise ToolError("; ".join(exc.messages)) from None
 

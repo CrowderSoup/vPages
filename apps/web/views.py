@@ -11,6 +11,8 @@ from django.shortcuts import redirect, render
 from django.views.decorators.http import require_http_methods, require_POST, require_safe
 
 from apps.pages import services
+from apps.pages.moderation import ModerationBlock, apply_block
+from apps.pages.reports import clean_report_url, report_form_url, submit_report, with_report_link
 from apps.pages.access import (
     accept_url,
     can_view,
@@ -94,6 +96,7 @@ def profile(request):
             "profile_host": f"{handle}.{settings.PARENT_HOST}",
             "share_text": share_text(owner),
             "picture_version": picture_version(owner),
+            "report_url": report_form_url(profile_url(handle)),
         },
     )
     response["Cache-Control"] = "public, max-age=0, must-revalidate"
@@ -117,6 +120,9 @@ def receive_upload(request, token):
         except RequestDataTooBig as exc:
             raise ValidationError("That file is over the per-file size cap.") from exc
         result = services.write_upload(token, body)
+    except ModerationBlock as exc:
+        apply_block(exc)
+        return HttpResponse(exc.public_message, status=400, content_type="text/plain")
     except ValidationError as exc:
         return HttpResponse(exc.messages[0], status=400, content_type="text/plain")
     return JsonResponse(result)
@@ -155,6 +161,9 @@ def profile_edit(request):
                 picture=upload.read() if upload is not None and upload.size else None,
                 remove_picture=request.POST.get("remove_picture") == "on",
             )
+        except ModerationBlock as exc:
+            apply_block(exc)
+            messages.error(request, exc.public_message)
         except ValidationError as exc:
             messages.error(request, exc.messages[0])
         else:
@@ -360,7 +369,9 @@ def serve(request, path):
     if slug is None:
         raise Http404()
     try:
-        project = Project.objects.prefetch_related("files", "grants").get(owner__handle=handle, slug=slug)
+        project = Project.objects.prefetch_related("files", "grants").get(
+            owner__handle=handle, owner__is_active=True, slug=slug
+        )
     except Project.DoesNotExist:
         location = services.former_location(handle, slug, relative, ended_slash)
         if location is None:
@@ -380,6 +391,8 @@ def serve(request, path):
             raise Http404()
     stored = project.files.get(path=file_path)
     body = get_store().get(stored.storage_key)
+    if stored.content_type.startswith("text/html"):
+        body = with_report_link(body, _page_url(handle, slug, relative, ended_slash))
     response = HttpResponse(body, content_type=stored.content_type)
     response["X-Content-Type-Options"] = "nosniff"
     response["Referrer-Policy"] = "same-origin"
@@ -396,6 +409,37 @@ def serve(request, path):
     if stored.content_type == "application/octet-stream":
         response["Content-Disposition"] = "attachment"
     return response
+
+
+def _page_url(handle: str, slug: str, relative: str, ended_slash: bool) -> str:
+    base = services.project_url(handle, slug)
+    if not relative:
+        return base
+    extra = relative + ("/" if ended_slash else "")
+    return base + extra
+
+
+@parent_only
+@require_http_methods(["GET", "POST"])
+def report(request):
+    if request.method == "GET":
+        try:
+            preset = clean_report_url(request.GET.get("url", ""))
+        except ValidationError:
+            preset = ""
+        return render(request, "web/report.html", {"url": preset})
+    url = request.POST.get("url", "")
+    note = request.POST.get("note", "")
+    try:
+        submit_report(waitlist.client_ip(request), url, note, request.POST.get("company", ""))
+    except ValidationError as exc:
+        return render(
+            request,
+            "web/report.html",
+            {"error": exc.messages[0], "url": url, "note": note},
+            status=400,
+        )
+    return render(request, "web/report.html", {"done": True})
 
 
 def _split(raw: str) -> tuple[str | None, str, bool]:

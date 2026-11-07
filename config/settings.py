@@ -207,6 +207,13 @@ EMAIL_USE_TLS = env.bool("EMAIL_USE_TLS", default=False)
 EMAIL_USE_SSL = env.bool("EMAIL_USE_SSL", default=False)
 DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", default="vPages <noreply@vpages.site>")
 SERVER_EMAIL = DEFAULT_FROM_EMAIL
+# Scanners run only when a key is set. MODERATION_REQUIRED refuses images and
+# video when none is configured, so it stays false until those keys exist.
+MODERATION_REQUIRED = env.bool("MODERATION_REQUIRED", default=False)
+HIVE_CSAM_API_KEY = env("HIVE_CSAM_API_KEY", default="")
+HIVE_VISUAL_API_KEY = env("HIVE_VISUAL_API_KEY", default="")
+VISION_API_KEY = env("VISION_API_KEY", default="")
+MODERATION_EMAIL = env("MODERATION_EMAIL", default="")
 WAITLIST_CONFIRM_HOURS = env.int("WAITLIST_CONFIRM_HOURS", default=48)
 
 # OAuth 2.1 authorization server for MCP clients (the claude.ai connector).

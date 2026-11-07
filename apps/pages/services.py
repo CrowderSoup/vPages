@@ -22,6 +22,7 @@ from django.db.models import Sum
 from django.http import Http404
 from django.utils import timezone
 
+from . import moderation
 from .content import content_type_for, suffix_rejected
 from .models import Project, ProjectAlias, ProjectFile, ProjectGrant, Upload
 from .names import RESERVED, is_label, normalize_label
@@ -258,6 +259,13 @@ def publish(
     if used + total > settings.MAX_USER_BYTES:
         raise ValidationError("This would put you over the per-user size cap.")
 
+    # Before the project row or any new object. The caller records a block
+    # after this transaction ends, so a suspension is not rolled back with it.
+    store = get_store()
+    for path, staged in incoming.items():
+        payload = staged.data if staged.data is not None else store.get(staged.storage_key)
+        moderation.review_bytes(user, path, payload, drop_key=staged.storage_key)
+
     if existing is None:
         if visibility is None:
             raise ValidationError("A new project needs visibility: public or private.")
@@ -278,7 +286,6 @@ def publish(
         old_keys = list(project.files.values_list("storage_key", flat=True))
     else:
         old_keys = list(project.files.filter(path__in=incoming).values_list("storage_key", flat=True))
-    store = get_store()
     written: list[tuple[str, str, int, str, str]] = []
     try:
         for path, staged in incoming.items():
@@ -351,6 +358,7 @@ def write_upload(token: str, data: bytes) -> dict:
     if upload is None or upload.consumed_at or upload.expires_at <= timezone.now():
         raise Http404()
     digest = _sha256(data)
+    moderation.review_bytes(upload.owner, "upload", data)
     key = f"uploads/{upload.id}/{uuid.uuid4().hex}"
     store = get_store()
     store.put(key, data, "application/octet-stream")
@@ -483,7 +491,11 @@ def former_location(handle: str, slug: str, relative: str, ended_slash: bool) ->
     """Where a former slug should send the visitor, or None when it is unknown."""
     if not is_label(handle) or not is_label(slug):
         return None
-    alias = ProjectAlias.objects.filter(owner__handle=handle, slug=slug).select_related("project").first()
+    alias = (
+        ProjectAlias.objects.filter(owner__handle=handle, owner__is_active=True, slug=slug)
+        .select_related("project")
+        .first()
+    )
     if alias is None:
         return None
     current = alias.project.slug

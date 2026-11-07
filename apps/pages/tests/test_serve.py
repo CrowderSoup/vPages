@@ -67,6 +67,28 @@ def test_a_former_private_slug_redirects_without_the_file(alice):
     assert b"<h1>Hi</h1>" not in response.content
 
 
+def test_html_links_to_the_report_form_and_a_suspended_owner_is_not_served(alice):
+    _publish(alice)
+    services.set_project(alice, "hello", slug="notes")
+    client = Client()
+    page = client.get("/notes/", HTTP_HOST="alice.testserver")
+    assert b"<h1>Hi</h1>" in page.content
+    assert b"Report this page" in page.content
+    assert b"http://testserver/_report?url=" in page.content
+    css = client.get("/notes/app.css", HTTP_HOST="alice.testserver")
+    assert b"body{}" in css.content
+    assert b"Report this page" not in css.content
+    alice.is_active = False
+    alice.save(update_fields=["is_active"])
+    gone = client.get("/notes/", HTTP_HOST="alice.testserver")
+    former = client.get("/hello/", HTTP_HOST="alice.testserver")
+    assert gone.status_code == 404
+    assert former.status_code == 404
+    assert b"<h1>Hi</h1>" not in gone.content
+    assert b"<h1>Hi</h1>" not in former.content
+    assert client.get("/", HTTP_HOST="alice.testserver").status_code == 404
+
+
 def test_parent_host_does_not_serve_project_files(alice):
     _publish(alice)
     assert Client().get("/hello/").status_code == 404

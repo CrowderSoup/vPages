@@ -68,6 +68,8 @@ env:
     EMAIL_HOST_USER: resend
     EMAIL_USE_TLS: "true"
     DEFAULT_FROM_EMAIL: vPages <noreply@vpages.site>
+    # Image scanning stays off until a scanner key is listed under secret
+    # and MODERATION_REQUIRED is true. Leave both unset so publishes keep working.
   secret:
     - SECRET_KEY
     - DATABASE_URL

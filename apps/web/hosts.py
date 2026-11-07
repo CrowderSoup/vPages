@@ -13,6 +13,7 @@ _USER_HOST_BLOCKED = (
     "/logout",
     "/o",
     "/_profile",
+    "/_report",
     "/_admin",
     "/_upload",
     "/auth",

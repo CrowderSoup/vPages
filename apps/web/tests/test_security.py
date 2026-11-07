@@ -64,7 +64,7 @@ def test_private_files_are_not_stored_or_framed_from_another_site(alice):
 
 def test_parent_routes_do_not_run_on_a_user_host(alice):
     client = Client()
-    for path in ("/login/", "/logout/", "/accounts/login/", "/o/authorize/", "/admin/", "/_profile", "/waitlist/"):
+    for path in ("/login/", "/logout/", "/accounts/login/", "/o/authorize/", "/admin/", "/_profile", "/_report", "/waitlist/"):
         assert client.get(path, HTTP_HOST="alice.testserver").status_code == 404
     assert client.get("/login/").status_code == 200
     assert client.get("/_auth/accept", HTTP_HOST="alice.testserver").status_code == 404

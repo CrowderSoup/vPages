@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Report a page · vPages{% endblock %}
+{% block body %}home{% endblock %}
+{% block content %}
+  <section class="narrow">
+    {% if done %}
+      <h1>Thanks.</h1>
+      <p class="lede">We'll look at that page.</p>
+    {% else %}
+      <h1>Report a page.</h1>
+      <p class="lede">Tell us the address of a vPages page that shouldn't be up.</p>
+      <form class="hold" method="post" action="{% url 'report' %}">
+        {% csrf_token %}
+        <label>Page address <input name="url" type="url" required value="{{ url|default:'' }}"></label>
+        <label>Note <textarea name="note" rows="4">{{ note|default:'' }}</textarea></label>
+        <div class="hp" aria-hidden="true">
+          <label>Company <input name="company" tabindex="-1" autocomplete="off"></label>
+        </div>
+        {% if error %}<p class="error">{{ error }}</p>{% endif %}
+        <button type="submit">Send report</button>
+      </form>
+    {% endif %}
+  </section>
+{% endblock %}

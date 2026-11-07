@@ -11,6 +11,7 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 
 from apps.pages.models import Project
+from apps.pages.moderation import PICTURE_REFUSAL, review_bytes
 from apps.pages.services import project_url
 from apps.pages.storage import get_store
 
@@ -89,6 +90,7 @@ def update_profile(user, *, display_name: str, bio: str, picture: bytes | None, 
     new_key = ""
     if picture:
         ctype = sniff_picture(picture)
+        review_bytes(user, "picture", picture, refusal=PICTURE_REFUSAL)
         new_key = f"profiles/{user.pk}/{uuid.uuid4().hex}"
         get_store().put(new_key, picture, ctype)
         user.picture_key = new_key

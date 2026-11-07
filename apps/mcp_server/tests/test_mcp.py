@@ -1,9 +1,12 @@
+import base64
 import hashlib
 from urllib.parse import urlparse
 
 import pytest
-from django.test import Client
+from django.test import Client, override_settings
 
+from apps.pages import moderation
+from apps.pages.models import Project
 from apps.users.models import User
 
 from .conftest import McpClient, McpError, get
@@ -64,6 +67,28 @@ def test_create_upload_then_patch_from_the_tool(alice, connect):
         mode="patch",
     )
     assert [item["path"] for item in patched["files"]] == ["app.css", "index.html"]
+
+
+@override_settings(MODERATION_REQUIRED=True, MODERATION_EMAIL="ops@example.com")
+def test_an_illegal_image_suspends_and_the_tool_error_stays_plain(alice, connect, monkeypatch):
+    monkeypatch.setattr(moderation, "decide", lambda media: "illegal")
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    with pytest.raises(McpError, match="sexual images") as caught:
+        connect(alice).call(
+            "publish",
+            project="pics",
+            files=[
+                {"path": "index.html", "text": "<h1>Hi</h1>"},
+                {"path": "a.png", "content_base64": base64.b64encode(png).decode()},
+            ],
+            visibility="public",
+        )
+    text = str(caught.value).lower()
+    assert "hash" not in text
+    assert "ncmec" not in text
+    alice.refresh_from_db()
+    assert not alice.is_active
+    assert Project.objects.filter(owner=alice).count() == 0
 
 
 def test_delete_is_two_steps(alice, connect):

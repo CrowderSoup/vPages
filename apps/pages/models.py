@@ -90,3 +90,41 @@ class Upload(models.Model):
 
     def __str__(self):
         return str(self.id)
+
+
+class ModerationEvent(models.Model):
+    """A refused file. The bytes are not stored here and are not shown."""
+
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="moderation_events")
+    sha256 = models.CharField(max_length=64)
+    path = models.CharField(max_length=240)
+    kind = models.CharField(max_length=16)
+    action = models.CharField(max_length=16)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.kind} {self.action}"
+
+
+class PageReport(models.Model):
+    """A visitor's report of a page. The note is text. No file is attached."""
+
+    url = models.CharField(max_length=500)
+    note = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return self.url
+
+
+class ReportAttempt(models.Model):
+    """One public report post, counted for the rate limit."""
+
+    ip = models.GenericIPAddressField()
+    created_at = models.DateTimeField(auto_now_add=True)
