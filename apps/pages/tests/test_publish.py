@@ -112,6 +112,54 @@ def test_binary_round_trip(alice):
     assert get_store().get(key) == raw
 
 
+def test_a_former_slug_keeps_the_same_project(alice):
+    project = services.publish(alice, "hello", [_page("first")], "public", title="Hello")
+    services.set_project(alice, str(project.id), slug="notes")
+    updated = services.publish(alice, "hello", [_page("second")], "private")
+    assert alice.projects.count() == 1
+    assert updated.id == project.id
+    assert updated.slug == "notes"
+    assert updated.visibility == "public"
+    assert updated.title == "Hello"
+    summary = services.list_projects(alice)[0]
+    assert summary["id"] == str(project.id)
+    assert summary["slug"] == "notes"
+    assert summary["former_slugs"] == ["hello"]
+    by_id = services.publish(alice, str(project.id), [_page("third")])
+    assert by_id.slug == "notes"
+    assert by_id.files.get().size == len(b"third")
+
+
+def test_an_unknown_id_does_not_create_a_project(alice):
+    with pytest.raises(ValidationError, match="No project with that id"):
+        services.publish(alice, "12345678-1234-5678-1234-567812345678", [_page()], "public")
+    assert not alice.projects.exists()
+
+
+def test_rename_keeps_other_projects_and_can_move_back(alice):
+    first = services.publish(alice, "hello", [_page()], "public", title="Hello")
+    services.publish(alice, "other", [_page()], "private")
+    with pytest.raises(ValidationError, match="already a project"):
+        services.set_project(alice, str(first.id), slug="other")
+    services.set_project(alice, "hello", slug="notes", title="Notes")
+    project = alice.projects.get(pk=first.id)
+    assert project.slug == "notes"
+    assert project.title == "Notes"
+    with pytest.raises(ValidationError, match="still opens"):
+        services.set_project(alice, "other", slug="hello")
+    services.set_project(alice, str(first.id), slug="hello", title="")
+    project.refresh_from_db()
+    assert project.slug == "hello"
+    assert project.title == ""
+    assert list(project.aliases.values_list("slug", flat=True)) == ["notes"]
+    with pytest.raises(ValidationError, match="80"):
+        services.set_project(alice, "hello", title="x" * 81)
+    token = services.make_delete_token(alice, "notes")
+    services.delete_project(alice, str(first.id), token)
+    assert not alice.projects.filter(pk=first.id).exists()
+    assert not alice.project_aliases.filter(project_id=first.id).exists()
+
+
 def test_delete_needs_a_matching_token(alice):
     services.publish(alice, "hello", [_page()], "public")
     token = services.make_delete_token(alice, "hello")

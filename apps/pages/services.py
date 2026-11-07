@@ -13,16 +13,17 @@ from datetime import timedelta
 from urllib.parse import urlparse
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.core import signing
 from django.core.validators import validate_email
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Sum
 from django.http import Http404
 from django.utils import timezone
 
 from .content import content_type_for, suffix_rejected
-from .models import Project, ProjectFile, ProjectGrant, Upload
+from .models import Project, ProjectAlias, ProjectFile, ProjectGrant, Upload
 from .names import RESERVED, is_label, normalize_label
 from .storage import get_store
 
@@ -33,6 +34,7 @@ DELETE_MAX_AGE = 600
 MAX_GRANTS = 50
 UPLOAD_TTL = 20 * 60
 MAX_OPEN_UPLOADS = 40
+TITLE_MAX = 80
 
 
 def project_url(handle: str, slug: str) -> str:
@@ -117,14 +119,36 @@ def _incoming_upload(user, path: str, upload_id) -> _Incoming:
     return _Incoming(path, None, upload.sha256, upload.size, upload.storage_key, upload)
 
 
+def _as_uuid(raw: str) -> uuid.UUID | None:
+    text = (raw or "").strip()
+    try:
+        parsed = uuid.UUID(text)
+    except (ValueError, AttributeError, TypeError):
+        return None
+    if str(parsed) != text.lower():
+        return None
+    return parsed
+
+
 def _check_slug(slug: str) -> str:
     slug = normalize_label(slug)
-    if not is_label(slug) or slug in RESERVED:
+    if _as_uuid(slug) is not None or not is_label(slug) or slug in RESERVED:
         raise ValidationError(
             "Project names are one DNS label: lowercase letters, digits, and hyphens, "
-            "not a reserved name."
+            "not a reserved name or a project id."
         )
     return slug
+
+
+def _check_title(title: str) -> str:
+    if not isinstance(title, str):
+        raise ValidationError("A title has to be text.")
+    cleaned = " ".join(title.split())
+    if any(ord(ch) < 32 for ch in cleaned):
+        raise ValidationError("A title has to be one line.")
+    if len(cleaned) > TITLE_MAX:
+        raise ValidationError(f"A title has to be {TITLE_MAX} characters or fewer.")
+    return cleaned
 
 
 def _check_visibility(visibility: str) -> str:
@@ -166,13 +190,24 @@ def _check_mode(mode: str) -> str:
 
 
 @transaction.atomic
-def publish(user, slug: str, files: list[dict], visibility: str | None = None, mode: str = "replace") -> Project:
+def publish(
+    user,
+    slug: str,
+    files: list[dict],
+    visibility: str | None = None,
+    mode: str = "replace",
+    *,
+    title: str | None = None,
+    slug_to: str | None = None,
+) -> Project:
     """Write a project. replace drops files you do not send. patch keeps them.
 
     visibility is stored only when the project is created. A later publish
     leaves it alone, so a file refresh cannot flip a public project back.
+    `slug` may be the stable id, the current slug, or a former slug. A former
+    slug updates that same project. title and slug_to change the name and the
+    address when they are passed. Omit them to leave both alone.
     """
-    slug = _check_slug(slug)
     mode = _check_mode(mode)
     if visibility:
         visibility = _check_visibility(visibility)
@@ -183,8 +218,14 @@ def publish(user, slug: str, files: list[dict], visibility: str | None = None, m
     if len(files) > settings.MAX_FILES_PER_PROJECT:
         raise ValidationError(f"A project can have at most {settings.MAX_FILES_PER_PROJECT} files.")
 
-    type(user).objects.select_for_update().get(pk=user.pk)
-    existing = Project.objects.select_for_update().filter(owner=user, slug=slug).first()
+    get_user_model().objects.select_for_update().get(pk=user.pk)
+    existing = _find(user, slug, lock=True)
+    if existing is None:
+        slug = _check_slug(slug)
+        if slug_to is not None and _check_slug(slug_to) != slug:
+            raise ValidationError("A new project takes its address from project. Use set_project to change it later.")
+    else:
+        slug = existing.slug
     incoming: dict[str, _Incoming] = {}
     for item in files:
         staged = _decode(user, item)
@@ -220,9 +261,19 @@ def publish(user, slug: str, files: list[dict], visibility: str | None = None, m
     if existing is None:
         if visibility is None:
             raise ValidationError("A new project needs visibility: public or private.")
-        project = Project.objects.create(owner=user, slug=slug, visibility=visibility)
+        project = Project.objects.create(
+            owner=user,
+            slug=slug,
+            visibility=visibility,
+            title=_check_title(title) if title is not None else "",
+        )
     else:
         project = existing
+        if slug_to is not None:
+            project = _rename(project, slug_to)
+        if title is not None:
+            project.title = _check_title(title)
+            project.save(update_fields=["title", "updated_at"])
     if mode == "replace":
         old_keys = list(project.files.values_list("storage_key", flat=True))
     else:
@@ -336,13 +387,17 @@ def _delete_keys(keys: list[str]) -> None:
 
 
 def list_projects(user) -> list[dict]:
-    projects = Project.objects.filter(owner=user).prefetch_related("files", "grants")
+    projects = Project.objects.filter(owner=user).prefetch_related("files", "grants", "aliases")
     return [_summary(project) for project in projects]
 
 
 def _summary(project: Project) -> dict:
     return {
+        "id": str(project.id),
         "project": project.slug,
+        "title": project.title,
+        "slug": project.slug,
+        "former_slugs": sorted(alias.slug for alias in project.aliases.all()),
         "url": project_url(project.owner.handle, project.slug),
         "visibility": project.visibility,
         "bytes": sum(f.size for f in project.files.all()),
@@ -355,12 +410,89 @@ def _summary(project: Project) -> dict:
     }
 
 
-def get_owned(user, slug: str) -> Project:
-    slug = normalize_label(slug)
+def _find(user, ref: str, *, lock: bool) -> Project | None:
+    """The project for an id, a current slug, or a former slug.
+
+    None means the ref is a free slug, so publish may create it. An unknown
+    id is an error rather than a new project whose address is that id.
+    """
+    parsed = _as_uuid(ref or "")
+    rows = Project.objects.select_for_update() if lock else Project.objects
+    if parsed is not None:
+        project = rows.filter(owner=user, pk=parsed).first()
+        if project is None:
+            raise ValidationError("No project with that id.")
+        return project
+    slug = _check_slug(ref)
+    project = rows.filter(owner=user, slug=slug).first()
+    if project is not None:
+        return project
+    alias = ProjectAlias.objects.filter(owner=user, slug=slug).only("project_id").first()
+    if alias is None:
+        return None
+    return rows.get(pk=alias.project_id)
+
+
+def get_owned(user, ref: str) -> Project:
+    project = _find(user, ref, lock=False)
+    if project is None:
+        raise ValidationError(f"No project named {_check_slug(ref)!r}.")
+    return Project.objects.prefetch_related("files", "grants", "aliases").get(pk=project.pk)
+
+
+def _rename(project: Project, new_slug: str) -> Project:
+    new_slug = _check_slug(new_slug)
+    if new_slug == project.slug:
+        return project
+    owner_id = project.owner_id
+    if Project.objects.filter(owner_id=owner_id, slug=new_slug).exclude(pk=project.pk).exists():
+        raise ValidationError(f"{new_slug} is already a project.")
+    taken = ProjectAlias.objects.filter(owner_id=owner_id, slug=new_slug).first()
+    if taken is not None and taken.project_id != project.pk:
+        raise ValidationError(f"{new_slug} still opens another project.")
     try:
-        return Project.objects.prefetch_related("files", "grants").get(owner=user, slug=slug)
-    except Project.DoesNotExist:
-        raise ValidationError(f"No project named {slug!r}.") from None
+        with transaction.atomic():
+            if taken is not None:
+                taken.delete()
+            ProjectAlias.objects.create(owner_id=owner_id, project=project, slug=project.slug)
+            project.slug = new_slug
+            project.save(update_fields=["slug", "updated_at"])
+    except IntegrityError as exc:
+        raise ValidationError(f"{new_slug} is already a project.") from exc
+    return project
+
+
+@transaction.atomic
+def set_project(user, ref: str, title: str | None = None, slug: str | None = None) -> dict:
+    """Change the title, the address, or both. The id stays."""
+    if title is None and slug is None:
+        raise ValidationError("Pass a title, a slug, or both.")
+    get_user_model().objects.select_for_update().get(pk=user.pk)
+    project = _find(user, ref, lock=True)
+    if project is None:
+        raise ValidationError(f"No project named {_check_slug(ref)!r}.")
+    if slug is not None:
+        project = _rename(project, slug)
+    if title is not None:
+        project.title = _check_title(title)
+        project.save(update_fields=["title", "updated_at"])
+    return _summary(Project.objects.prefetch_related("files", "grants", "aliases").get(pk=project.pk))
+
+
+def former_location(handle: str, slug: str, relative: str, ended_slash: bool) -> str | None:
+    """Where a former slug should send the visitor, or None when it is unknown."""
+    if not is_label(handle) or not is_label(slug):
+        return None
+    alias = ProjectAlias.objects.filter(owner__handle=handle, slug=slug).select_related("project").first()
+    if alias is None:
+        return None
+    current = alias.project.slug
+    if not relative:
+        return f"/{current}/"
+    path = f"/{current}/{relative}"
+    if ended_slash:
+        return f"{path}/"
+    return path
 
 
 @transaction.atomic
@@ -372,7 +504,7 @@ def set_visibility(user, slug: str, visibility: str, allowlist: list[str] | None
     project.grants.all().delete()
     ProjectGrant.objects.bulk_create([ProjectGrant(project=project, email=email) for email in emails])
     project.refresh_from_db()
-    return _summary(Project.objects.prefetch_related("files", "grants").get(pk=project.pk))
+    return _summary(Project.objects.prefetch_related("files", "grants", "aliases").get(pk=project.pk))
 
 
 def add_grant(user, slug: str, email: str) -> Project:
@@ -393,7 +525,8 @@ def remove_grant(user, slug: str, email: str) -> Project:
 
 
 def make_delete_token(user, slug: str) -> str:
-    return signing.dumps({"u": user.pk, "s": slug}, salt=DELETE_SALT)
+    project = get_owned(user, slug)
+    return signing.dumps({"u": user.pk, "p": str(project.pk)}, salt=DELETE_SALT)
 
 
 def delete_project(user, slug: str, token: str) -> dict:
@@ -404,7 +537,7 @@ def delete_project(user, slug: str, token: str) -> dict:
         raise ValidationError(
             "confirm_token is expired or doesn't match this project. Ask again to get a fresh one."
         ) from exc
-    if data.get("u") != user.pk or data.get("s") != project.slug:
+    if data.get("u") != user.pk or data.get("p") != str(project.pk):
         raise ValidationError(
             "confirm_token is expired or doesn't match this project. Ask again to get a fresh one."
         )

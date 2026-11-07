@@ -32,7 +32,7 @@
     {% else %}
       <ul class="works">
         {% for project in projects %}
-          <li><a href="/{{ project.slug }}/"><span>{{ project.slug }}</span><span class="go">Open</span></a></li>
+          <li><a href="/{{ project.slug }}/"><span>{{ project.title|default:project.slug }}</span><span class="go">Open</span></a></li>
         {% endfor %}
       </ul>
     {% endif %}

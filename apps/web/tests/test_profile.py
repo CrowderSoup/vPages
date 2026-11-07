@@ -53,6 +53,16 @@ def test_profile_ignores_the_parent_session(alice):
     assert "secret" not in body
 
 
+def test_profile_shows_a_public_title_and_hides_a_private_one(alice):
+    services.publish(alice, "hello", [{"path": "index.html", "text": "hi"}], "public", title="Field notes")
+    services.publish(alice, "plan", [{"path": "index.html", "text": "no"}], "private")
+    services.set_project(alice, "plan", title="Hidden plan")
+    body = Client().get("/", HTTP_HOST="alice.testserver").content.decode()
+    assert "Field notes" in body
+    assert 'href="/hello/"' in body
+    assert "Hidden plan" not in body
+
+
 def test_unknown_handle_is_404(db):
     assert Client().get("/", HTTP_HOST="nosuch.testserver").status_code == 404
 

@@ -48,7 +48,19 @@ set_visibility replaces the allowlist. The allowlist is email addresses of \
 Pocket ID users who may view a private project. It does nothing for a public \
 project until the project is private.
 
-delete is two steps. Call it with the project name and no confirm_token. \
+Every project has a stable id, a title, and a slug. The slug is the path in \
+the URL. The id never changes, including when the slug is renamed in vPages \
+or with set_project. Pass that id as `project` once you know it. A current \
+or previous slug also refers to the same project and does not create a \
+second one. list and publish return id, title, slug, and former_slugs.
+
+set_project changes the title, the slug, or both. It does not change files. \
+Pass slug only to change the address. The old address redirects to the new \
+one. Pass title for the name people see. An empty title clears it. Omit a \
+field to leave it. publish can set a title on the way by. Leave title and \
+slug off a file update unless you mean to change them.
+
+delete is two steps. Call it with the project id or slug and no confirm_token. \
 Read the summary, then call it again with the confirm_token you were given \
 to actually delete it."""
 
@@ -130,12 +142,16 @@ def publish(
     files: list[dict],
     visibility: str = "",
     mode: str = "replace",
+    title: str | None = None,
+    slug: str | None = None,
 ) -> dict:
     """Create or update one of your projects.
 
-    `project` is the name in the URL. Each file is {path, text},
-    {path, content_base64}, or {path, upload_id}. For a file already on disk,
-    create_upload and curl it, then pass upload_id. Do not paste large files.
+    `project` is the stable id, the current slug, or a slug this project used
+    before. On create, `project` is the address, such as training-log. Each
+    file is {path, text}, {path, content_base64}, or {path, upload_id}. For a
+    file already on disk, create_upload and curl it, then pass upload_id. Do
+    not paste large files.
 
     mode "replace" (default) drops files you do not send. mode "patch" keeps
     them, so a refresh can send only the file that changed. The result must
@@ -143,31 +159,54 @@ def publish(
     creating the project. Leave it empty on an update: this tool does not
     change who can see a project that already exists. Use set_visibility for that.
 
-    The result lists every file with bytes and sha256.
+    Pass `title` to set the name people see. An empty title clears it. Pass
+    `slug` only when an existing project's address should change. Leave both
+    off a file update. The result includes the stable id and every file with
+    bytes and sha256.
     """
-    saved = services.publish(user, project, files, visibility or None, mode)
-    return services.list_projects(user) and _one(user, saved.slug)
+    saved = services.publish(user, project, files, visibility or None, mode, title=title, slug_to=slug)
+    return _one(user, saved)
 
 
-def _one(user, slug: str) -> dict:
+def _one(user, project) -> dict:
+    wanted = str(project.id)
     for item in services.list_projects(user):
-        if item["project"] == slug:
+        if item["id"] == wanted:
             return item
-    return {"project": slug}
+    return {"id": wanted, "project": project.slug}
 
 
 @tool(READ_ONLY, name="list")
 def list_projects(user) -> dict:
-    """Your projects: name, URL, visibility, size, files (path, bytes, sha256), and allowlist."""
+    """Your projects.
+
+    Each one has a stable id, title, current slug, former slugs, URL,
+    visibility, size, files (path, bytes, sha256), and allowlist. Use the id
+    as `project` on later calls. A former slug still refers to that project.
+    """
     return {"projects": services.list_projects(user)}
+
+
+@tool(EDIT)
+def set_project(user, project: str, title: str | None = None, slug: str | None = None) -> dict:
+    """Change a project's title, its URL slug, or both.
+
+    `project` is the stable id, the current slug, or a former slug. The id
+    does not change. Pass `slug` only to change the address. The previous
+    address redirects to the new one and still refers to this project. Pass
+    `title` for the name people see on the profile and dashboard. An empty
+    title clears it. Omit either field to leave it alone.
+    """
+    return services.set_project(user, project, title=title, slug=slug)
 
 
 @tool(EDIT)
 def set_visibility(user, project: str, visibility: str, allowlist: list[str]) -> dict:
     """Set a project public or private, and replace who else can view it.
 
-    `allowlist` is a list of email addresses. Sharing applies when the project
-    is private. Pass an empty list to keep it visible only to you.
+    `project` is the stable id, the current slug, or a former slug. `allowlist`
+    is a list of email addresses. Sharing applies when the project is private.
+    Pass an empty list to keep it visible only to you.
     """
     return services.set_visibility(user, project, visibility, allowlist)
 
@@ -176,12 +215,14 @@ def set_visibility(user, project: str, visibility: str, allowlist: list[str]) ->
 def delete(user, project: str, confirm_token: str = "") -> dict:
     """Delete one of your projects.
 
-    Call once without confirm_token to get a summary and a token. Call again
-    with that confirm_token to delete the project and its files.
+    `project` is the stable id, the current slug, or a former slug. Call once
+    without confirm_token to get a summary and a token. Call again with that
+    confirm_token to delete the project and its files. The token stays valid
+    if the slug changes before you confirm.
     """
     owned = services.get_owned(user, project)
     if not confirm_token:
-        summary = _one(user, owned.slug)
+        summary = _one(user, owned)
         summary["confirm_token"] = services.make_delete_token(user, owned.slug)
         summary["deleted"] = False
         return summary

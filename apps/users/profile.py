@@ -40,7 +40,7 @@ def share_text(user) -> str:
 
 def public_projects(user) -> list[dict]:
     return [
-        {"slug": project.slug, "url": project_url(user.handle, project.slug)}
+        {"slug": project.slug, "title": project.title, "url": project_url(user.handle, project.slug)}
         for project in Project.objects.filter(owner=user, visibility=Project.PUBLIC)
     ]
 

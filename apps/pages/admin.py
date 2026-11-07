@@ -16,6 +16,6 @@ class ProjectGrantInline(admin.TabularInline):
 
 @admin.register(Project)
 class ProjectAdmin(admin.ModelAdmin):
-    list_display = ("slug", "owner", "visibility", "updated_at")
+    list_display = ("title", "slug", "owner", "visibility", "updated_at")
     list_filter = ("visibility",)
     inlines = [ProjectGrantInline, ProjectFileInline]

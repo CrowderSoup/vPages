@@ -12,6 +12,7 @@ class Project(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="projects")
     slug = models.CharField(max_length=63)
+    title = models.CharField(max_length=80, blank=True, default="")
     visibility = models.CharField(max_length=16, choices=VISIBILITY, default=PUBLIC)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -24,6 +25,22 @@ class Project(models.Model):
 
     def __str__(self):
         return f"{self.owner.handle}/{self.slug}"
+
+
+class ProjectAlias(models.Model):
+    """A slug this project used before. It still resolves, and the URL redirects."""
+
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="aliases")
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="project_aliases")
+    slug = models.CharField(max_length=63)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["owner", "slug"], name="unique_former_slug"),
+        ]
+
+    def __str__(self):
+        return self.slug
 
 
 class ProjectFile(models.Model):

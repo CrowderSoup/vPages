@@ -105,6 +105,48 @@ def test_an_update_does_not_change_visibility(alice, connect):
     assert patched["visibility"] == "public"
 
 
+def test_set_project_keeps_the_id_when_the_slug_changes(alice, connect):
+    client = connect(alice)
+    saved = client.call(
+        "publish",
+        project="plan",
+        files=[{"path": "index.html", "text": "first"}],
+        visibility="public",
+        title="The plan",
+    )
+    project_id = saved["id"]
+    renamed = client.call("set_project", project=project_id, slug="notes", title="Notes")
+    assert renamed["id"] == project_id
+    assert renamed["slug"] == "notes"
+    assert renamed["title"] == "Notes"
+    assert renamed["url"] == "http://alice.testserver/notes/"
+    assert renamed["former_slugs"] == ["plan"]
+    updated = client.call(
+        "publish",
+        project="plan",
+        files=[{"path": "index.html", "text": "second"}],
+        visibility="private",
+    )
+    assert updated["id"] == project_id
+    assert updated["slug"] == "notes"
+    assert updated["visibility"] == "public"
+    assert updated["title"] == "Notes"
+    assert alice.projects.count() == 1
+    cleared = client.call("set_project", project=project_id, title="")
+    assert cleared["title"] == ""
+    assert cleared["slug"] == "notes"
+    with pytest.raises(McpError, match="Pass a title"):
+        client.call("set_project", project=project_id)
+    with pytest.raises(McpError, match="No project with that id"):
+        client.call(
+            "publish",
+            project="12345678-1234-5678-1234-567812345678",
+            files=[{"path": "index.html", "text": "nope"}],
+            visibility="public",
+        )
+    assert alice.projects.count() == 1
+
+
 def test_set_visibility(alice, connect):
     client = connect(alice)
     client.call("publish", project="plan", files=[{"path": "index.html", "text": "x"}], visibility="public")

@@ -38,6 +38,35 @@ def test_public_site_is_served_on_the_user_host_and_redirects_to_a_slash(alice):
     assert b"body{}" in css.content
 
 
+def test_a_former_slug_redirects_and_does_not_serve_the_file(alice):
+    _publish(alice)
+    services.set_project(alice, "hello", slug="notes", title="Notes")
+    client = Client()
+    bare = client.get("/hello", HTTP_HOST="alice.testserver")
+    assert bare.status_code == 302
+    assert bare["Location"] == "/notes/"
+    assert b"<h1>Hi</h1>" not in bare.content
+    slashed = client.get("/hello/", HTTP_HOST="alice.testserver")
+    assert slashed.status_code == 302
+    assert slashed["Location"] == "/notes/"
+    css = client.get("/hello/app.css", HTTP_HOST="alice.testserver")
+    assert css.status_code == 302
+    assert css["Location"] == "/notes/app.css"
+    page = client.get(slashed["Location"], HTTP_HOST="alice.testserver")
+    assert page.status_code == 200
+    assert b"<h1>Hi</h1>" in page.content
+    assert Client().get("/hello/").status_code == 404
+
+
+def test_a_former_private_slug_redirects_without_the_file(alice):
+    _publish(alice, visibility="private")
+    services.set_project(alice, "hello", slug="notes")
+    response = Client().get("/hello/", HTTP_HOST="alice.testserver")
+    assert response.status_code == 302
+    assert response["Location"] == "/notes/"
+    assert b"<h1>Hi</h1>" not in response.content
+
+
 def test_parent_host_does_not_serve_project_files(alice):
     _publish(alice)
     assert Client().get("/hello/").status_code == 404

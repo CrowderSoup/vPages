@@ -51,7 +51,7 @@ def home(request):
 
 def _dashboard(request):
     projects = []
-    for project in Project.objects.filter(owner=request.user).prefetch_related("files", "grants"):
+    for project in Project.objects.filter(owner=request.user).prefetch_related("files", "grants", "aliases"):
         projects.append(
             {
                 "project": project,
@@ -255,6 +255,24 @@ def auth_accept(request):
 @parent_only
 @login_required
 @require_POST
+def project_details(request, slug):
+    try:
+        services.set_project(
+            request.user,
+            slug,
+            title=request.POST.get("title", ""),
+            slug=request.POST.get("slug", ""),
+        )
+    except ValidationError as exc:
+        messages.error(request, exc.messages[0])
+    else:
+        messages.success(request, "Name saved.")
+    return redirect("home")
+
+
+@parent_only
+@login_required
+@require_POST
 def visibility(request, slug):
     try:
         services.set_visibility(
@@ -344,7 +362,10 @@ def serve(request, path):
     try:
         project = Project.objects.prefetch_related("files", "grants").get(owner__handle=handle, slug=slug)
     except Project.DoesNotExist:
-        raise Http404() from None
+        location = services.former_location(handle, slug, relative, ended_slash)
+        if location is None:
+            raise Http404() from None
+        return redirect(location)
 
     file_path, redirect_to = _locate(project, slug, relative, ended_slash)
     if redirect_to:

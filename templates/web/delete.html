@@ -2,12 +2,12 @@
 {% block title %}Delete {{ project.slug }} · vPages{% endblock %}
 {% block content %}
   <section class="narrow">
-    <h1>Delete {{ project.slug }}?</h1>
+    <h1>Delete {{ project.title|default:project.slug }}?</h1>
     <p class="lede">This removes the files and the URL. Publishing it again is a new project.</p>
     <form method="post" class="actions">
       {% csrf_token %}
       <input type="hidden" name="confirm_token" value="{{ token }}">
-      <button class="danger" type="submit">Delete {{ project.slug }}</button>
+      <button class="danger" type="submit">Delete {{ project.title|default:project.slug }}</button>
       <a class="text" href="{% url 'home' %}">Cancel</a>
     </form>
   </section>

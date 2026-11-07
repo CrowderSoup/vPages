@@ -60,6 +60,27 @@ def test_dashboard_shows_when_each_project_was_last_updated(alice):
     assert first not in refreshed
 
 
+def test_dashboard_saves_a_title_and_a_new_slug(alice):
+    services.publish(alice, "hello", [{"path": "index.html", "text": "hi"}], "public")
+    client = Client()
+    client.force_login(alice)
+    saved = client.post("/projects/hello/details/", {"title": "Field notes", "slug": "Notes"})
+    assert saved.status_code == 302
+    project = alice.projects.get()
+    assert project.title == "Field notes"
+    assert project.slug == "notes"
+    body = client.get("/").content.decode()
+    assert "Name saved." in body
+    assert "Field notes" in body
+    assert "http://alice.testserver/notes/" in body
+    assert 'value="notes"' in body
+    assert "Old addresses: hello" in body
+    services.publish(alice, "other", [{"path": "index.html", "text": "x"}], "public")
+    client.post("/projects/notes/details/", {"title": "Field notes", "slug": "other"})
+    assert alice.projects.get(pk=project.pk).slug == "notes"
+    assert "already a project" in client.get("/").content.decode()
+
+
 def test_dashboard_shows_how_to_connect_claude(alice):
     client = Client()
     client.force_login(alice)

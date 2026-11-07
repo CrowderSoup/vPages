@@ -13,6 +13,7 @@ urlpatterns = [
     path("waitlist/confirm/<str:token>/", views.waitlist_confirm, name="waitlist-confirm"),
     path("auth/view/", views.auth_view, name="auth-view"),
     path("_auth/accept", views.auth_accept, name="auth-accept"),
+    path("projects/<slug:slug>/details/", views.project_details, name="project-details"),
     path("projects/<slug:slug>/visibility/", views.visibility, name="project-visibility"),
     path("projects/<slug:slug>/share/", views.share, name="project-share"),
     path("projects/<slug:slug>/unshare/", views.unshare, name="project-unshare"),
