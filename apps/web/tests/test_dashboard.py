@@ -1,6 +1,8 @@
 import pytest
 from django.test import Client
 
+from django.utils.dateformat import DateFormat
+
 from apps.pages import services
 from apps.users.models import User
 
@@ -38,6 +40,24 @@ def test_dashboard_lists_only_your_projects_and_deletes_in_two_steps(alice):
     done = client.post("/projects/hello/delete/", {"confirm_token": token})
     assert done.status_code == 302
     assert not alice.projects.exists()
+
+
+def test_dashboard_shows_when_each_project_was_last_updated(alice):
+    project = services.publish(alice, "hello", [{"path": "index.html", "text": "hi"}], "public")
+    client = Client()
+    client.force_login(alice)
+    body = client.get("/").content.decode()
+    first = project.updated_at.isoformat()
+    assert f'datetime="{first}"' in body
+    assert f"Updated {DateFormat(project.updated_at).format('M j, Y, g:i A')} UTC" in body
+
+    services.publish(alice, "hello", [{"path": "index.html", "text": "again"}])
+    project.refresh_from_db()
+    later = project.updated_at.isoformat()
+    assert later != first
+    refreshed = client.get("/").content.decode()
+    assert f'datetime="{later}"' in refreshed
+    assert first not in refreshed
 
 
 def test_dashboard_shows_how_to_connect_claude(alice):

@@ -342,8 +342,10 @@ input[type="file"] { font: inherit; color: var(--muted); }
   gap: 0.55rem 0.8rem;
   align-items: center;
 }
-.project-head { justify-content: space-between; }
+.project-head { justify-content: space-between; align-items: flex-start; }
+.project-title { min-width: 0; }
 .project-head h2 { margin: 0; }
+.when { margin: 0.15rem 0 0; color: var(--muted); font-size: 0.82rem; }
 .meta { display: flex; align-items: center; gap: 0.55rem; color: var(--muted); font-size: 0.85rem; }
 .toolbar { justify-content: space-between; margin-top: 0.2rem; }
 form.inline { margin: 0; }

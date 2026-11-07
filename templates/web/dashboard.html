@@ -33,7 +33,10 @@
   {% for row in projects %}
     <article class="project">
       <header class="project-head">
-        <h2>{{ row.project.slug }}</h2>
+        <div class="project-title">
+          <h2>{{ row.project.slug }}</h2>
+          <p class="when"><time class="updated" datetime="{{ row.project.updated_at|date:'c' }}">Updated {{ row.project.updated_at|date:"M j, Y, g:i A" }} UTC</time></p>
+        </div>
         <span class="meta"><span>{{ row.bytes|filesize }}</span><span class="pill {{ row.project.visibility }}">{{ row.project.get_visibility_display }}</span></span>
       </header>
       <div class="linkrow">

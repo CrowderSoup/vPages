@@ -1,3 +1,19 @@
+document.querySelectorAll("time.updated").forEach((node) => {
+  const when = new Date(node.dateTime);
+  if (Number.isNaN(when.getTime())) return;
+  const utc = node.textContent;
+  const local = new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZoneName: "short",
+  }).format(when);
+  node.textContent = `Updated ${local}`;
+  node.title = utc;
+});
+
 const waitlist = document.getElementById("waitlist");
 if (waitlist && waitlist.querySelector(".error")) {
   waitlist.scrollIntoView();
