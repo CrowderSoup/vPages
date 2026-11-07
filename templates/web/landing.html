@@ -1,38 +1,77 @@
 {% extends "base.html" %}
-{% block title %}vPages{% endblock %}
+{% block title %}vPages · Put the page Claude made on the web{% endblock %}
+{% block head %}
+  <meta name="description" content="Tell Claude to publish the page it already made. It shows up under your name. Confirm your email and that username is held for you.">
+  <meta property="og:title" content="Put the page Claude made on the web">
+  <meta property="og:description" content="Tell Claude to publish it. It shows up under your name.">
+  <meta property="og:url" content="{{ public_url }}/">
+  <meta property="og:type" content="website">
+{% endblock %}
 {% block body %}home{% endblock %}
+{% block bar_end %}
+  <a class="nav" href="#waitlist">Hold your name</a>
+{% endblock %}
 {% block content %}
   <section class="hero">
-    <h1>A site, at your own address.</h1>
-    <p class="lede">vPages hosts a small static site and gives it a subdomain that belongs to you. Tell Claude to publish it. The page is HTML, CSS, and JavaScript, and nothing on the server runs your code.</p>
-    <p class="example"><span>you</span>.vpages.site/<span>project</span>/</p>
+    <p class="kicker">Already in the chat</p>
+    <h1>Put the page Claude made on the web.</h1>
+    <p class="lede">Tell Claude to publish it. The page shows up under your name, where your public pages are listed. A private page opens for you and the people you name.</p>
+    <p class="example"><span>you</span>.vpages.site/<span>training-log</span>/</p>
+    <p class="origin">It started as a training log that already existed in a chat. The missing piece was an address.</p>
+    <p class="hero-go"><a class="button" href="#waitlist">Hold your name</a></p>
   </section>
-  <section class="split">
-    <section class="panel">
-      <h2>Log in</h2>
-      <p>Accounts are Pocket ID for now. After you sign in, the dashboard shows how to connect Claude.</p>
+
+  <ol class="steps">
+    <li>
+      <span class="n">01</span>
+      <div>
+        <h2>Tell Claude</h2>
+        <p>Connect vPages, then say publish. The page leaves the chat. There is no builder to learn, and nothing to upload.</p>
+      </div>
+    </li>
+    <li>
+      <span class="n">02</span>
+      <div>
+        <h2>Your name, on the door</h2>
+        <p><span class="url">you.vpages.site</span> is yours. Every public page is listed there, and each one has its own path. Someone else's pages are a different site.</p>
+      </div>
+    </li>
+    <li>
+      <span class="n">03</span>
+      <div>
+        <h2>Show it, or keep it with you</h2>
+        <p>A public page is open to anyone. A private page is for you and the people you name.</p>
+      </div>
+    </li>
+  </ol>
+
+  <section class="offer" id="waitlist">
+    <div class="offer-copy">
+      <p class="kicker">The list</p>
+      <h2>Hold your name.</h2>
+      <p>Pick the username you want. Confirm the email, and that name is held for you. Joining does not create the site. The name is waiting when you are invited in.</p>
+    </div>
+    <form class="hold" method="post" action="{% url 'waitlist-join' %}">
+      {% csrf_token %}
+      <label>Username <input name="username" autocomplete="off" required value="{{ username|default:'' }}"></label>
+      <label>Email <input name="email" type="email" autocomplete="email" required value="{{ email|default:'' }}"></label>
+      <div class="hp" aria-hidden="true">
+        <label>Company <input name="company" tabindex="-1" autocomplete="off"></label>
+      </div>
+      {% if error %}<p class="error">{{ error }}</p>{% endif %}
+      <button type="submit">Join the waitlist</button>
+      <p class="hint">The confirmation link expires in two days.</p>
+    </form>
+    <div class="already">
       {% if pocket_id_configured %}
+        <p>Already publishing?</p>
         <form method="post" action="{% url 'openid_connect_login' provider_id='pocketid' %}">
           {% csrf_token %}
-          <button type="submit">Log in with Pocket ID</button>
+          <button class="ghost" type="submit">Log in with Pocket ID</button>
         </form>
       {% else %}
         <p class="muted">Pocket ID is not configured on this server yet.</p>
       {% endif %}
-    </section>
-    <section class="panel">
-      <h2>Join the waitlist</h2>
-      <p>Leave the username you want and an email. Confirm the email and that username is held for you. It does not create a site.</p>
-      <form method="post" action="{% url 'waitlist-join' %}">
-        {% csrf_token %}
-        <label>Username <input name="username" autocomplete="off" required value="{{ username|default:'' }}"></label>
-        <label>Email <input name="email" type="email" autocomplete="email" required value="{{ email|default:'' }}"></label>
-        <div class="hp" aria-hidden="true">
-          <label>Company <input name="company" tabindex="-1" autocomplete="off"></label>
-        </div>
-        {% if error %}<p class="error">{{ error }}</p>{% endif %}
-        <button type="submit">Join the waitlist</button>
-      </form>
-    </section>
+    </div>
   </section>
 {% endblock %}

@@ -1,3 +1,8 @@
+const waitlist = document.getElementById("waitlist");
+if (waitlist && waitlist.querySelector(".error")) {
+  waitlist.scrollIntoView();
+}
+
 document.querySelectorAll("[data-copy]").forEach((button) => {
   button.addEventListener("click", async () => {
     const url = button.getAttribute("data-copy");

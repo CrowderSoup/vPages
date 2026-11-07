@@ -14,9 +14,11 @@ def test_logged_out_landing_has_login_and_waitlist(db):
     response = Client().get("/")
     body = response.content.decode()
     assert response.status_code == 200
+    assert "Put the page Claude made on the web." in body
     assert "Log in with Pocket ID" in body
     assert 'action="/accounts/oidc/pocketid/login/"' in body
     assert "Join the waitlist" in body
+    assert "that name is held for you" in body
     assert 'name="company"' in body
 
 
