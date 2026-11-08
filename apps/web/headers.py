@@ -25,7 +25,8 @@ def _form_action() -> str:
 
     Login and Connect both post to this site. The response then redirects to
     Pocket ID, Google, or the MCP client (Claude, Cursor, Grok). Chrome applies form-action to that redirect,
-    so a missing origin drops the hop and the page just stays.
+    so a missing origin drops the hop and the page just stays. Custom schemes
+    are listed as scheme-sources (`cursor:`). A host-source does not match them.
     """
     from apps.accounts.oauth import HOSTED_REDIRECTS, LOOPBACK_HOSTS
 
@@ -36,9 +37,20 @@ def _form_action() -> str:
     if google_configured():
         targets.append("https://accounts.google.com")
     hosted = set()
+    schemes = set()
     for uri in HOSTED_REDIRECTS:
         parts = urlsplit(uri)
-        hosted.add(f"{parts.scheme}://{parts.hostname}")
+        if parts.scheme in {"http", "https"}:
+            if parts.hostname:
+                hosted.add(f"{parts.scheme}://{parts.hostname}")
+        elif parts.scheme:
+            # Chrome and Safari match a custom scheme only as a scheme-source
+            # (`cursor:`). A host-source (`cursor://anysphere.cursor-mcp`) does
+            # not match the callback, so the consent redirect is dropped and
+            # the page stays. The server still only redirects to the one exact
+            # URI in HOSTED_REDIRECTS.
+            schemes.add(f"{parts.scheme}:")
+    targets.extend(sorted(schemes))
     targets.extend(sorted(hosted))
     loopback = []
     for host in LOOPBACK_HOSTS:
