@@ -21,7 +21,8 @@ def test_parent_pages_lock_scripts_to_this_host():
     assert "object-src 'none'" in policy
     assert (
         "form-action 'self' https://id.example.test "
-        "https://claude.ai https://claude.com "
+        "cursor://anysphere.cursor-mcp "
+        "https://claude.ai https://claude.com https://grok.com https://www.cursor.com "
         "http://127.0.0.1 http://127.0.0.1:* "
         "http://[::1] http://[::1]:* "
         "http://localhost http://localhost:*"
