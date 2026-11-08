@@ -3,7 +3,11 @@
 {% block content %}
   <section class="narrow">
     <h1>Log in</h1>
-    <p class="lede">Pocket ID is the sign-in for vPages.</p>
+    {% if google_configured %}
+      <p class="lede">Pocket ID is for people created there. Google is for an invited email.</p>
+    {% else %}
+      <p class="lede">Pocket ID is the sign-in for vPages.</p>
+    {% endif %}
     {% if pocket_id_configured %}
       <form method="post" action="{{ start_url }}">
         {% csrf_token %}
@@ -11,6 +15,12 @@
       </form>
     {% else %}
       <p class="error">Pocket ID is not configured on this server.</p>
+    {% endif %}
+    {% if google_configured %}
+      <form method="post" action="{{ google_start_url }}">
+        {% csrf_token %}
+        <button type="submit">Sign in with Google</button>
+      </form>
     {% endif %}
   </section>
 {% endblock %}

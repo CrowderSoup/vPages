@@ -10,7 +10,7 @@ from django.utils import timezone
 from apps.pages.names import provider_for_email
 from apps.users.models import User
 from apps.waitlist.models import WaitlistEntry
-from apps.waitlist.services import confirm, join, review_rows
+from apps.waitlist.services import confirm, invite, join, review_rows
 
 
 def test_provider_comes_from_the_mailbox():
@@ -51,6 +51,16 @@ def test_reserved_and_taken_names_are_rejected(db):
         join("127.0.0.1", "www", "a@gmail.com")
     with pytest.raises(ValidationError, match="already in use"):
         join("10.0.0.2", "alice", "b@gmail.com")
+
+
+def _confirmed(username: str, email: str, **extra) -> WaitlistEntry:
+    return WaitlistEntry.objects.create(
+        email=email,
+        preferred_username=username,
+        provider="other",
+        confirmed_at=timezone.now(),
+        **extra,
+    )
 
 
 def _token(message: str) -> str:
@@ -98,6 +108,178 @@ def test_expired_link_does_not_confirm(db):
     with pytest.raises(ValidationError, match="expired"):
         confirm(token)
     assert WaitlistEntry.objects.get().confirmed_at is None
+
+
+def test_same_email_matches_whatever_the_handle_is(db):
+    User.objects.create_user("dan", email="brother@example.com", handle="dan")
+    _confirmed("darthdan", "brother@example.com")
+    row = review_rows()[0][0]
+    assert row["collision"] is False
+    assert row["signed_in"] is True
+    assert row["user"].handle == "dan"
+    assert row["ambiguous"] is False
+
+
+def test_a_held_name_owned_by_another_email_is_a_collision(db):
+    User.objects.create_user("darthdan", email="other@example.com", handle="darthdan")
+    _confirmed("darthdan", "brother@example.com")
+    row = review_rows()[0][0]
+    assert row["collision"] is True
+    assert row["signed_in"] is False
+    assert row["user"] is None
+
+
+def test_two_accounts_with_one_email_stay_a_collision(db):
+    User.objects.create_user("one", email="ada@gmail.com", handle="one")
+    User.objects.create_user("two", email="Ada@gmail.com", handle="two")
+    _confirmed("ada", "ada@gmail.com")
+    row = review_rows()[0][0]
+    assert row["ambiguous"] is True
+    assert row["collision"] is True
+    assert row["user"] is None
+    with pytest.raises(ValidationError, match="More than one account"):
+        invite(row["entry"].pk)
+
+
+def test_review_searches_and_filters(db):
+    from apps.waitlist.services import review
+
+    matched = _confirmed("darthdan", "brother@example.com")
+    User.objects.create_user("dan", email="brother@example.com", handle="dan")
+    clash = _confirmed("ada", "ada@gmail.com")
+    User.objects.create_user("ada", email="other@example.com", handle="ada")
+    invited = _confirmed("bea", "bea@outlook.com", invited_at=timezone.now())
+    waiting = WaitlistEntry.objects.create(
+        email="wait@gmail.com",
+        preferred_username="wait",
+        provider="google",
+        confirm_expires_at=timezone.now() + timedelta(hours=1),
+    )
+
+    assert [row["entry"].pk for row in review("DARTH", "")[0]] == [matched.pk]
+    assert [entry.pk for entry in review("wait@gmail.com", "")[1]] == [waiting.pk]
+    assert [row["entry"].pk for row in review("", "collision")[0]] == [clash.pk]
+    assert review("", "collision")[1] == []
+    assert review("", "signed-in")[0][0]["entry"].pk == matched.pk
+    assert [row["entry"].pk for row in review("", "invited")[0]] == [invited.pk]
+    assert review("", "waiting")[0] == []
+    assert [entry.pk for entry in review("", "waiting")[1]] == [waiting.pk]
+    assert review("", "confirmed")[1] == []
+    assert len(review("", "nope")[0]) == 3
+    assert review("", "nope")[1] == [waiting]
+
+
+def test_invite_sends_the_note_and_revoke_takes_it_back(db):
+    from apps.waitlist.services import revoke
+
+    entry = _confirmed("ada", "ada@gmail.com")
+    assert invite(entry.pk) == "invited"
+    entry.refresh_from_db()
+    assert entry.invited_at is not None
+    note = mail.outbox[0]
+    assert note.subject == "You're invited to vPages"
+    assert "ada" in note.body
+    assert "ada@gmail.com" in note.body
+    assert "http://testserver/" in note.body
+    assert revoke(entry.pk) == "withdrawn"
+    entry.refresh_from_db()
+    assert entry.invited_at is None
+    with pytest.raises(ValidationError, match="no invite"):
+        revoke(entry.pk)
+
+
+def test_invite_does_not_stick_when_the_note_fails(db, monkeypatch):
+    entry = _confirmed("ada", "ada@gmail.com")
+
+    def boom(*args, **kwargs):
+        raise OSError("down")
+
+    monkeypatch.setattr("apps.waitlist.services.send_mail", boom)
+    with pytest.raises(ValidationError, match="Couldn't send"):
+        invite(entry.pk)
+    entry.refresh_from_db()
+    assert entry.invited_at is None
+    assert mail.outbox == []
+
+
+def test_an_unconfirmed_row_cannot_be_invited(db):
+    entry = WaitlistEntry.objects.create(
+        email="ada@gmail.com",
+        preferred_username="ada",
+        provider="google",
+        confirm_expires_at=timezone.now() + timedelta(hours=1),
+    )
+    with pytest.raises(ValidationError, match="Confirm"):
+        invite(entry.pk)
+    assert mail.outbox == []
+
+
+def test_revoke_locks_an_invited_account_and_invite_again_reopens_it(db):
+    from datetime import timedelta as delta
+
+    from django.contrib.sessions.backends.db import SessionStore
+    from django.contrib.sessions.models import Session
+    from oauth2_provider.models import get_access_token_model, get_application_model, get_refresh_token_model
+
+    from apps.waitlist.services import revoke
+
+    user = User.objects.create_user("ada", email="ada@gmail.com", handle="ada")
+    other = User.objects.create_user("sam", email="sam@example.com", handle="sam")
+    entry = _confirmed("ada", "ada@gmail.com", invited_at=timezone.now())
+    ada_session = SessionStore()
+    ada_session["_auth_user_id"] = str(user.pk)
+    ada_session.create()
+    sam_session = SessionStore()
+    sam_session["_auth_user_id"] = str(other.pk)
+    sam_session.create()
+    app = get_application_model().objects.create(
+        name="Claude",
+        client_type="public",
+        authorization_grant_type="authorization-code",
+        redirect_uris="https://claude.ai/api/mcp/auth_callback",
+    )
+    access = get_access_token_model().objects.create(
+        user=user,
+        token="access-token",
+        application=app,
+        expires=timezone.now() + delta(hours=1),
+    )
+    refresh = get_refresh_token_model().objects.create(
+        user=user,
+        token="refresh-token",
+        application=app,
+        access_token=access,
+    )
+
+    assert revoke(entry.pk) == "locked"
+    user.refresh_from_db()
+    entry.refresh_from_db()
+    refresh.refresh_from_db()
+    assert user.is_active is False
+    assert entry.invited_at is not None
+    assert not Session.objects.filter(session_key=ada_session.session_key).exists()
+    assert Session.objects.filter(session_key=sam_session.session_key).exists()
+    assert refresh.revoked is not None
+    assert not get_access_token_model().objects.filter(pk=access.pk).exists()
+    with pytest.raises(ValidationError, match="already locked"):
+        revoke(entry.pk)
+
+    assert invite(entry.pk) == "reopened"
+    user.refresh_from_db()
+    assert user.is_active is True
+    assert user.pk
+    assert "ada@gmail.com" in mail.outbox[-1].body
+
+
+def test_revoke_does_not_lock_someone_who_was_never_invited(db):
+    from apps.waitlist.services import revoke
+
+    user = User.objects.create_user("darthdan", email="brother@example.com", handle="darthdan")
+    entry = _confirmed("darthdan", "brother@example.com")
+    with pytest.raises(ValidationError, match="not invited"):
+        revoke(entry.pk)
+    user.refresh_from_db()
+    assert user.is_active is True
 
 
 def test_ip_rate_limit(db):

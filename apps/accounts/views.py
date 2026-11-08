@@ -18,9 +18,16 @@ def login(request):
     if not safe_redirect(next_url):
         next_url = ""
     start = reverse("openid_connect_login", kwargs={"provider_id": settings.POCKET_ID_PROVIDER_ID})
+    google_start = reverse("google_login")
     if next_url:
-        start = f"{start}?{urlencode({'next': next_url})}"
-    return render(request, "accounts/login.html", {"start_url": start, "next": next_url})
+        query = urlencode({"next": next_url})
+        start = f"{start}?{query}"
+        google_start = f"{google_start}?{query}"
+    return render(
+        request,
+        "accounts/login.html",
+        {"start_url": start, "google_start_url": google_start, "next": next_url},
+    )
 
 
 @parent_only

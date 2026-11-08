@@ -78,6 +78,7 @@ INSTALLED_APPS = [
     "allauth.account",
     "allauth.socialaccount",
     "allauth.socialaccount.providers.openid_connect",
+    "allauth.socialaccount.providers.google",
     "oauth2_provider",
 ]
 
@@ -129,12 +130,15 @@ LOGIN_URL = "/login/"
 LOGIN_REDIRECT_URL = "/"
 LOGOUT_REDIRECT_URL = "/"
 
-# Pocket ID is the only sign-in. There is no public registration. Who may
-# use the OIDC client is decided in Pocket ID, which for now is Aaron and Avery.
+# Pocket ID is for people created there. Google is only for an invited
+# waitlist email. Both stay off until their client id and secret are set.
+# There is no public registration.
 POCKET_ID_URL = env("POCKET_ID_URL", default="")
 POCKET_ID_CLIENT_ID = env("POCKET_ID_CLIENT_ID", default="")
 POCKET_ID_CLIENT_SECRET = env("POCKET_ID_CLIENT_SECRET", default="")
 POCKET_ID_PROVIDER_ID = "pocketid"
+GOOGLE_CLIENT_ID = env("GOOGLE_CLIENT_ID", default="")
+GOOGLE_CLIENT_SECRET = env("GOOGLE_CLIENT_SECRET", default="")
 SOCIALACCOUNT_ONLY = True
 SOCIALACCOUNT_AUTO_SIGNUP = True
 SOCIALACCOUNT_EMAIL_AUTHENTICATION = False
@@ -161,6 +165,19 @@ SOCIALACCOUNT_PROVIDERS = {
         else [],
     }
 }
+if GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET:
+    SOCIALACCOUNT_PROVIDERS["google"] = {
+        "SCOPE": ["profile", "email"],
+        "AUTH_PARAMS": {"access_type": "online"},
+        "OAUTH_PKCE_ENABLED": True,
+        "APPS": [
+            {
+                "client_id": GOOGLE_CLIENT_ID,
+                "secret": GOOGLE_CLIENT_SECRET,
+                "key": "",
+            }
+        ],
+    }
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 LANGUAGE_CODE = "en-us"

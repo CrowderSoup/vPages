@@ -4,19 +4,67 @@
 {% block content %}
   <p class="kicker">Admin</p>
   <h1>Waitlist</h1>
-  <p class="muted">{{ confirmed|length }} confirmed. A confirmed username is held. A collision means that name is also an account, or more than one confirmed row has it.</p>
-  {% if not confirmed and not pending %}<p>No one is waiting.</p>{% endif %}
+  <p class="lede">Search the list, then invite the people you trust. Signed in means that email already has an account. A collision means the username belongs to someone else, or two accounts share that email.</p>
+
+  <form class="queue" method="get" action="{% url 'admin-home' %}">
+    <label>Username or email
+      <input type="text" name="q" value="{{ query }}" maxlength="80" autocomplete="off">
+    </label>
+    {% if status %}<input type="hidden" name="status" value="{{ status }}">{% endif %}
+    <button type="submit">Search</button>
+  </form>
+  <nav class="filters" aria-label="Waitlist status">
+    <a href="{% url 'admin-home' %}{% if query %}?q={{ query|urlencode }}{% endif %}"{% if not status %} aria-current="page"{% endif %}>All</a>
+    <a href="?status=confirmed{% if query %}&amp;q={{ query|urlencode }}{% endif %}"{% if status == "confirmed" %} aria-current="page"{% endif %}>Confirmed</a>
+    <a href="?status=waiting{% if query %}&amp;q={{ query|urlencode }}{% endif %}"{% if status == "waiting" %} aria-current="page"{% endif %}>Waiting on confirmation</a>
+    <a href="?status=invited{% if query %}&amp;q={{ query|urlencode }}{% endif %}"{% if status == "invited" %} aria-current="page"{% endif %}>Invited</a>
+    <a href="?status=signed-in{% if query %}&amp;q={{ query|urlencode }}{% endif %}"{% if status == "signed-in" %} aria-current="page"{% endif %}>Signed in</a>
+    <a href="?status=collision{% if query %}&amp;q={{ query|urlencode }}{% endif %}"{% if status == "collision" %} aria-current="page"{% endif %}>Collision</a>
+  </nav>
+
+  {% if not confirmed and not pending %}
+    <p>{% if query or status %}No one matches.{% else %}No one is waiting.{% endif %}</p>
+  {% endif %}
   {% if confirmed %}
     <div class="tablewrap">
       <table>
-        <thead><tr><th>Username</th><th>Email</th><th>Sign-in</th><th></th></tr></thead>
+        <thead><tr><th>Username</th><th>Email</th><th>Sign-in</th><th>Status</th><th></th></tr></thead>
         <tbody>
           {% for row in confirmed %}
             <tr>
               <td>{{ row.entry.preferred_username }}</td>
               <td>{{ row.entry.email }}</td>
               <td>{{ row.entry.provider }}</td>
-              <td>{% if row.collision %}<span class="error">collision</span>{% endif %}</td>
+              <td>
+                {% if row.ambiguous %}two accounts{% endif %}
+                {% if row.signed_in %}signed in as {{ row.user.handle }}{% endif %}
+                {% if row.locked %}locked{% endif %}
+                {% if row.invited %}invited{% endif %}
+                {% if row.collision %} <span class="error">collision</span>{% endif %}
+              </td>
+              <td class="row-actions">
+                {% if row.ambiguous %}
+                {% elif row.signed_in and row.entry.invited_at %}
+                  <form method="post" action="{% url 'admin-revoke' row.entry.pk %}">
+                    {% csrf_token %}
+                    <input type="hidden" name="next" value="{{ queue_next }}">
+                    <button class="danger" type="submit">Revoke</button>
+                  </form>
+                {% elif row.signed_in %}
+                {% elif row.invited %}
+                  <form method="post" action="{% url 'admin-revoke' row.entry.pk %}">
+                    {% csrf_token %}
+                    <input type="hidden" name="next" value="{{ queue_next }}">
+                    <button class="danger" type="submit">Revoke</button>
+                  </form>
+                {% else %}
+                  <form method="post" action="{% url 'admin-invite' row.entry.pk %}">
+                    {% csrf_token %}
+                    <input type="hidden" name="next" value="{{ queue_next }}">
+                    <button type="submit">{% if row.locked %}Invite again{% else %}Invite{% endif %}</button>
+                  </form>
+                {% endif %}
+              </td>
             </tr>
           {% endfor %}
         </tbody>

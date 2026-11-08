@@ -4,6 +4,8 @@ from urllib.parse import urlparse, urlsplit
 
 from django.conf import settings
 
+from apps.accounts.context_processors import google_configured
+
 
 def _idp_origin() -> str:
     """Origin of Pocket ID, or empty when it is not configured."""
@@ -22,8 +24,8 @@ def _form_action() -> str:
     """Where a form on the parent site may send the browser.
 
     Login and Connect both post to this site. The response then redirects to
-    Pocket ID or to Claude. Chrome applies form-action to that redirect, so a
-    missing origin drops the hop and the page just stays.
+    Pocket ID, Google, or Claude. Chrome applies form-action to that redirect,
+    so a missing origin drops the hop and the page just stays.
     """
     from apps.accounts.oauth import HOSTED_REDIRECTS, LOOPBACK_HOSTS
 
@@ -31,6 +33,8 @@ def _form_action() -> str:
     origin = _idp_origin()
     if origin:
         targets.append(origin)
+    if google_configured():
+        targets.append("https://accounts.google.com")
     hosted = set()
     for uri in HOSTED_REDIRECTS:
         parts = urlsplit(uri)

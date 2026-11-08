@@ -8,6 +8,7 @@ from django.core.exceptions import RequestDataTooBig, ValidationError
 from django.http import Http404, HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.shortcuts import redirect, render
+from django.urls import reverse
 from django.views.decorators.http import require_http_methods, require_POST, require_safe
 
 from apps.pages import services
@@ -24,6 +25,7 @@ from apps.pages.access import (
 from apps.pages.models import Project
 from apps.pages.names import is_label
 from apps.accounts.operators import is_operator
+from apps.accounts.redirects import safe_redirect
 from apps.pages.storage import get_store
 from apps.users.models import User
 from apps.users.profile import (
@@ -35,6 +37,7 @@ from apps.users.profile import (
     update_profile,
 )
 from apps.waitlist import services as waitlist
+from apps.waitlist.models import WaitlistEntry
 from apps.web.hosts import parent_only, user_only
 
 
@@ -170,18 +173,83 @@ def profile_edit(request):
     )
 
 
+def _queue_next(request) -> str:
+    """Stay on the filtered queue. Anything else goes back to the plain list."""
+    nxt = request.POST.get("next", "")
+    if isinstance(nxt, str) and nxt.startswith("/_admin") and safe_redirect(nxt):
+        return nxt
+    return reverse("admin-home")
+
+
 @parent_only
 @login_required
 @require_safe
 def admin_home(request):
     if not is_operator(request.user):
         raise Http404()
-    confirmed, pending = waitlist.review_rows()
+    query = request.GET.get("q", "")
+    status = request.GET.get("status", "")
+    if status not in waitlist.REVIEW_FILTERS:
+        status = ""
+    confirmed, pending = waitlist.review(query, status)
+    here = request.get_full_path()
+    if not (here.startswith("/_admin") and safe_redirect(here)):
+        here = reverse("admin-home")
     return render(
         request,
         "web/admin.html",
-        {"confirmed": confirmed, "pending": pending},
+        {
+            "confirmed": confirmed,
+            "pending": pending,
+            "query": (query or "").strip()[:80],
+            "status": status,
+            "queue_next": here,
+        },
     )
+
+
+@parent_only
+@login_required
+@require_POST
+def admin_invite(request, pk):
+    if not is_operator(request.user):
+        raise Http404()
+    entry = WaitlistEntry.objects.filter(pk=pk).first()
+    if entry is None:
+        raise Http404()
+    try:
+        result = waitlist.invite(pk)
+    except ValidationError as exc:
+        messages.error(request, exc.messages[0])
+    else:
+        if result == "reopened":
+            messages.success(request, f"Invited {entry.email} again.")
+        else:
+            messages.success(request, f"Invited {entry.email}.")
+    return redirect(_queue_next(request))
+
+
+@parent_only
+@login_required
+@require_POST
+def admin_revoke(request, pk):
+    if not is_operator(request.user):
+        raise Http404()
+    entry = WaitlistEntry.objects.filter(pk=pk).first()
+    if entry is None:
+        raise Http404()
+    try:
+        result = waitlist.revoke(pk)
+    except ValidationError as exc:
+        messages.error(request, exc.messages[0])
+    else:
+        if result == "locked":
+            user = User.objects.filter(email__iexact=entry.email).order_by("id").first()
+            handle = user.handle if user else entry.preferred_username
+            messages.success(request, f"Locked {handle}.")
+        else:
+            messages.success(request, f"Took back the invite for {entry.email}.")
+    return redirect(_queue_next(request))
 
 
 @parent_only
@@ -256,17 +324,31 @@ def auth_accept(request):
 @login_required
 @require_POST
 def project_details(request, slug):
+    """Save a title and address. A JSON accept header stays on the page."""
+    wants_json = "application/json" in request.headers.get("Accept", "")
     try:
-        services.set_project(
+        summary = services.set_project(
             request.user,
             slug,
             title=request.POST.get("title", ""),
             slug=request.POST.get("slug", ""),
         )
     except ValidationError as exc:
+        if wants_json:
+            return JsonResponse({"error": exc.messages[0]}, status=400)
         messages.error(request, exc.messages[0])
-    else:
-        messages.success(request, "Name saved.")
+        return redirect("home")
+    if wants_json:
+        return JsonResponse(
+            {
+                "title": summary["title"],
+                "slug": summary["slug"],
+                "url": summary["url"],
+                "former_slugs": summary["former_slugs"],
+                "updated_at": summary["updated_at"],
+            }
+        )
+    messages.success(request, "Name saved.")
     return redirect("home")
 
 

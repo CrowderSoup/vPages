@@ -12,6 +12,9 @@ class WaitlistEntry(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     confirmed_at = models.DateTimeField(null=True, blank=True)
     confirm_expires_at = models.DateTimeField(null=True, blank=True)
+    # Set when an operator invites this confirmed email. Cleared if the invite is taken back
+    # before a sign-in. A later lock keeps the timestamp so the row still knows it was invited.
+    invited_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["-confirmed_at", "-created_at"]

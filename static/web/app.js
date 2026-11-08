@@ -1,35 +1,141 @@
-document.querySelectorAll("time.updated").forEach((node) => {
+function showUpdated(node, iso) {
+  if (iso) node.dateTime = iso;
   const when = new Date(node.dateTime);
   if (Number.isNaN(when.getTime())) return;
-  const utc = node.textContent;
-  const local = new Intl.DateTimeFormat(undefined, {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-    timeZoneName: "short",
-  }).format(when);
-  node.textContent = `Updated ${local}`;
-  node.title = utc;
-});
+  const date = { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" };
+  node.textContent = `Updated ${new Intl.DateTimeFormat(undefined, { ...date, timeZoneName: "short" }).format(when)}`;
+  node.title = `Updated ${new Intl.DateTimeFormat(undefined, { ...date, timeZone: "UTC", timeZoneName: "short" }).format(when)}`;
+}
+
+document.querySelectorAll("time.updated").forEach((node) => showUpdated(node));
 
 const waitlist = document.getElementById("waitlist");
 if (waitlist && waitlist.querySelector(".error")) {
   waitlist.scrollIntoView();
 }
 
+function applyProject(article, data) {
+  const from = article.dataset.slug;
+  const to = data.slug;
+  if (from && to && from !== to) {
+    const prefix = `/projects/${from}/`;
+    const next = `/projects/${to}/`;
+    article.querySelectorAll("[href], [action]").forEach((node) => {
+      const attr = node.hasAttribute("action") ? "action" : "href";
+      const value = node.getAttribute(attr);
+      if (value && value.startsWith(prefix)) node.setAttribute(attr, next + value.slice(prefix.length));
+    });
+    const remove = article.querySelector("a.icon.danger");
+    if (remove) remove.setAttribute("aria-label", `Delete ${to}`);
+  }
+  if (to) article.dataset.slug = to;
+  const title = article.querySelector("input.title");
+  if (title && to) title.placeholder = to;
+  article.querySelectorAll("[data-project-url]").forEach((node) => {
+    if (node.hasAttribute("href")) node.setAttribute("href", data.url);
+    if (node.hasAttribute("data-copy")) node.setAttribute("data-copy", data.url);
+    if (node.tagName === "CODE") node.textContent = data.url;
+  });
+  const former = article.querySelector("[data-former]");
+  if (former) {
+    const names = data.former_slugs || [];
+    former.hidden = names.length === 0;
+    former.textContent = names.length ? `Old addresses: ${names.join(", ")}.` : "";
+  }
+  const time = article.querySelector("time.updated");
+  if (time && data.updated_at) showUpdated(time, data.updated_at);
+}
+
 document.querySelectorAll("form.names").forEach((form) => {
-  const fields = () => `${form.elements.title.value}\n${form.elements.slug.value}`;
-  const initial = fields();
+  const article = form.closest("article");
+  const note = form.querySelector(".save-note");
+  let savedTitle = form.elements.title.value;
+  let savedSlug = form.elements.slug.value;
+  let timer = 0;
+  let noteTimer = 0;
+  let flight = null;
+
+  const dirty = () => form.elements.title.value !== savedTitle || form.elements.slug.value !== savedSlug;
+
+  function setNote(text, isError) {
+    if (!note) return;
+    window.clearTimeout(noteTimer);
+    note.textContent = text;
+    note.classList.toggle("error", Boolean(isError));
+    if (text && !isError) {
+      noteTimer = window.setTimeout(() => {
+        note.textContent = "";
+        note.classList.remove("error");
+      }, 1600);
+    }
+  }
+
+  async function save(commitSlug) {
+    window.clearTimeout(timer);
+    if (!form.checkValidity() || !dirty()) return;
+    if (!commitSlug && form.elements.slug.value !== savedSlug) return;
+    if (flight) {
+      flight.again = true;
+      if (commitSlug) flight.commit = true;
+      return;
+    }
+    const current = (flight = { again: false, commit: false });
+    const sentTitle = form.elements.title.value;
+    const sentSlug = form.elements.slug.value;
+    try {
+      const response = await fetch(form.action, {
+        method: "POST",
+        body: new FormData(form),
+        headers: { Accept: "application/json" },
+        credentials: "same-origin",
+      });
+      let data = {};
+      try {
+        data = await response.json();
+      } catch {
+        data = {};
+      }
+      if (!response.ok || !data.slug) {
+        if (`${form.elements.title.value}\n${form.elements.slug.value}` === `${sentTitle}\n${sentSlug}`) {
+          setNote(data.error || "Could not save.", true);
+        }
+        return;
+      }
+      applyProject(article, data);
+      if (form.elements.title.value === sentTitle) form.elements.title.value = data.title;
+      if (form.elements.slug.value === sentSlug) form.elements.slug.value = data.slug;
+      savedTitle = data.title;
+      savedSlug = data.slug;
+      if (!current.again && !dirty()) setNote("Saved");
+    } catch {
+      if (`${form.elements.title.value}\n${form.elements.slug.value}` === `${sentTitle}\n${sentSlug}`) {
+        setNote("Could not save.", true);
+      }
+    } finally {
+      if (flight === current) flight = null;
+      if (current.again) save(current.commit);
+    }
+  }
+
+  form.addEventListener("input", (event) => {
+    setNote("");
+    window.clearTimeout(timer);
+    if (event.target === form.elements.slug || form.elements.slug.value !== savedSlug) return;
+    timer = window.setTimeout(() => save(false), 400);
+  });
   form.addEventListener("focusout", (event) => {
     if (form.contains(event.relatedTarget)) return;
-    if (fields() !== initial) form.requestSubmit();
+    if (!form.reportValidity()) return;
+    save(true);
   });
   form.addEventListener("keydown", (event) => {
     if (event.key !== "Enter") return;
     event.preventDefault();
-    form.requestSubmit();
+    if (form.reportValidity()) save(true);
+  });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    save(true);
   });
 });
 

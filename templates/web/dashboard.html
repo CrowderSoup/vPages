@@ -31,12 +31,13 @@
     <p class="empty">Nothing published yet. Add the connector below, then ask Claude to publish a project.</p>
   {% endif %}
   {% for row in projects %}
-    <article class="project">
+    <article class="project" data-slug="{{ row.project.slug }}">
       <header class="project-head">
         <form class="names" method="post" action="{% url 'project-details' row.project.slug %}">
           {% csrf_token %}
           <input class="title" name="title" maxlength="80" autocomplete="off" aria-label="Title" placeholder="{{ row.project.slug }}" value="{{ row.project.title }}">
           <input class="slug" name="slug" maxlength="63" required autocapitalize="none" spellcheck="false" autocomplete="off" aria-label="Slug" title="The address. Changing it keeps this project, and the old address redirects." value="{{ row.project.slug }}">
+          <p class="save-note" role="status"></p>
         </form>
         <div class="project-actions">
           <form method="post" action="{% url 'project-visibility' row.project.slug %}">
@@ -61,13 +62,11 @@
         <span aria-hidden="true">·</span>
         <span>{{ row.bytes|filesize }}</span>
       </p>
-      {% if row.project.aliases.all %}
-        <p class="hint">Old addresses: {% for alias in row.project.aliases.all %}{{ alias.slug }}{% if not forloop.last %}, {% endif %}{% endfor %}.</p>
-      {% endif %}
+      <p class="hint" data-former {% if not row.project.aliases.all %}hidden{% endif %}>{% if row.project.aliases.all %}Old addresses: {% for alias in row.project.aliases.all %}{{ alias.slug }}{% if not forloop.last %}, {% endif %}{% endfor %}.{% endif %}</p>
       <div class="linkrow">
-        <code>{{ row.url }}</code>
-        <button class="ghost" type="button" data-copy="{{ row.url }}">Copy</button>
-        <a class="ghost" href="{{ row.url }}" target="_blank" rel="noopener">Open</a>
+        <code data-project-url>{{ row.url }}</code>
+        <button class="ghost" type="button" data-copy="{{ row.url }}" data-project-url>Copy</button>
+        <a class="ghost" data-project-url href="{{ row.url }}" target="_blank" rel="noopener">Open</a>
       </div>
       {% if row.project.visibility == "private" %}
         <div class="share">

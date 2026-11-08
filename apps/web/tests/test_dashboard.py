@@ -22,6 +22,7 @@ def test_logged_out_landing_has_login_and_waitlist(db):
     assert "Join the waitlist" in body
     assert "that name is held for you" in body
     assert 'name="company"' in body
+    assert 'action="/accounts/google/login/"' not in body
 
 
 def test_dashboard_lists_only_your_projects_and_deletes_in_two_steps(alice):
@@ -58,6 +59,41 @@ def test_dashboard_shows_when_each_project_was_last_updated(alice):
     refreshed = client.get("/").content.decode()
     assert f'datetime="{later}"' in refreshed
     assert first not in refreshed
+
+
+def test_dashboard_saves_a_name_without_reloading(alice):
+    services.publish(alice, "hello", [{"path": "index.html", "text": "hi"}], "public")
+    client = Client()
+    client.force_login(alice)
+    saved = client.post(
+        "/projects/hello/details/",
+        {"title": "Field   notes", "slug": "Notes"},
+        HTTP_ACCEPT="application/json",
+    )
+    assert saved.status_code == 200
+    assert saved["Content-Type"].startswith("application/json")
+    body = saved.json()
+    project = alice.projects.get()
+    assert body["title"] == "Field notes"
+    assert body["slug"] == "notes"
+    assert body["url"] == "http://alice.testserver/notes/"
+    assert body["former_slugs"] == ["hello"]
+    assert body["updated_at"] == project.updated_at.isoformat()
+    page = client.get("/").content.decode()
+    assert "Name saved." not in page
+    assert 'class="save-note"' in page
+    assert 'data-slug="notes"' in page
+
+    conflict = client.post(
+        "/projects/notes/details/",
+        {"title": "Field notes", "slug": "nope!"},
+        HTTP_ACCEPT="application/json",
+    )
+    assert conflict.status_code == 400
+    assert "DNS label" in conflict.json()["error"]
+    assert alice.projects.get().slug == "notes"
+    assert "Name saved." not in client.get("/").content.decode()
+    assert "DNS label" not in client.get("/").content.decode()
 
 
 def test_dashboard_saves_a_title_and_a_new_slug(alice):

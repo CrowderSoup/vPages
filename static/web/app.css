@@ -380,6 +380,15 @@ form.names input.slug {
   font-size: 0.78rem;
   color: var(--muted);
 }
+form.names .save-note {
+  margin: 0.15rem 0 0;
+  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-size: 0.75rem;
+  line-height: 1.35;
+  color: var(--ok);
+}
+form.names .save-note:empty { display: none; }
+form.names .save-note.error { color: var(--danger); }
 form.names input:hover,
 form.names input:focus { background: var(--wash); }
 form.names input.slug:focus { color: var(--ink); }
@@ -511,6 +520,25 @@ form.inline input[type="email"] { width: 16rem; max-width: 100%; }
   margin: 0 0 0.45rem;
 }
 .messages .error { border-left-color: var(--danger); color: var(--danger); }
+
+form.queue {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.7rem;
+  align-items: end;
+  margin: 0.4rem 0 0.8rem;
+}
+form.queue label { margin: 0; flex: 1 1 18rem; }
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem 0.9rem;
+  margin: 0 0 1.1rem;
+}
+.filters a { color: var(--muted); text-decoration: none; }
+.filters a[aria-current="page"] { color: var(--ink); font-weight: 650; }
+td form { display: inline; margin: 0; }
+.row-actions { white-space: nowrap; }
 
 .tablewrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; }
