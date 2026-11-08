@@ -1,9 +1,10 @@
 """Who may complete an OAuth login.
 
-Dynamic registration is on so Claude can sign itself up. Without a redirect
-allowlist, anyone could register a client and send the approval code to
-their own site. Hosted Claude uses one callback. Claude Code uses a
-loopback port that changes every launch.
+Dynamic registration is on so MCP clients can sign themselves up. Without a
+redirect allowlist, anyone could register a client and send the approval
+code to their own site. Hosted clients (Claude, Cursor, Grok) use fixed
+callbacks, matched exactly. Claude Code and other local clients use a
+loopback port, which may change every launch.
 """
 
 from __future__ import annotations
@@ -18,11 +19,17 @@ from oauth2_provider.views.dynamic_client_registration import (
     DynamicClientRegistrationView,
 )
 
-# claude.com is the address Anthropic said the hosted callback may move to.
+# Exact matches only. claude.com is the address Anthropic said the hosted
+# callback may move to. Cursor and Grok gave us theirs; cursor:// is the
+# Cursor desktop app. Their loopback callbacks (port 8787) are covered below.
 HOSTED_REDIRECTS = frozenset(
     {
         "https://claude.ai/api/mcp/auth_callback",
         "https://claude.com/api/mcp/auth_callback",
+        "https://www.cursor.com/agents/mcp/oauth/callback",
+        "https://www.cursor.com/bot/mcp/oauth/callback",
+        "cursor://anysphere.cursor-mcp/oauth/callback",
+        "https://grok.com/connectors-oauth-exchange-code/",
     }
 )
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})

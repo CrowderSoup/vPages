@@ -233,6 +233,9 @@ OAUTH2_PROVIDER = {
     "PKCE_REQUIRED": True,
     # localhost is a loopback name for Claude Code. The port changes every launch.
     "ALLOW_LOCALHOST_LOOPBACK": True,
+    # cursor:// is the Cursor desktop app's callback. oauth.redirect_uri_allowed
+    # still only accepts the one exact cursor:// URI.
+    "ALLOWED_REDIRECT_URI_SCHEMES": ["http", "https", "cursor"],
     "OAUTH2_RESPONSE_TYPES_SUPPORTED": ["code"],
     "OAUTH2_GRANT_TYPES_SUPPORTED": ["authorization_code", "refresh_token"],
     "OAUTH2_TOKEN_ENDPOINT_AUTH_METHODS_SUPPORTED": [

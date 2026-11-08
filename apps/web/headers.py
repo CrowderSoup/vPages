@@ -24,7 +24,7 @@ def _form_action() -> str:
     """Where a form on the parent site may send the browser.
 
     Login and Connect both post to this site. The response then redirects to
-    Pocket ID, Google, or Claude. Chrome applies form-action to that redirect,
+    Pocket ID, Google, or the MCP client (Claude, Cursor, Grok). Chrome applies form-action to that redirect,
     so a missing origin drops the hop and the page just stays.
     """
     from apps.accounts.oauth import HOSTED_REDIRECTS, LOOPBACK_HOSTS

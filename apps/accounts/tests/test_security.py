@@ -58,6 +58,30 @@ def test_redirect_allowlist_is_claude_or_loopback():
     assert not redirect_uri_allowed("http://127.0.0.1:4321/callback\n")
 
 
+def test_redirect_allowlist_takes_cursor_and_grok_exactly():
+    for uri in (
+        "https://www.cursor.com/agents/mcp/oauth/callback",
+        "https://www.cursor.com/bot/mcp/oauth/callback",
+        "cursor://anysphere.cursor-mcp/oauth/callback",
+        "https://grok.com/connectors-oauth-exchange-code/",
+        "http://localhost:8787/callback",
+        "http://127.0.0.1:8787/callback",
+    ):
+        assert redirect_uri_allowed(uri), uri
+    for uri in (
+        "https://www.cursor.com/agents/mcp/oauth/callback/evil",
+        "https://www.cursor.com/agents/mcp/oauth/callback?next=https://evil.example",
+        "https://cursor.com/agents/mcp/oauth/callback",
+        "https://www.cursor.com.evil.example/agents/mcp/oauth/callback",
+        "cursor://evil/oauth/callback",
+        "cursor://anysphere.cursor-mcp/oauth/callback/evil",
+        "https://grok.com/connectors-oauth-exchange-code",
+        "https://grok.com/connectors-oauth-exchange-code/evil",
+        "http://grok.com/connectors-oauth-exchange-code/",
+    ):
+        assert not redirect_uri_allowed(uri), uri
+
+
 def test_registration_rejects_an_outside_redirect(db):
     before = get_application_model().objects.count()
     response = _register(_public_client(redirect_uris=["https://evil.example/callback"]))
@@ -73,6 +97,10 @@ def test_registration_rejects_an_outside_redirect(db):
         [LOOPBACK],
         ["http://localhost:4312/callback"],
         ["http://[::1]:4312/callback"],
+        ["https://www.cursor.com/agents/mcp/oauth/callback", "https://www.cursor.com/bot/mcp/oauth/callback"],
+        ["cursor://anysphere.cursor-mcp/oauth/callback"],
+        ["https://grok.com/connectors-oauth-exchange-code/"],
+        ["http://localhost:8787/callback", "http://127.0.0.1:8787/callback"],
     ],
 )
 def test_registration_accepts_claude_and_loopback(db, redirect_uris):
