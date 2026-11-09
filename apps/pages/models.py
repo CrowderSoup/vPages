@@ -1,7 +1,9 @@
 import uuid
+from enum import StrEnum
 
 from django.conf import settings
 from django.db import models
+from django.utils import timezone
 
 
 class Project(models.Model):
@@ -75,6 +77,35 @@ class ProjectGrant(models.Model):
         return self.email
 
 
+class UploadStage(StrEnum):
+    """Where an upload stands. Derived from the row, so the clock alone can expire it.
+
+        create_upload    -> WAITING
+        PUT (WAITING)    -> STAGED
+        PUT (STAGED)     -> STAGED     (the bytes are replaced)
+        publish (STAGED) -> CONSUMED   (the bytes now belong to a ProjectFile)
+        WAITING, STAGED  -> EXPIRED    once expires_at passes
+
+    EXPIRED and CONSUMED rows are purged. CONSUMED wins over EXPIRED.
+    """
+
+    WAITING = "waiting"
+    STAGED = "staged"
+    CONSUMED = "consumed"
+    EXPIRED = "expired"
+
+
+class UploadQuerySet(models.QuerySet):
+    """The same stages as Upload.stage(), as filters."""
+
+    def open(self, now=None):
+        """WAITING or STAGED."""
+        return self.filter(consumed_at__isnull=True, expires_at__gt=now or timezone.now())
+
+    def expired(self, now=None):
+        return self.filter(consumed_at__isnull=True, expires_at__lte=now or timezone.now())
+
+
 class Upload(models.Model):
     """One file staged by PUT, then named by publish. The URL token is the secret."""
 
@@ -88,5 +119,22 @@ class Upload(models.Model):
     expires_at = models.DateTimeField()
     consumed_at = models.DateTimeField(null=True, blank=True)
 
+    objects = UploadQuerySet.as_manager()
+
     def __str__(self):
         return str(self.id)
+
+    def stage(self, now=None) -> UploadStage:
+        if self.consumed_at is not None:
+            return UploadStage.CONSUMED
+        if self.expires_at <= (now or timezone.now()):
+            return UploadStage.EXPIRED
+        return UploadStage.STAGED if self.storage_key else UploadStage.WAITING
+
+    def consume(self, now) -> None:
+        """STAGED -> CONSUMED. The caller has moved the bytes to a ProjectFile."""
+        if self.stage(now) is not UploadStage.STAGED:
+            raise ValueError(f"Can't consume a {self.stage(now)} upload.")
+        self.consumed_at = now
+        self.storage_key = ""
+        self.save(update_fields=["consumed_at", "storage_key"])

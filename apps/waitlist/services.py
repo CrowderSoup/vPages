@@ -19,6 +19,7 @@ from oauth2_provider.models import get_access_token_model, get_refresh_token_mod
 from apps.pages.names import RESERVED, is_label, normalize_label, provider_for_email
 from apps.users.models import User
 
+from .lifecycle import UNCONFIRMED, Event, Stage, accounts_for_email, allows, require, stage_of
 from .models import WaitlistAttempt, WaitlistEntry, hash_token, username_held_by_someone_else
 
 REVIEW_FILTERS = ("confirmed", "waiting", "invited", "signed-in", "collision")
@@ -74,7 +75,7 @@ def join(ip: str, username: str, email: str) -> str:
         raise ValidationError("Too many attempts from here. Try again later.")
     label = check_username(username, email)
     existing = WaitlistEntry.objects.filter(email=email).first()
-    if existing and existing.confirmed:
+    if not allows(stage_of(existing), Event.JOIN):
         return "already"
 
     token = secrets.token_urlsafe(32)
@@ -113,10 +114,10 @@ def confirm(token: str) -> WaitlistEntry:
         )
         if entry is None:
             raise ValidationError("This confirmation link doesn't work. Join the list again.")
-        if entry.confirmed_at:
+        stage = stage_of(entry)
+        if stage not in UNCONFIRMED:
             return entry
-        if not entry.confirmation_open():
-            raise ValidationError("That link has expired. Join the list again.")
+        require(stage, Event.CONFIRM, entry)
         if username_held_by_someone_else(entry.preferred_username, entry.email):
             raise ValidationError(
                 f"{entry.preferred_username} is already held. Join the list again with a different username."
@@ -132,16 +133,12 @@ def confirm(token: str) -> WaitlistEntry:
     return entry
 
 
-def accounts_for_email(email: str) -> list[User]:
-    """Every account with this mailbox. More than one means we will not guess."""
-    cleaned = (email or "").strip().lower()
-    if not cleaned:
-        return []
-    return list(User.objects.filter(email__iexact=cleaned).order_by("id"))
-
-
 def invited_entry(email: str) -> WaitlistEntry | None:
-    """The confirmed invite for this exact mailbox, if an operator has sent one."""
+    """The confirmed invite for this exact mailbox, if an operator has sent one.
+
+    This is the guard on the SIGN_IN move in lifecycle. The gate turns locked and
+    ambiguous mailboxes away before it asks.
+    """
     cleaned = (email or "").strip().lower()
     if not cleaned:
         return None
@@ -174,18 +171,21 @@ def review_rows() -> tuple[list[dict], list]:
     rows = []
     for entry in confirmed:
         users = by_email.get(entry.email, [])
-        user = users[0] if len(users) == 1 else None
+        stage = stage_of(entry, users)
         owner = by_handle.get(entry.preferred_username)
         owner_email = (owner.email or "").strip().lower() if owner else ""
         username_taken = owner is not None and owner_email != entry.email
         rows.append(
             {
                 "entry": entry,
-                "user": user,
-                "ambiguous": len(users) > 1,
-                "signed_in": user is not None and user.is_active,
-                "locked": user is not None and not user.is_active,
-                "invited": entry.invited_at is not None and user is None,
+                "stage": stage,
+                "user": users[0] if len(users) == 1 else None,
+                "ambiguous": stage is Stage.AMBIGUOUS,
+                "signed_in": stage in (Stage.SIGNED_IN, Stage.MEMBER),
+                "locked": stage is Stage.LOCKED,
+                "invited": stage is Stage.INVITED,
+                "can_invite": allows(stage, Event.INVITE),
+                "can_revoke": allows(stage, Event.REVOKE),
                 "collision": len(users) > 1 or username_taken or counts.get(entry.preferred_username, 0) > 1,
             }
         )
@@ -223,23 +223,17 @@ def review(query: str, status: str) -> tuple[list[dict], list]:
 
 
 def invite(pk: int) -> str:
-    """Mark a confirmed email invited and send the note. An inactive account is unlocked."""
+    """Mark a confirmed email invited and send the note. A locked account is reopened."""
     with transaction.atomic():
         entry = WaitlistEntry.objects.select_for_update().filter(pk=pk).first()
         if entry is None:
             raise ValidationError("That waitlist row is gone.")
-        if entry.confirmed_at is None:
-            raise ValidationError("Confirm the email before inviting.")
         users = accounts_for_email(entry.email)
-        if len(users) > 1:
-            raise ValidationError(f"More than one account uses {entry.email}.")
-        user = users[0] if users else None
-        if user is not None and user.is_active:
-            raise ValidationError(f"{entry.email} is already signed in.")
-        reopened = user is not None
-        if user is not None:
-            user.is_active = True
-            user.save(update_fields=["is_active"])
+        stage = stage_of(entry, users)
+        require(stage, Event.INVITE, entry)
+        if stage is Stage.LOCKED:
+            users[0].is_active = True
+            users[0].save(update_fields=["is_active"])
         entry.invited_at = timezone.now()
         entry.save(update_fields=["invited_at"])
         try:
@@ -253,7 +247,7 @@ def invite(pk: int) -> str:
         except Exception:
             transaction.set_rollback(True)
             raise ValidationError("Couldn't send the invite. Try again in a minute.") from None
-    return "reopened" if reopened else "invited"
+    return "reopened" if stage is Stage.LOCKED else "invited"
 
 
 def revoke(pk: int) -> str:
@@ -263,21 +257,15 @@ def revoke(pk: int) -> str:
         if entry is None:
             raise ValidationError("That waitlist row is gone.")
         users = accounts_for_email(entry.email)
-        if len(users) > 1:
-            raise ValidationError(f"More than one account uses {entry.email}.")
-        user = users[0] if users else None
-        if user is not None and user.is_active:
-            if entry.invited_at is None:
-                raise ValidationError("This person was not invited from the list.")
+        stage = stage_of(entry, users)
+        require(stage, Event.REVOKE, entry)
+        if stage is Stage.SIGNED_IN:
+            user = users[0]
             user.is_active = False
             user.save(update_fields=["is_active"])
             _end_sessions(user)
             _drop_tokens(user)
             return "locked"
-        if user is not None:
-            raise ValidationError("This account is already locked.")
-        if entry.invited_at is None:
-            raise ValidationError("There is no invite to take back.")
         entry.invited_at = None
         entry.save(update_fields=["invited_at"])
     return "withdrawn"
