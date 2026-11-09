@@ -5,7 +5,7 @@ from django.core.exceptions import ValidationError
 from django.test import Client
 
 from apps.pages import services
-from apps.pages.models import ProjectFile
+from apps.pages.models import ProjectFile, Upload, UploadStage
 from apps.pages.storage import get_store
 from apps.users.models import User
 
@@ -216,6 +216,31 @@ def test_upload_must_belong_to_you_and_be_filled(alice):
     with pytest.raises(ValidationError, match="uploaded"):
         services.publish(alice, "hello", [_page(), {"path": "data.json", "upload_id": slot["id"]}], "public")
 
+
+
+def test_upload_moves_waiting_staged_consumed(alice):
+    slot = services.create_upload(alice)
+    upload = Upload.objects.get(pk=slot["id"])
+    assert upload.stage() is UploadStage.WAITING
+    assert _put(slot, b"{}").status_code == 200
+    upload.refresh_from_db()
+    assert upload.stage() is UploadStage.STAGED
+    assert Upload.objects.open().filter(pk=upload.pk).exists()
+    services.publish(alice, "hello", [_page(), {"path": "data.json", "upload_id": slot["id"]}], "public")
+    upload.refresh_from_db()
+    assert upload.stage() is UploadStage.CONSUMED
+    assert not Upload.objects.open().filter(pk=upload.pk).exists()
+    with pytest.raises(ValueError):
+        upload.consume(upload.consumed_at)
+
+
+def test_an_unpublished_upload_expires(alice):
+    slot = services.create_upload(alice)
+    upload = Upload.objects.get(pk=slot["id"])
+    later = upload.expires_at
+    assert upload.stage(later) is UploadStage.EXPIRED
+    assert Upload.objects.expired(later).filter(pk=upload.pk).exists()
+    assert not Upload.objects.open(later).filter(pk=upload.pk).exists()
 
 def test_patch_requires_an_index_somewhere(alice):
     with pytest.raises(ValidationError, match="index.html"):

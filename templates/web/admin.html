@@ -43,21 +43,13 @@
                 {% if row.collision %} <span class="error">collision</span>{% endif %}
               </td>
               <td class="row-actions">
-                {% if row.ambiguous %}
-                {% elif row.signed_in and row.entry.invited_at %}
+                {% if row.can_revoke %}
                   <form method="post" action="{% url 'admin-revoke' row.entry.pk %}">
                     {% csrf_token %}
                     <input type="hidden" name="next" value="{{ queue_next }}">
                     <button class="danger" type="submit">Revoke</button>
                   </form>
-                {% elif row.signed_in %}
-                {% elif row.invited %}
-                  <form method="post" action="{% url 'admin-revoke' row.entry.pk %}">
-                    {% csrf_token %}
-                    <input type="hidden" name="next" value="{{ queue_next }}">
-                    <button class="danger" type="submit">Revoke</button>
-                  </form>
-                {% else %}
+                {% elif row.can_invite %}
                   <form method="post" action="{% url 'admin-invite' row.entry.pk %}">
                     {% csrf_token %}
                     <input type="hidden" name="next" value="{{ queue_next }}">

@@ -23,7 +23,7 @@ from django.http import Http404
 from django.utils import timezone
 
 from .content import content_type_for, suffix_rejected
-from .models import Project, ProjectAlias, ProjectFile, ProjectGrant, Upload
+from .models import Project, ProjectAlias, ProjectFile, ProjectGrant, Upload, UploadStage
 from .names import RESERVED, is_label, normalize_label
 from .storage import get_store
 
@@ -112,7 +112,7 @@ def _incoming_upload(user, path: str, upload_id) -> _Incoming:
     except (TypeError, ValueError) as exc:
         raise ValidationError(f"{path}: upload_id is not an upload.") from exc
     upload = Upload.objects.select_for_update().filter(pk=parsed, owner=user).first()
-    if upload is None or upload.consumed_at or upload.expires_at <= timezone.now() or not upload.storage_key:
+    if upload is None or upload.stage() is not UploadStage.STAGED:
         raise ValidationError(f"{path}: that upload is missing, expired, or has not been uploaded yet.")
     if upload.size is None or upload.size > settings.MAX_FILE_BYTES:
         raise ValidationError(f"{path} is over the per-file size cap.")
@@ -308,9 +308,7 @@ def publish(
     for staged in incoming.values():
         if staged.upload is None:
             continue
-        staged.upload.consumed_at = now
-        staged.upload.storage_key = ""
-        staged.upload.save(update_fields=["consumed_at", "storage_key"])
+        staged.upload.consume(now)
     project.save(update_fields=["updated_at"])
 
     def _drop_old():
@@ -325,7 +323,7 @@ def publish(
 def create_upload(user) -> dict:
     """A short-lived URL. The caller PUTs raw bytes, then publish names the file."""
     _purge_expired()
-    open_count = Upload.objects.filter(owner=user, consumed_at__isnull=True, expires_at__gt=timezone.now()).count()
+    open_count = Upload.objects.filter(owner=user).open().count()
     if open_count >= MAX_OPEN_UPLOADS:
         raise ValidationError("Too many unfinished uploads. Publish them or wait for them to expire.")
     token = secrets.token_urlsafe(32)
@@ -348,7 +346,7 @@ def write_upload(token: str, data: bytes) -> dict:
     if len(data) > settings.MAX_FILE_BYTES:
         raise ValidationError("That file is over the per-file size cap.")
     upload = Upload.objects.select_for_update().filter(token_hash=_sha256(token.encode())).first()
-    if upload is None or upload.consumed_at or upload.expires_at <= timezone.now():
+    if upload is None or upload.stage() not in (UploadStage.WAITING, UploadStage.STAGED):
         raise Http404()
     digest = _sha256(data)
     key = f"uploads/{upload.id}/{uuid.uuid4().hex}"
@@ -370,7 +368,7 @@ def write_upload(token: str, data: bytes) -> dict:
 
 def _purge_expired() -> None:
     now = timezone.now()
-    expired = list(Upload.objects.filter(expires_at__lte=now, consumed_at__isnull=True))
+    expired = list(Upload.objects.expired(now))
     keys = [item.storage_key for item in expired if item.storage_key]
     if expired:
         Upload.objects.filter(pk__in=[item.pk for item in expired]).delete()

@@ -53,7 +53,10 @@ document.querySelectorAll("form.names").forEach((form) => {
   let savedSlug = form.elements.slug.value;
   let timer = 0;
   let noteTimer = 0;
-  let flight = null;
+  // "idle" -> "saving" -> "idle". A save asked for while saving waits in `queued`
+  // (one slot; a slug commit sticks) and runs when the request ends.
+  let phase = "idle";
+  let queued = null;
 
   const dirty = () => form.elements.title.value !== savedTitle || form.elements.slug.value !== savedSlug;
 
@@ -74,12 +77,11 @@ document.querySelectorAll("form.names").forEach((form) => {
     window.clearTimeout(timer);
     if (!form.checkValidity() || !dirty()) return;
     if (!commitSlug && form.elements.slug.value !== savedSlug) return;
-    if (flight) {
-      flight.again = true;
-      if (commitSlug) flight.commit = true;
+    if (phase === "saving") {
+      queued = { commit: commitSlug || Boolean(queued && queued.commit) };
       return;
     }
-    const current = (flight = { again: false, commit: false });
+    phase = "saving";
     const sentTitle = form.elements.title.value;
     const sentSlug = form.elements.slug.value;
     try {
@@ -106,14 +108,16 @@ document.querySelectorAll("form.names").forEach((form) => {
       if (form.elements.slug.value === sentSlug) form.elements.slug.value = data.slug;
       savedTitle = data.title;
       savedSlug = data.slug;
-      if (!current.again && !dirty()) setNote("Saved");
+      if (!queued && !dirty()) setNote("Saved");
     } catch {
       if (`${form.elements.title.value}\n${form.elements.slug.value}` === `${sentTitle}\n${sentSlug}`) {
         setNote("Could not save.", true);
       }
     } finally {
-      if (flight === current) flight = null;
-      if (current.again) save(current.commit);
+      phase = "idle";
+      const next = queued;
+      queued = null;
+      if (next) save(next.commit);
     }
   }
 
