@@ -2,37 +2,56 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f3efe6">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#F2EDE6" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#11161D" media="(prefers-color-scheme: dark)">
   <title>{% block title %}vPages{% endblock %}</title>
   {% block head %}{% endblock %}
-  <link rel="icon" href="{% static 'web/favicon.svg' %}">
+  <link rel="preload" href="{% static 'vendor/vsuite-theme/fonts/plus-jakarta-sans.woff2' %}" as="font" type="font/woff2" crossorigin>
+  <link rel="icon" href="{% static 'web/favicon.svg' %}" type="image/svg+xml">
+  <link rel="stylesheet" href="{% static 'vendor/vsuite-theme/fonts.css' %}">
+  <link rel="stylesheet" href="{% static 'vendor/vsuite-theme/tokens.css' %}">
+  <link rel="stylesheet" href="{% static 'vendor/vsuite-theme/components.css' %}">
+  <link rel="stylesheet" href="{% static 'vendor/vsuite-theme/frame.css' %}">
   <link rel="stylesheet" href="{% static 'web/app.css' %}">
+  {# Auto, Light, or Dark before first paint (static/web/scheme.js). #}
+  <script src="{% static 'web/scheme.js' %}"></script>
 </head>
 <body class="{% block body %}{% endblock %}">
-  <header class="top">
-    <div class="bar">
-      <a class="mark" href="{% if request.vpages_kind == 'user' %}{{ public_url }}/{% else %}/{% endif %}"><span class="badge" aria-hidden="true"></span>vPages</a>
-      {% block bar_end %}
-        {% if user.is_authenticated and request.vpages_kind == "parent" %}
-          <div class="account">
-            <a class="nav" href="{% url 'profile-edit' %}">Profile</a>
-            {% if is_operator %}<a class="nav" href="{% url 'admin-home' %}">Admin</a>{% endif %}
-            <span class="handle">{{ user.handle }}</span>
-            <form method="post" action="{% url 'logout' %}">{% csrf_token %}<button class="text" type="submit">Log out</button></form>
+  {% include "web/_icons.html" %}
+  {% block frame %}
+    <div class="app{% if shell %} frame{% endif %}">
+      {% if shell %}
+        {% include "web/_sidebar.html" %}
+        <div class="frame-scrim" data-browse-close></div>
+      {% else %}
+        <header class="top">
+          <div class="bar">
+            <a class="mark" href="{% if request.vpages_kind == 'user' %}{{ public_url }}/{% else %}/{% endif %}">
+              <img src="{% static 'web/logo.svg' %}" alt=""><span>vPages</span>
+            </a>
+            <div class="bar-actions">
+              {% block bar_end %}{% endblock %}
+              <div class="theme-switch compact js-only" role="group" aria-label="Theme">
+                <button type="button" data-theme-choice="system" aria-pressed="true">Auto</button>
+                <button type="button" data-theme-choice="light" aria-pressed="false">Light</button>
+                <button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button>
+              </div>
+            </div>
           </div>
+        </header>
+      {% endif %}
+      <main class="main{% if shell %} frame-main{% else %} standalone-main{% endif %} {% block main_class %}{% endblock %}" id="main">
+        {% if messages %}
+          <ul class="messages" role="status">
+            {% for message in messages %}<li class="{{ message.tags }}">{{ message }}</li>{% endfor %}
+          </ul>
         {% endif %}
-      {% endblock %}
+        {% block content %}{% endblock %}
+      </main>
+      {% if shell %}{% include "web/_bottombar.html" %}{% endif %}
     </div>
-  </header>
-  <main>
-    {% if messages %}
-      <ul class="messages">
-        {% for message in messages %}<li class="{{ message.tags }}">{{ message }}</li>{% endfor %}
-      </ul>
-    {% endif %}
-    {% block content %}{% endblock %}
-  </main>
-  <script src="{% static 'web/app.js' %}"></script>
+  {% endblock %}
+  <script src="{% static 'web/app.js' %}" defer></script>
 </body>
 </html>

@@ -34,9 +34,7 @@ def _lookup(token: str) -> AccessToken | None:
         return None
     if not found.is_valid([SCOPE]):
         return None
-    # An empty audience used to mean "any resource". A token has to name this
-    # server, including after a refresh copies the original audience forward.
-    if settings.MCP_RESOURCE_URL not in (found.resource or []):
+    if not found.allows_audience(settings.MCP_RESOURCE_URL):
         return None
     return AccessToken(
         token=token,

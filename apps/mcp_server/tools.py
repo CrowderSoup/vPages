@@ -25,9 +25,9 @@ from apps.pages import services
 from .auth import SCOPE, DjangoTokenVerifier
 
 INSTRUCTIONS = """\
-vPages publishes a static site for the signed-in person. Their address is \
-https://<their-handle>.vpages.site/<project>/. You do not choose or pass the \
-username; it comes from their login.
+vPages publishes and serves static sites for the signed-in person. Their \
+address is https://<their-handle>.vpages.site/<project>/. You do not choose \
+or pass the username; it comes from their login.
 
 Do not paste a file into a tool call when it is already on disk. Call \
 create_upload once per file, PUT the raw bytes to the returned url \
@@ -44,9 +44,18 @@ when creating a project. An update leaves the current visibility alone. Call \
 set_visibility to change it. publish and list return bytes and sha256 for \
 every file so you can compare them with sha256sum.
 
+list returns both `projects` (yours) and `shared` (private projects other \
+people shared with you). Use `read_file` to inspect or query a file directly \
+(such as data.json or index.html) from any project you own or have shared \
+access to. Use `create_view_link` when you need to open a private (or public) \
+page in a browser without logging in: it returns a short-lived signed URL \
+(default 120 seconds) that sets a project-scoped viewer cookie and opens the \
+page directly. For someone else's project, pass its `id`, `owner/slug`, or \
+`owner`.
+
 set_visibility replaces the allowlist. The allowlist is email addresses of \
-Pocket ID users who may view a private project. It does nothing for a public \
-project until the project is private.
+users who may view a private project. It does nothing for a public project \
+until the project is private.
 
 Every project has a stable id, a title, and a slug. The slug is the path in \
 the URL. The id never changes, including when the slug is renamed in vPages \
@@ -178,13 +187,66 @@ def _one(user, project) -> dict:
 
 @tool(READ_ONLY, name="list")
 def list_projects(user) -> dict:
-    """Your projects.
+    """Projects you own and private projects shared with you.
 
-    Each one has a stable id, title, current slug, former slugs, URL,
-    visibility, size, files (path, bytes, sha256), and allowlist. Use the id
-    as `project` on later calls. A former slug still refers to that project.
+    `projects` lists your own projects (with allowlists). `shared` lists
+    private projects shared with your email by other owners. Each item has a
+    stable id, owner, title, current slug, former slugs, URL, visibility,
+    size, and files (path, bytes, sha256). Use the id as `project` on later
+    calls. A former slug still refers to that project.
     """
-    return {"projects": services.list_projects(user)}
+    return {
+        "projects": services.list_projects(user),
+        "shared": services.list_shared_projects(user),
+    }
+
+
+@tool(READ_ONLY)
+def create_view_link(
+    user,
+    project: str,
+    path: str = "",
+    expires_in: int = 120,
+    owner: str | None = None,
+) -> dict:
+    """Get a browser-ready URL to open a private (or public) page without logging in.
+
+    Works for any project you own, private projects shared with you, or public
+    projects referenced by `owner/slug`. For private projects, returns a
+    short-lived signed handoff URL (default 120 seconds, 10–600s allowed) that
+    sets a viewer cookie scoped strictly to that project's path and redirects
+    to `path` (default the project root). Open the returned `url` in a browser
+    to view or interact with the rendered page.
+    """
+    return services.create_view_link(user, project, path=path, expires_in=expires_in, owner=owner)
+
+
+@tool(READ_ONLY)
+def read_file(
+    user,
+    project: str,
+    path: str = "index.html",
+    owner: str | None = None,
+    max_bytes: int = 200_000,
+    include_base64: bool = False,
+) -> dict:
+    """Read a file directly from any project you own or have shared access to.
+
+    `project` is the stable id, a slug or former slug, or `owner/slug`. `path`
+    defaults to `index.html` (for example `data.json`, `reports/today.html`).
+    Text, JSON, HTML, CSS, JS, Markdown, and CSV files up to `max_bytes`
+    (default 200 KB, cap 512 KB) are returned inline in `text`. Larger or
+    binary files also include a short-lived signed `download_url` (120s TTL)
+    you can fetch directly.
+    """
+    return services.read_project_file(
+        user,
+        project,
+        path=path,
+        owner=owner,
+        max_bytes=max_bytes,
+        include_base64=include_base64,
+    )
 
 
 @tool(EDIT)

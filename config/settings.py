@@ -27,6 +27,13 @@ CSRF_TRUSTED_ORIGINS = env("CSRF_TRUSTED_ORIGINS")
 PUBLIC_URL = env("PUBLIC_URL", default="http://localhost:8000").rstrip("/")
 PARENT_HOST = urlparse(PUBLIC_URL).hostname or "localhost"
 MCP_RESOURCE_URL = f"{PUBLIC_URL}/mcp"
+# The vSuite app switcher by the logo: vPages' siblings, by their address.
+# Empty leaves an app out of the menu.
+_vtodo_raw = env("VTODO_URL", default="https://vtodo.crowdersoup.com/").strip("/")
+VTODO_URL = f"{_vtodo_raw}/" if _vtodo_raw else ""
+_vjournal_raw = env("VJOURNAL_URL", default="https://vjournal.crowdersoup.com/").strip("/")
+VJOURNAL_URL = f"{_vjournal_raw}/" if _vjournal_raw else ""
+
 # Waitlist review lives at /_admin. Other logged-in people do not see it.
 ADMIN_HANDLES = frozenset(
     part.strip().lower() for part in env.list("ADMIN_HANDLES", default=["crowdersoup"]) if part.strip()
@@ -107,6 +114,7 @@ TEMPLATES = [
             "context_processors": [
                 "django.template.context_processors.request",
                 "apps.accounts.context_processors.sign_in",
+                "apps.web.context_processors.vsuite_shell",
                 "django.contrib.auth.context_processors.auth",
                 "django.contrib.messages.context_processors.messages",
             ],
@@ -226,16 +234,26 @@ DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", default="vPages <noreply@vpages.s
 SERVER_EMAIL = DEFAULT_FROM_EMAIL
 WAITLIST_CONFIRM_HOURS = env.int("WAITLIST_CONFIRM_HOURS", default=48)
 
-# OAuth 2.1 authorization server for MCP clients (the claude.ai connector).
+# OAuth 2.1 authorization server for MCP clients.
 # The token's user is the publisher. Tools never take a username argument.
 OAUTH2_PROVIDER = {
     "OAUTH2_VALIDATOR_CLASS": "apps.accounts.oauth.VPagesOAuthValidator",
     "PKCE_REQUIRED": True,
-    # localhost is a loopback name for Claude Code. The port changes every launch.
+    # localhost is a loopback name for local MCP clients. The port changes every launch.
     "ALLOW_LOCALHOST_LOOPBACK": True,
-    # cursor:// is the Cursor desktop app's callback. oauth.redirect_uri_allowed
-    # still only accepts the one exact cursor:// URI.
-    "ALLOWED_REDIRECT_URI_SCHEMES": ["http", "https", "cursor"],
+    # Desktop MCP client callback schemes (validated in apps.accounts.oauth).
+    "ALLOWED_REDIRECT_URI_SCHEMES": [
+        "http",
+        "https",
+        "cursor",
+        "vscode",
+        "vscode-insiders",
+        "windsurf",
+        "claude",
+        "antigravity",
+        "zed",
+        "raycast",
+    ],
     "OAUTH2_RESPONSE_TYPES_SUPPORTED": ["code"],
     "OAUTH2_GRANT_TYPES_SUPPORTED": ["authorization_code", "refresh_token"],
     "OAUTH2_TOKEN_ENDPOINT_AUTH_METHODS_SUPPORTED": [
@@ -243,11 +261,13 @@ OAUTH2_PROVIDER = {
         "client_secret_basic",
         "client_secret_post",
     ],
-    "SCOPES": {"vpages": "Publish and manage your vPages projects"},
+    "SCOPES": {"vpages": "Publish, read, and manage your vPages projects"},
     "DEFAULT_SCOPES": ["vpages"],
     "ACCESS_TOKEN_EXPIRE_SECONDS": 3600,
     "REFRESH_TOKEN_EXPIRE_SECONDS": 60 * 60 * 24 * 30,
-    "ROTATE_REFRESH_TOKEN": True,
+    # Refresh tokens do not rotate, matching vJournal and vTodo: concurrent
+    # agents or retried refreshes keep working instead of revoking the grant.
+    "ROTATE_REFRESH_TOKEN": False,
     "REFRESH_TOKEN_REUSE_PROTECTION": True,
     "DCR_ENABLED": True,
     "DCR_REGISTRATION_PERMISSION_CLASSES": ("oauth2_provider.dcr.AllowAllDCRPermission",),

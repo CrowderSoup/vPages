@@ -63,15 +63,17 @@ def _dashboard(request):
                 "allowlist": [g.email for g in project.grants.all()],
             }
         )
+    shared_projects = services.list_shared_projects(request.user)
     return render(
         request,
         "web/dashboard.html",
         {
             "projects": projects,
+            "shared_projects": shared_projects,
             "profile_url": profile_url(request.user.handle),
             "picture_version": picture_version(request.user),
             "mcp_url": settings.MCP_RESOURCE_URL,
-            "claude_connected": RefreshToken.objects.filter(
+            "mcp_connected": RefreshToken.objects.filter(
                 user=request.user, revoked__isnull=True
             ).exists(),
         },
@@ -303,6 +305,21 @@ def auth_view(request):
     return redirect(accept_url(handle, token, next_path))
 
 
+@parent_only
+@require_http_methods(["GET", "HEAD"])
+def download_file(request, token):
+    """Raw bytes for one signed read_file download URL. Always forced to attachment on parent host."""
+    body, filename = services.read_download(token)
+    safe_name = filename.replace('"', "").replace("\r", "").replace("\n", "")
+    response = HttpResponse(body, content_type="application/octet-stream")
+    response["Content-Disposition"] = f'attachment; filename="{safe_name}"'
+    response["X-Content-Type-Options"] = "nosniff"
+    response["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    response["Cache-Control"] = "private, no-store"
+    response["Referrer-Policy"] = "no-referrer"
+    return response
+
+
 @user_only
 @require_http_methods(["GET"])
 def auth_accept(request):
@@ -314,9 +331,22 @@ def auth_accept(request):
     user = get_user_model().objects.filter(pk=data.get("u"), is_active=True).first()
     if user is None:
         raise Http404()
+    project = (
+        Project.objects.prefetch_related("grants")
+        .filter(owner__handle=data["h"], slug=data["s"], owner__is_active=True)
+        .first()
+    )
+    if project is None or not can_view(user, project):
+        raise Http404()
     next_path = safe_next(data["s"], data.get("n") or "")
     response = redirect(next_path)
-    set_viewer_cookie(response, user, data["h"], data["s"])
+    cookie_max_age = data.get("cm")
+    if isinstance(cookie_max_age, int):
+        set_viewer_cookie(response, user, data["h"], data["s"], max_age=cookie_max_age)
+    else:
+        set_viewer_cookie(response, user, data["h"], data["s"])
+    response["Cache-Control"] = "private, no-store"
+    response["Referrer-Policy"] = "no-referrer"
     return response
 
 

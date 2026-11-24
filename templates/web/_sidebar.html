@@ -1,0 +1,82 @@
+{% load static %}{# The vSuite sidebar (vendor/vsuite-theme/frame.css): pinned from 900px, Browse sheet on phones. #}
+<nav class="frame-sidebar" id="sidebar" aria-label="vPages">
+  <div class="frame-handle"></div>
+  <div class="frame-brand">
+    <a href="{% url 'home' %}"><img src="{% static 'web/logo.svg' %}" alt="">vPages</a>
+    {% if shell.apps|length > 1 %}
+    <details class="app-switcher">
+      <summary class="round ghost" aria-label="Switch app" title="Switch app"><svg class="i sm" aria-hidden="true"><use href="#i-switch"/></svg></summary>
+      <div class="app-switcher-menu" role="menu" aria-label="Apps">
+        {% for app in shell.apps %}
+        <a class="frame-link" role="menuitem" href="{{ app.url }}"{% if app.current %} aria-current="true"{% else %} target="_blank" rel="noopener" title="Opens in a new tab" aria-label="{{ app.name }} (opens in a new tab)"{% endif %}><span class="name">{{ app.name }}</span>{% if app.current %}<svg class="i sm" aria-hidden="true"><use href="#i-check"/></svg>{% endif %}</a>
+        {% endfor %}
+      </div>
+    </details>
+    {% endif %}
+    <button class="round ghost frame-phone-only" type="button" data-browse-close aria-label="Close"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button>
+  </div>
+
+  <div class="frame-places">
+    {% for item in shell.places %}
+    <a class="frame-link" href="{{ item.url }}"{% if item.current %} aria-current="page"{% endif %}><svg class="i sm" aria-hidden="true"><use href="#i-{{ item.icon }}"/></svg><span class="name">{{ item.name }}</span></a>
+    {% endfor %}
+    <a class="frame-link" href="{{ shell.profile_url }}" target="_blank" rel="noopener"><svg class="i sm" aria-hidden="true"><use href="#i-external"/></svg><span class="name">Public site</span></a>
+  </div>
+
+  <details class="frame-section" open>
+    <summary>Your pages</summary>
+    {% for item in shell.projects %}
+    <a class="frame-link" href="{{ item.url }}" target="_blank" rel="noopener">
+      <svg class="i sm{% if item.private %} copper{% else %} teal{% endif %}" aria-hidden="true"><use href="#i-{{ item.icon }}"/></svg>
+      <span class="name">{{ item.name }}</span>
+    </a>
+    {% empty %}
+    <p class="muted empty-tab">Nothing published yet.</p>
+    {% endfor %}
+  </details>
+
+  {% if shell.shared %}
+  <details class="frame-section" open>
+    <summary>Shared with you</summary>
+    {% for item in shell.shared %}
+    <a class="frame-link" href="{{ item.url }}" target="_blank" rel="noopener">
+      <svg class="i sm copper" aria-hidden="true"><use href="#i-lock"/></svg>
+      <span class="name">{{ item.name }}</span>
+      <span class="frame-count">{{ item.meta }}</span>
+    </a>
+    {% endfor %}
+  </details>
+  {% endif %}
+
+  <details class="sheet frame-account">
+    <summary aria-label="Account">
+      {% if user.picture_key %}
+      <img class="avatar-chip" src="{{ shell.profile_url }}_picture?v={{ shell.picture_version }}" alt="">
+      {% else %}
+      <span class="avatar-chip" aria-hidden="true">{{ user.display_name|default:user.handle|slice:":1"|upper }}</span>
+      {% endif %}
+      <span class="name">{{ user.display_name|default:user.handle }}</span>
+      <svg class="i sm" aria-hidden="true"><use href="#i-more-h"/></svg>
+    </summary>
+    <div class="sheet-panel" role="dialog" aria-label="Account">
+      <p class="sheet-title">{{ user.display_name|default:user.handle }}</p>
+      <p class="muted sheet-sub">Signed in as <code>{{ user.handle }}</code></p>
+      <div class="theme-switch js-only" role="group" aria-label="Theme">
+        <button type="button" data-theme-choice="system" aria-pressed="true">Auto</button>
+        <button type="button" data-theme-choice="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button>
+      </div>
+      <div class="sheet-actions">
+        <a class="btn quiet" href="{% url 'profile-edit' %}"><svg class="i sm" aria-hidden="true"><use href="#i-user"/></svg>Edit profile</a>
+        <a class="btn quiet" href="{{ shell.profile_url }}" target="_blank" rel="noopener"><svg class="i sm" aria-hidden="true"><use href="#i-external"/></svg>Open public profile</a>
+        {% if is_operator %}
+        <a class="btn quiet" href="{% url 'admin-home' %}"><svg class="i sm" aria-hidden="true"><use href="#i-shield"/></svg>Waitlist admin</a>
+        {% endif %}
+        <form method="post" action="{% url 'logout' %}">
+          {% csrf_token %}
+          <button class="btn danger" type="submit"><svg class="i sm" aria-hidden="true"><use href="#i-logout"/></svg>Log out</button>
+        </form>
+      </div>
+    </div>
+  </details>
+</nav>

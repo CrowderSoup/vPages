@@ -1,19 +1,27 @@
 {% extends "base.html" %}
+{% load static %}
 {% block title %}Waitlist · vPages{% endblock %}
-{% block content %}
-  <section class="narrow">
-    {% if status == "joined" %}
-      <h1>Check your email.</h1>
-      <p class="lede">Open the confirmation link and that username is held for you. The link expires in two days.</p>
-    {% elif status == "already" %}
-      <h1>You're already on the list.</h1>
-    {% elif status == "confirmed" %}
-      <h1>You're on the list.</h1>
-      <p class="lede">{{ entry.preferred_username }} is held for {{ entry.email }}. It does not create a site yet.</p>
-    {% else %}
-      <h1>That link didn't work.</h1>
-      <p class="error">{{ error }}</p>
-      <p><a href="{% url 'home' %}">Back to vPages</a></p>
-    {% endif %}
-  </section>
+{% block body %}scene{% endblock %}
+{% block frame %}
+  {% include "web/_hills.html" %}
+  <main class="solo">
+    <div class="solo-card">
+      <a class="wordmark" href="{% url 'home' %}"><img src="{% static 'web/logo.svg' %}" alt="">vPages</a>
+      <div class="card panel">
+        {% if status == "joined" %}
+          <h1>Check your email.</h1>
+          <p class="muted">Open the confirmation link and that username is held for you. The link expires in two days.</p>
+        {% elif status == "already" %}
+          <h1>You're already on the list.</h1>
+        {% elif status == "confirmed" %}
+          <h1>You're on the list.</h1>
+          <p class="muted">{{ entry.preferred_username }} is held for {{ entry.email }}. It does not create a site yet.</p>
+        {% else %}
+          <h1>That link didn't work.</h1>
+          <p class="error">{{ error }}</p>
+        {% endif %}
+        <a class="btn quiet wide" href="{% url 'home' %}">Back to vPages</a>
+      </div>
+    </div>
+  </main>
 {% endblock %}

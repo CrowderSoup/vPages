@@ -1,17 +1,25 @@
 {% extends "base.html" %}
+{% load static %}
 {% block title %}Log in · vPages{% endblock %}
-{% block content %}
-  <section class="narrow">
-    {% if process == "connect" %}
-      <h1>Connect {{ provider.name }}</h1>
-      <p class="lede">This adds {{ provider.name }} to the account you are using.</p>
-    {% else %}
-      <h1>Log in</h1>
-      <p class="lede">Continue to {{ provider.name }} to sign in.</p>
-    {% endif %}
-    <form method="post">
-      {% csrf_token %}
-      <button type="submit">Continue</button>
-    </form>
-  </section>
+{% block body %}scene{% endblock %}
+{% block frame %}
+  {% include "web/_hills.html" %}
+  <main class="solo">
+    <div class="solo-card">
+      <a class="wordmark" href="{% url 'home' %}"><img src="{% static 'web/logo.svg' %}" alt="">vPages</a>
+      <div class="card panel">
+        {% if process == "connect" %}
+          <h1>Connect {{ provider.name }}</h1>
+          <p class="muted">This adds {{ provider.name }} to the account you are using.</p>
+        {% else %}
+          <h1>Log in</h1>
+          <p class="muted">Continue to {{ provider.name }} to sign in.</p>
+        {% endif %}
+        <form method="post" class="stack">
+          {% csrf_token %}
+          <button class="btn wide" type="submit">Continue</button>
+        </form>
+      </div>
+    </div>
+  </main>
 {% endblock %}

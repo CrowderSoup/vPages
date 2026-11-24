@@ -16,7 +16,7 @@ def test_logged_out_landing_has_login_and_waitlist(db):
     response = Client().get("/")
     body = response.content.decode()
     assert response.status_code == 200
-    assert "Put the page Claude made on the web." in body
+    assert "Put the page your agent made on the web." in body
     assert "Log in with Pocket ID" in body
     assert 'action="/accounts/oidc/pocketid/login/"' in body
     assert "Join the waitlist" in body
@@ -141,19 +141,29 @@ def test_visibility_toggle_keeps_the_allowlist(alice):
     assert list(project.grants.values_list("email", flat=True)) == ["avery@example.com"]
 
 
-def test_dashboard_shows_how_to_connect_claude(alice):
+def test_dashboard_shows_how_to_connect_mcp_and_vsuite_shell(alice):
+    other = User.objects.create_user("sam", email="sam@example.com", handle="sam")
+    services.publish(other, "finance", [{"path": "index.html", "text": "<h1>Budget</h1>"}], "private", title="Budget")
+    services.add_grant(other, "finance", "alice@example.com")
+
     client = Client()
     client.force_login(alice)
     body = client.get("/").content.decode()
     assert "http://testserver/mcp" in body
-    assert "Register automatically" in body
+    assert "dynamic registration" in body
     assert "https://claude.ai/customize/connectors" in body
-    assert "Add the connector below" in body
+    assert "Add the MCP connector below" in body
     assert body.index(">Projects<") < body.index('id="connect"')
     assert "<details open>" in body
+    # vSuite frame, theme switch, app switcher, and shared-with-you list
+    assert 'class="frame-sidebar"' in body
+    assert "vTodo" in body
+    assert "vJournal" in body
+    assert 'data-theme-choice="dark"' in body
+    assert "Shared with you" in body
+    assert "sam/finance" in body
 
-    from oauth2_provider.models import get_application_model
-    from oauth2_provider.models import RefreshToken
+    from oauth2_provider.models import RefreshToken, get_application_model
 
     app = get_application_model().objects.create(
         name="Claude",
@@ -163,7 +173,7 @@ def test_dashboard_shows_how_to_connect_claude(alice):
     )
     RefreshToken.objects.create(user=alice, token="refresh-token", application=app)
     connected = client.get("/").content.decode()
-    assert "Claude has signed in as you" in connected
+    assert "An MCP client has signed in as you" in connected
     assert "<details open>" not in connected
     assert "http://testserver/mcp" in connected
 

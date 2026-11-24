@@ -11,6 +11,12 @@ CONTENT_TYPES = {
     ".json": "application/json",
     ".map": "application/json",
     ".txt": "text/plain; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8",
+    ".tsv": "text/tab-separated-values; charset=utf-8",
+    ".yaml": "text/yaml; charset=utf-8",
+    ".yml": "text/yaml; charset=utf-8",
+    ".toml": "application/toml; charset=utf-8",
     ".xml": "application/xml",
     ".svg": "image/svg+xml",
     ".png": "image/png",
@@ -57,6 +63,22 @@ def content_type_for(path: str) -> str:
     if dot == -1:
         return "application/octet-stream"
     return CONTENT_TYPES.get(path[dot:].lower(), "application/octet-stream")
+
+
+_TEXT_APPLICATION_TYPES = frozenset(
+    {
+        "application/json",
+        "application/xml",
+        "application/toml",
+        "application/manifest+json",
+        "application/javascript",
+    }
+)
+
+
+def is_text_content_type(content_type: str) -> bool:
+    mime = (content_type or "").split(";", 1)[0].strip().lower()
+    return mime.startswith("text/") or mime in _TEXT_APPLICATION_TYPES or mime == "image/svg+xml"
 
 
 def suffix_rejected(path: str) -> bool:

@@ -1,26 +1,33 @@
 {% extends "base.html" %}
+{% load static %}
 {% block title %}Connect {{ application.name|default:"an app" }} · vPages{% endblock %}
-{% block content %}
-  <section class="narrow">
-    {% if not error %}
-      <form method="post">
-        {% csrf_token %}
-        {% for field in form %}{% if field.is_hidden %}{{ field }}{% endif %}{% endfor %}
-        <h1>Connect {{ application.name|default:"this app" }} to vPages?</h1>
-        <p class="lede">It will publish and manage projects as <strong>{{ user.get_full_name|default:user.username }}</strong>.</p>
-        {% with dest=request.POST.redirect_uri|default:request.GET.redirect_uri %}
-          {% if dest %}<p class="muted">The approval goes back to <code>{{ dest }}</code>.</p>{% endif %}
-        {% endwith %}
-        <ul>{% for scope in scopes_descriptions %}<li>{{ scope }}</li>{% endfor %}</ul>
-        {{ form.errors }}{{ form.non_field_errors }}
-        <p class="actions">
-          <button type="submit" name="allow" value="Authorize">Connect</button>
-          <button class="text" type="submit">Cancel</button>
-        </p>
-      </form>
-    {% else %}
-      <h1>Can't connect</h1>
-      <p class="error">{{ error.error }}: {{ error.description }}</p>
-    {% endif %}
-  </section>
+{% block body %}scene{% endblock %}
+{% block frame %}
+  {% include "web/_hills.html" %}
+  <main class="solo">
+    <div class="solo-card">
+      <a class="wordmark" href="{% url 'home' %}"><img src="{% static 'web/logo.svg' %}" alt="">vPages</a>
+      <div class="card panel">
+        {% if not error %}
+          <form method="post" class="stack">
+            {% csrf_token %}
+            {% for field in form %}{% if field.is_hidden %}{{ field }}{% endif %}{% endfor %}
+            <h1>Connect {{ application.name|default:"this app" }} to vPages?</h1>
+            <p class="muted">It will act as <strong>{{ user.get_full_name|default:user.username }}</strong> and be able to:</p>
+            <ul class="scope-list">{% for scope in scopes_descriptions %}<li>{{ scope }}</li>{% endfor %}</ul>
+            {% with dest=request.POST.redirect_uri|default:request.GET.redirect_uri %}
+              {% if dest %}<p class="hint">The approval goes back to <code>{{ dest }}</code>.</p>{% endif %}
+            {% endwith %}
+            <p class="hint">That includes reading private pages shared with you. You can revoke access at any time.</p>
+            {{ form.errors }}{{ form.non_field_errors }}
+            <button class="btn wide" type="submit" name="allow" value="Authorize">Connect</button>
+            <button class="btn quiet wide" type="submit">Cancel</button>
+          </form>
+        {% else %}
+          <h1>Can't connect</h1>
+          <p class="error">{{ error.error }}: {{ error.description }}</p>
+        {% endif %}
+      </div>
+    </div>
+  </main>
 {% endblock %}

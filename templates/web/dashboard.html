@@ -3,119 +3,156 @@
 {% block title %}Your pages · vPages{% endblock %}
 {% block body %}dash{% endblock %}
 {% block content %}
-  <h1>Your pages</h1>
-  <p class="lede">Publishing happens from Claude. This page is your links and who can see a project.</p>
+  <header class="frame-head page-header">
+    <div>
+      <h1 class="frame-title">Your pages</h1>
+      <p class="frame-kicker">Publish, read, and open pages from any MCP-connected agent. Manage links and sharing here.</p>
+    </div>
+    <div class="frame-actions">
+      <a class="btn quiet" href="{{ profile_url }}" target="_blank" rel="noopener">
+        <svg class="i sm" aria-hidden="true"><use href="#i-external"/></svg>
+        Public site
+      </a>
+    </div>
+  </header>
 
-  <section class="panel identity">
+  <section class="card panel identity">
     <div class="identity-top">
       {% if request.user.picture_key %}
         <img class="avatar" src="{{ profile_url }}_picture?v={{ picture_version }}" alt="">
       {% else %}
         <div class="avatar letter" aria-hidden="true">{{ request.user.handle|slice:":1"|upper }}</div>
       {% endif %}
-      <div>
-        <h2>Profile</h2>
+      <div class="identity-body">
+        <div class="identity-head">
+          <h2>{{ request.user.display_name|default:request.user.handle }}</h2>
+          <a class="btn-inline" href="{% url 'profile-edit' %}">Edit profile</a>
+        </div>
         <p class="muted">Public projects, your name, and a picture. Private projects stay off it.</p>
         <div class="linkrow">
           <code>{{ profile_url }}</code>
-          <button class="ghost" type="button" data-copy="{{ profile_url }}">Copy</button>
-          <a class="ghost" href="{{ profile_url }}" target="_blank" rel="noopener">Open</a>
+          <button class="btn-sm quiet" type="button" data-copy="{{ profile_url }}">Copy</button>
+          <a class="btn-sm quiet" href="{{ profile_url }}" target="_blank" rel="noopener">Open</a>
         </div>
-        <p><a href="{% url 'profile-edit' %}">Edit profile</a></p>
       </div>
     </div>
   </section>
 
-  <h2 class="section">Projects</h2>
-  {% if not projects %}
-    <p class="empty">Nothing published yet. Add the connector below, then ask Claude to publish a project.</p>
-  {% endif %}
-  {% for row in projects %}
-    <article class="project" data-slug="{{ row.project.slug }}">
-      <header class="project-head">
-        <form class="names" method="post" action="{% url 'project-details' row.project.slug %}">
-          {% csrf_token %}
-          <input class="title" name="title" maxlength="80" autocomplete="off" aria-label="Title" placeholder="{{ row.project.slug }}" value="{{ row.project.title }}">
-          <input class="slug" name="slug" maxlength="63" required autocapitalize="none" spellcheck="false" autocomplete="off" aria-label="Slug" title="The address. Changing it keeps this project, and the old address redirects." value="{{ row.project.slug }}">
-          <p class="save-note" role="status"></p>
-        </form>
-        <div class="project-actions">
-          <form method="post" action="{% url 'project-visibility' row.project.slug %}">
+  <section class="dash-section">
+    <div class="section-head">
+      <h2 class="label">Projects</h2>
+      {% if projects %}<span class="chip plain">{{ projects|length }}</span>{% endif %}
+    </div>
+    {% if not projects %}
+      <p class="empty">Nothing published yet. Add the MCP connector below, then ask an agent to publish a project.</p>
+    {% endif %}
+    {% for row in projects %}
+      <article class="card project" data-slug="{{ row.project.slug }}">
+        <header class="project-head">
+          <form class="names" method="post" action="{% url 'project-details' row.project.slug %}">
             {% csrf_token %}
-            <input type="hidden" name="visibility" value="{% if row.project.visibility == 'public' %}private{% else %}public{% endif %}">
-            <button class="switch {{ row.project.visibility }}" type="submit" aria-pressed="{% if row.project.visibility == 'public' %}true{% else %}false{% endif %}" aria-label="{% if row.project.visibility == 'public' %}Make private{% else %}Make public{% endif %}">
-              <span class="knob" aria-hidden="true"></span>
-              {{ row.project.get_visibility_display }}
-            </button>
+            <input class="title" name="title" maxlength="80" autocomplete="off" aria-label="Title" placeholder="{{ row.project.slug }}" value="{{ row.project.title }}">
+            <input class="slug" name="slug" maxlength="63" required autocapitalize="none" spellcheck="false" autocomplete="off" aria-label="Slug" title="The address. Changing it keeps this project, and the old address redirects." value="{{ row.project.slug }}">
+            <p class="save-note" role="status"></p>
           </form>
-          <a class="icon danger" href="{% url 'project-delete' row.project.slug %}" aria-label="Delete {{ row.project.slug }}">
-            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M4 7h16"/>
-              <path d="M9 7V5h6v2"/>
-              <path d="M7 7l1 12h8l1-12"/>
-            </svg>
-          </a>
+          <div class="project-actions">
+            <form method="post" action="{% url 'project-visibility' row.project.slug %}">
+              {% csrf_token %}
+              <input type="hidden" name="visibility" value="{% if row.project.visibility == 'public' %}private{% else %}public{% endif %}">
+              <button class="switch {{ row.project.visibility }}" type="submit" aria-pressed="{% if row.project.visibility == 'public' %}true{% else %}false{% endif %}" aria-label="{% if row.project.visibility == 'public' %}Make private{% else %}Make public{% endif %}">
+                <span class="knob" aria-hidden="true"></span>
+                {{ row.project.get_visibility_display }}
+              </button>
+            </form>
+            <a class="icon danger" href="{% url 'project-delete' row.project.slug %}" aria-label="Delete {{ row.project.slug }}">
+              <svg class="i sm" aria-hidden="true"><use href="#i-trash"/></svg>
+            </a>
+          </div>
+        </header>
+        <p class="facts">
+          <time class="updated" datetime="{{ row.project.updated_at|date:'c' }}">Updated {{ row.project.updated_at|date:"M j, Y, g:i A" }} UTC</time>
+          <span aria-hidden="true">·</span>
+          <span>{{ row.bytes|filesize }}</span>
+        </p>
+        <p class="hint" data-former {% if not row.project.aliases.all %}hidden{% endif %}>{% if row.project.aliases.all %}Old addresses: {% for alias in row.project.aliases.all %}{{ alias.slug }}{% if not forloop.last %}, {% endif %}{% endfor %}.{% endif %}</p>
+        <div class="linkrow">
+          <code data-project-url>{{ row.url }}</code>
+          <button class="btn-sm quiet" type="button" data-copy="{{ row.url }}" data-project-url>Copy</button>
+          <a class="btn-sm quiet" data-project-url href="{{ row.url }}" target="_blank" rel="noopener">Open</a>
         </div>
-      </header>
-      <p class="facts">
-        <time class="updated" datetime="{{ row.project.updated_at|date:'c' }}">Updated {{ row.project.updated_at|date:"M j, Y, g:i A" }} UTC</time>
-        <span aria-hidden="true">·</span>
-        <span>{{ row.bytes|filesize }}</span>
-      </p>
-      <p class="hint" data-former {% if not row.project.aliases.all %}hidden{% endif %}>{% if row.project.aliases.all %}Old addresses: {% for alias in row.project.aliases.all %}{{ alias.slug }}{% if not forloop.last %}, {% endif %}{% endfor %}.{% endif %}</p>
-      <div class="linkrow">
-        <code data-project-url>{{ row.url }}</code>
-        <button class="ghost" type="button" data-copy="{{ row.url }}" data-project-url>Copy</button>
-        <a class="ghost" data-project-url href="{{ row.url }}" target="_blank" rel="noopener">Open</a>
-      </div>
-      {% if row.project.visibility == "private" %}
-        <div class="share">
-          <h3>Shared with</h3>
-          {% if not row.allowlist %}<p class="muted">Only you.</p>{% endif %}
-          <ul class="chips">
-            {% for email in row.allowlist %}
-              <li>
-                <span>{{ email }}</span>
-                <form method="post" action="{% url 'project-unshare' row.project.slug %}">
-                  {% csrf_token %}
-                  <input type="hidden" name="email" value="{{ email }}">
-                  <button class="text" type="submit">Remove</button>
-                </form>
-              </li>
-            {% endfor %}
-          </ul>
-          <form class="inline" method="post" action="{% url 'project-share' row.project.slug %}">
-            {% csrf_token %}
-            <label>Pocket ID email <input name="email" type="email" required></label>
-            <button class="ghost" type="submit">Share</button>
-          </form>
-        </div>
-      {% endif %}
-    </article>
-  {% endfor %}
+        {% if row.project.visibility == "private" %}
+          <div class="share">
+            <p class="label">Shared with</p>
+            {% if not row.allowlist %}<p class="muted share-only-you">Only you (and your MCP agents).</p>{% endif %}
+            {% if row.allowlist %}
+              <ul class="chips">
+                {% for email in row.allowlist %}
+                  <li>
+                    <span class="chip plain">{{ email }}</span>
+                    <form method="post" action="{% url 'project-unshare' row.project.slug %}">
+                      {% csrf_token %}
+                      <input type="hidden" name="email" value="{{ email }}">
+                      <button class="btn-inline danger" type="submit">Remove</button>
+                    </form>
+                  </li>
+                {% endfor %}
+              </ul>
+            {% endif %}
+            <form class="inline" method="post" action="{% url 'project-share' row.project.slug %}">
+              {% csrf_token %}
+              <label>Email <input name="email" type="email" placeholder="person@example.com" required></label>
+              <button class="btn-sm quiet" type="submit">Share</button>
+            </form>
+          </div>
+        {% endif %}
+      </article>
+    {% endfor %}
+  </section>
 
-  <section class="panel connect" id="connect">
-    <h2>Connect Claude</h2>
-    {% if claude_connected %}
-      <p class="muted">Claude has signed in as you. Ask it to publish from a chat, with this connector turned on.</p>
+  {% if shared_projects %}
+    <section class="dash-section">
+      <div class="section-head">
+        <h2 class="label">Shared with you</h2>
+        <span class="chip copper">{{ shared_projects|length }}</span>
+      </div>
+      <div class="card">
+        {% for item in shared_projects %}
+          <a class="row-link" href="{{ item.url }}" target="_blank" rel="noopener">
+            <span class="badge folder"><svg class="i sm" aria-hidden="true"><use href="#i-lock"/></svg></span>
+            <span class="text">
+              <span class="title">{{ item.title|default:item.slug }}</span>
+              <span class="meta">{{ item.owner }}/{{ item.slug }} · {{ item.bytes|filesize }}</span>
+            </span>
+            <span class="end">Open</span>
+          </a>
+        {% endfor %}
+      </div>
+    </section>
+  {% endif %}
+
+  <section class="card panel connect" id="connect">
+    <div class="connect-head">
+      <h2>Connect an agent (MCP)</h2>
+      {% if mcp_connected %}<span class="chip">Connected</span>{% endif %}
+    </div>
+    {% if mcp_connected %}
+      <p class="muted">An MCP client has signed in as you. Connected agents can publish pages, read files directly, and open private pages via short-lived links.</p>
     {% else %}
-      <p>Add vPages in Claude once. Then ask it to publish a project. There is no uploader here.</p>
+      <p class="muted">Add vPages as a remote MCP server in any OAuth-capable client — Claude, Claude Code, Cursor, Grok, ChatGPT, VS Code, Windsurf, or your own agent.</p>
     {% endif %}
     <div class="linkrow">
       <code>{{ mcp_url }}</code>
-      <button class="ghost" type="button" data-copy="{{ mcp_url }}">Copy</button>
+      <button class="btn-sm quiet" type="button" data-copy="{{ mcp_url }}">Copy</button>
     </div>
-    <details {% if not claude_connected %}open{% endif %}>
-      <summary>How to add it</summary>
+    <details {% if not mcp_connected %}open{% endif %}>
+      <summary>How to connect</summary>
       <ol>
-        <li>In Claude, open <a href="https://claude.ai/customize/connectors" target="_blank" rel="noopener">Customize, then Connectors</a>.</li>
-        <li>Choose <strong>Add custom connector</strong>. If the menu says Custom, pick <strong>Web</strong>.</li>
-        <li>Name it vPages and paste the address above.</li>
-        <li>Choose to sign in. For the OAuth client, choose <strong>Register automatically</strong>. Leave the client fields blank. Claude's published identity does not work here.</li>
-        <li>When vPages asks, choose <strong>Connect</strong>. That signs Claude in as {{ request.user.handle }}.</li>
-        <li>In a chat, open <strong>+</strong>, then <strong>Connectors</strong>, and turn vPages on.</li>
+        <li>In your MCP client (such as <a href="https://claude.ai/customize/connectors" target="_blank" rel="noopener">Claude Connectors</a>, Cursor, Grok, Claude Code, or VS Code), add a new remote MCP server using the URL above.</li>
+        <li>Choose <strong>Sign in / OAuth</strong> with automatic dynamic registration (leave any client fields blank).</li>
+        <li>Approve access on the vPages consent screen to sign the agent in as <code>{{ request.user.handle }}</code>.</li>
+        <li>Ask your agent to publish a page, read a file from a private page, or open a private page in a browser.</li>
       </ol>
-      <p class="hint">On a Team or Enterprise plan, an owner adds the connector first. You still sign in with your own account.</p>
+      <p class="hint">Supports OAuth 2.1 + PKCE with dynamic client registration (RFC 7591) for hosted clients, desktop apps, and local loopback agents.</p>
     </details>
   </section>
 {% endblock %}

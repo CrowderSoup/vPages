@@ -9,10 +9,60 @@ function showUpdated(node, iso) {
 
 document.querySelectorAll("time.updated").forEach((node) => showUpdated(node));
 
+/* --- Theme switcher (Auto / Light / Dark) -------------------------------- */
+
+function syncThemeButtons() {
+  if (!window.vpagesTheme) return;
+  const current = window.vpagesTheme.choice();
+  document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
+    btn.setAttribute("aria-pressed", btn.dataset.themeChoice === current ? "true" : "false");
+  });
+}
+
+document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    if (!window.vpagesTheme) return;
+    window.vpagesTheme.set(btn.dataset.themeChoice);
+    syncThemeButtons();
+  });
+});
+syncThemeButtons();
+
+/* --- Mobile Browse sheet & menus ----------------------------------------- */
+
+const root = document.documentElement;
+function setBrowse(open) {
+  root.classList.toggle("frame-browse-open", open);
+}
+document.querySelectorAll("[data-browse-open]").forEach((btn) => {
+  btn.addEventListener("click", () => setBrowse(true));
+});
+document.querySelectorAll("[data-browse-close]").forEach((btn) => {
+  btn.addEventListener("click", () => setBrowse(false));
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  setBrowse(false);
+  document.querySelectorAll("details.app-switcher[open], details.sheet[open]").forEach((el) => {
+    el.open = false;
+  });
+});
+
+document.addEventListener("click", (event) => {
+  document.querySelectorAll("details.app-switcher[open]").forEach((el) => {
+    if (!el.contains(event.target)) el.open = false;
+  });
+});
+
+/* --- Waitlist validation scroll ------------------------------------------ */
+
 const waitlist = document.getElementById("waitlist");
 if (waitlist && waitlist.querySelector(".error")) {
   waitlist.scrollIntoView();
 }
+
+/* --- Inline project title & slug auto-save ------------------------------- */
 
 function applyProject(article, data) {
   const from = article.dataset.slug;
@@ -142,6 +192,8 @@ document.querySelectorAll("form.names").forEach((form) => {
     save(true);
   });
 });
+
+/* --- Copy buttons -------------------------------------------------------- */
 
 document.querySelectorAll("[data-copy]").forEach((button) => {
   button.addEventListener("click", async () => {
