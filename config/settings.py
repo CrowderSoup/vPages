@@ -98,9 +98,13 @@ MIDDLEWARE = [
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "observability.UserMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "allauth.account.middleware.AccountMiddleware",
+    # Last: it calls sync views itself, to label their profile samples
+    # (observability/profiling.py).
+    "observability.profiling.ProfileMiddleware",
 ]
 
 ROOT_URLCONF = "config.urls"
@@ -278,3 +282,22 @@ OAUTH2_PROVIDER = {
     "COMPLIANT_BCP_RFC9700_AUTHZ_RESPONSE_ISS": True,
     "COMPLIANT_BCP_RFC9700_TOKEN_STORAGE": True,
 }
+
+# Logs to stdout, each line with the trace id GlitchTip shows for its request
+# ("-" outside one), so a log line and a trace can be matched up.
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "filters": {"trace_id": {"()": "observability.TraceIdFilter"}},
+    "formatters": {"plain": {"format": "%(levelname)s %(asctime)s %(name)s trace=%(trace_id)s %(message)s"}},
+    "handlers": {"console": {"class": "logging.StreamHandler", "filters": ["trace_id"], "formatter": "plain"}},
+    "root": {"handlers": ["console"], "level": "WARNING"},
+    "loggers": {"apps": {"level": "INFO"}},
+}
+
+# Errors, request tracing and logs to GlitchTip, profiles to Pyroscope
+# (observability/). Each is off without its setting (SENTRY_DSN,
+# PYROSCOPE_PASSWORD).
+import observability  # noqa: E402
+
+observability.init("web")
