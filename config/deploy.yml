@@ -37,7 +37,7 @@ builder:
   remote: ssh://deploy@64.23.247.60
 
 registry:
-  server: ghcr.io
+  server: git.crowdersoup.com
   username: crowdersoup
   password:
     - KAMAL_REGISTRY_PASSWORD
