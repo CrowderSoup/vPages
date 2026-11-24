@@ -19,17 +19,26 @@ def test_parent_pages_lock_scripts_to_this_host():
     assert "default-src 'self'" in policy
     assert "frame-ancestors 'none'" in policy
     assert "object-src 'none'" in policy
-    assert (
-        "form-action 'self' https://id.example.test "
-        "cursor: "
-        "https://claude.ai https://claude.com https://grok.com https://www.cursor.com "
-        "http://127.0.0.1 http://127.0.0.1:* "
-        "http://[::1] http://[::1]:* "
-        "http://localhost http://localhost:*"
-    ) in policy
+    assert "form-action 'self' https://id.example.test;" in policy
     assert page["Permissions-Policy"].startswith("camera=()")
     assert page["Cross-Origin-Opener-Policy"] == "same-origin"
     assert page["X-Content-Type-Options"] == "nosniff"
+
+
+def test_oauth_consent_adds_validated_client_redirect_to_form_action(alice):
+    client = Client()
+    client.force_login(alice)
+    https_page = client.get("/o/authorize/", {"redirect_uri": "https://chatgpt.com/connector_platform_oauth_redirect"})
+    assert "form-action 'self' https://id.example.test https://chatgpt.com;" in https_page["Content-Security-Policy"]
+
+    desktop_page = client.get("/o/authorize/", {"redirect_uri": "cursor://anysphere.cursor-mcp/oauth/callback"})
+    assert "form-action 'self' https://id.example.test cursor:;" in desktop_page["Content-Security-Policy"]
+
+    loopback_page = client.get("/o/authorize/", {"redirect_uri": "http://127.0.0.1:9999/oauth/callback"})
+    assert "form-action 'self' https://id.example.test http://127.0.0.1:9999;" in loopback_page["Content-Security-Policy"]
+
+    bad_page = client.get("/o/authorize/", {"redirect_uri": "http://evil.example/callback"})
+    assert "evil.example" not in bad_page["Content-Security-Policy"]
 
 
 def test_profile_policy_is_stricter_than_a_published_page(alice):

@@ -22,7 +22,7 @@ from django.db.models import Sum
 from django.http import Http404
 from django.utils import timezone
 
-from .content import content_type_for, suffix_rejected
+from .content import content_type_for, is_text_content_type, suffix_rejected
 from .models import Project, ProjectAlias, ProjectFile, ProjectGrant, Upload, UploadStage
 from .names import RESERVED, is_label, normalize_label
 from .storage import get_store
@@ -385,13 +385,30 @@ def _delete_keys(keys: list[str]) -> None:
 
 
 def list_projects(user) -> list[dict]:
-    projects = Project.objects.filter(owner=user).prefetch_related("files", "grants", "aliases")
+    projects = Project.objects.filter(owner=user).select_related("owner").prefetch_related("files", "grants", "aliases")
     return [_summary(project) for project in projects]
 
 
-def _summary(project: Project) -> dict:
-    return {
+def list_shared_projects(user) -> list[dict]:
+    """Private projects owned by someone else and shared with this user's email."""
+    email = (user.email or "").strip().lower()
+    if not email:
+        return []
+    projects = (
+        Project.objects.filter(visibility=Project.PRIVATE, grants__email=email, owner__is_active=True)
+        .exclude(owner=user)
+        .select_related("owner")
+        .prefetch_related("files", "aliases")
+        .distinct()
+        .order_by("owner__handle", "slug")
+    )
+    return [_summary(project, include_allowlist=False) for project in projects]
+
+
+def _summary(project: Project, *, include_allowlist: bool = True) -> dict:
+    data = {
         "id": str(project.id),
+        "owner": project.owner.handle,
         "project": project.slug,
         "title": project.title,
         "slug": project.slug,
@@ -403,9 +420,304 @@ def _summary(project: Project) -> dict:
             {"path": item.path, "bytes": item.size, "sha256": item.sha256}
             for item in sorted(project.files.all(), key=lambda item: item.path)
         ],
-        "allowlist": sorted(g.email for g in project.grants.all()),
         "updated_at": project.updated_at.isoformat(),
     }
+    if include_allowlist:
+        data["allowlist"] = sorted(g.email for g in project.grants.all())
+    return data
+
+
+def _find_by_owner_handle(handle: str, slug_ref: str) -> Project | None:
+    handle = normalize_label(handle)
+    if not is_label(handle):
+        return None
+    slug = normalize_label(slug_ref)
+    if not is_label(slug):
+        return None
+    project = (
+        Project.objects.select_related("owner")
+        .prefetch_related("files", "grants", "aliases")
+        .filter(owner__handle=handle, owner__is_active=True, slug=slug)
+        .first()
+    )
+    if project is not None:
+        return project
+    alias = (
+        ProjectAlias.objects.filter(owner__handle=handle, owner__is_active=True, slug=slug)
+        .only("project_id")
+        .first()
+    )
+    if alias is None:
+        return None
+    return (
+        Project.objects.select_related("owner")
+        .prefetch_related("files", "grants", "aliases")
+        .filter(pk=alias.project_id)
+        .first()
+    )
+
+
+def get_viewable(user, ref: str, *, owner: str | None = None) -> Project:
+    """Resolve any project this user may view: owned, shared with them, or public by owner/slug."""
+    from .access import can_view
+
+    raw = (ref or "").strip()
+    if not raw:
+        raise ValidationError("Pass a project id, slug, or owner/slug.")
+
+    parsed = _as_uuid(raw)
+    if parsed is not None:
+        project = (
+            Project.objects.select_related("owner")
+            .prefetch_related("files", "grants", "aliases")
+            .filter(pk=parsed, owner__is_active=True)
+            .first()
+        )
+        if project is None or not can_view(user, project):
+            raise ValidationError("No project with that id.")
+        return project
+
+    if "/" in raw:
+        parts = [part for part in raw.strip("/").split("/") if part]
+        if len(parts) != 2:
+            raise ValidationError("Use owner/slug to refer to someone else's project.")
+        target_owner, slug_ref = parts
+        if owner and normalize_label(owner) != normalize_label(target_owner):
+            raise ValidationError("owner does not match the handle in project.")
+        project = _find_by_owner_handle(target_owner, slug_ref)
+        if project is None or not can_view(user, project):
+            raise ValidationError(f"No project named {raw!r}.")
+        return project
+
+    if owner:
+        project = _find_by_owner_handle(owner, raw)
+        if project is None or not can_view(user, project):
+            raise ValidationError(f"No project named {owner}/{raw}.")
+        return project
+
+    owned = _find(user, raw, lock=False)
+    if owned is not None:
+        return Project.objects.select_related("owner").prefetch_related("files", "grants", "aliases").get(pk=owned.pk)
+
+    email = (user.email or "").strip().lower()
+    slug = _check_slug(raw)
+    if email:
+        shared_qs = (
+            Project.objects.filter(visibility=Project.PRIVATE, grants__email=email, owner__is_active=True)
+            .exclude(owner=user)
+            .select_related("owner")
+            .prefetch_related("files", "grants", "aliases")
+            .distinct()
+        )
+        matches = list(shared_qs.filter(slug=slug))
+        if not matches:
+            alias_ids = list(
+                ProjectAlias.objects.filter(
+                    slug=slug,
+                    project__visibility=Project.PRIVATE,
+                    project__grants__email=email,
+                    owner__is_active=True,
+                )
+                .exclude(owner=user)
+                .values_list("project_id", flat=True)
+                .distinct()
+            )
+            if alias_ids:
+                matches = list(
+                    Project.objects.filter(pk__in=alias_ids)
+                    .select_related("owner")
+                    .prefetch_related("files", "grants", "aliases")
+                )
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            names = ", ".join(sorted(f"{m.owner.handle}/{m.slug}" for m in matches))
+            raise ValidationError(f"More than one shared project uses {slug!r}: {names}. Pass id or owner/slug.")
+    raise ValidationError(f"No project named {slug!r}.")
+
+
+def create_view_link(
+    user,
+    ref: str,
+    *,
+    path: str = "",
+    expires_in: int | None = None,
+    owner: str | None = None,
+) -> dict:
+    """Return a browser URL for a project this user can view (minting a short-lived auth handoff if private)."""
+    from .access import (
+        AGENT_VIEW_MAX_TTL,
+        AGENT_VIEW_MIN_TTL,
+        AGENT_VIEW_TTL,
+        AGENT_VIEWER_MAX_AGE,
+        accept_url,
+        make_handoff,
+        normalize_view_path,
+    )
+
+    project = get_viewable(user, ref, owner=owner)
+    ttl = AGENT_VIEW_TTL if expires_in is None else int(expires_in)
+    if ttl < AGENT_VIEW_MIN_TTL or ttl > AGENT_VIEW_MAX_TTL:
+        raise ValidationError(f"expires_in must be between {AGENT_VIEW_MIN_TTL} and {AGENT_VIEW_MAX_TTL} seconds.")
+    next_path = normalize_view_path(project.slug, path)
+    scheme = urlparse(settings.PUBLIC_URL).scheme or "https"
+    target_url = f"{scheme}://{project.owner.handle}.{settings.PARENT_HOST}{next_path}"
+
+    if project.visibility == Project.PRIVATE:
+        token = make_handoff(
+            user,
+            project.owner.handle,
+            project.slug,
+            next_path,
+            ttl=ttl,
+            cookie_max_age=AGENT_VIEWER_MAX_AGE,
+        )
+        return {
+            "id": str(project.id),
+            "owner": project.owner.handle,
+            "slug": project.slug,
+            "title": project.title,
+            "visibility": project.visibility,
+            "url": accept_url(project.owner.handle, token, next_path),
+            "target_url": target_url,
+            "requires_auth": True,
+            "expires_in": ttl,
+            "session_seconds": AGENT_VIEWER_MAX_AGE,
+        }
+    return {
+        "id": str(project.id),
+        "owner": project.owner.handle,
+        "slug": project.slug,
+        "title": project.title,
+        "visibility": project.visibility,
+        "url": target_url,
+        "target_url": target_url,
+        "requires_auth": False,
+        "expires_in": None,
+        "session_seconds": None,
+    }
+
+
+READ_FILE_DEFAULT_MAX_BYTES = 200_000
+READ_FILE_HARD_MAX_BYTES = 512_000
+
+
+def read_project_file(
+    user,
+    ref: str,
+    path: str = "index.html",
+    *,
+    owner: str | None = None,
+    max_bytes: int = READ_FILE_DEFAULT_MAX_BYTES,
+    include_base64: bool = False,
+) -> dict:
+    """Read a file from any project the user can view.
+
+    Returns inline UTF-8 text for text/JSON/HTML files up to max_bytes. For larger
+    or binary files, returns a short-lived signed download_url (120s TTL) so agents
+    can fetch the raw bytes without bloating tool context.
+    """
+    from .access import DOWNLOAD_TTL, make_download_token
+
+    project = get_viewable(user, ref, owner=owner)
+    raw_path = (path or "").strip()
+    if not raw_path or raw_path == "/":
+        wanted = "index.html"
+    else:
+        cleaned = raw_path.strip("/")
+        wanted = normalize_project_path(cleaned)
+
+    by_path = {item.path: item for item in project.files.all()}
+    stored = by_path.get(wanted)
+    if stored is None and f"{wanted}/index.html" in by_path:
+        stored = by_path[f"{wanted}/index.html"]
+    if stored is None:
+        sample = sorted(by_path)[:12]
+        hint = f" Available: {', '.join(sample)}." if sample else ""
+        raise ValidationError(f"No file {wanted!r} in {project.owner.handle}/{project.slug}.{hint}")
+
+    limit = max(1, min(int(max_bytes or READ_FILE_DEFAULT_MAX_BYTES), READ_FILE_HARD_MAX_BYTES))
+    raw = get_store().get(stored.storage_key)
+    result = {
+        "id": str(project.id),
+        "owner": project.owner.handle,
+        "slug": project.slug,
+        "path": stored.path,
+        "content_type": stored.content_type,
+        "bytes": stored.size,
+        "sha256": stored.sha256,
+    }
+
+    text_body: str | None = None
+    if is_text_content_type(stored.content_type):
+        try:
+            text_body = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text_body = None
+
+    if text_body is not None:
+        if len(raw) <= limit:
+            result.update({"encoding": "utf-8", "text": text_body, "truncated": False})
+            return result
+        preview = raw[:limit].decode("utf-8", errors="ignore")
+        token = make_download_token(user, str(project.id), stored.path, ttl=DOWNLOAD_TTL)
+        result.update(
+            {
+                "encoding": "utf-8",
+                "text": preview,
+                "truncated": True,
+                "download_url": f"{settings.PUBLIC_URL}/_download/{token}",
+                "download_expires_in": DOWNLOAD_TTL,
+            }
+        )
+        return result
+
+    if include_base64 and len(raw) <= limit:
+        result.update(
+            {
+                "encoding": "base64",
+                "content_base64": base64.b64encode(raw).decode("ascii"),
+                "truncated": False,
+            }
+        )
+        return result
+
+    token = make_download_token(user, str(project.id), stored.path, ttl=DOWNLOAD_TTL)
+    result.update(
+        {
+            "encoding": "binary",
+            "text": None,
+            "truncated": len(raw) > limit,
+            "download_url": f"{settings.PUBLIC_URL}/_download/{token}",
+            "download_expires_in": DOWNLOAD_TTL,
+        }
+    )
+    return result
+
+
+def read_download(token: str) -> tuple[bytes, str]:
+    """Verify a short-lived signed download token and return (bytes, filename)."""
+    from .access import can_view, read_download_token
+
+    data = read_download_token(token)
+    if data is None:
+        raise Http404()
+    user = get_user_model().objects.filter(pk=data.get("u"), is_active=True).first()
+    if user is None:
+        raise Http404()
+    project = (
+        Project.objects.select_related("owner")
+        .prefetch_related("grants")
+        .filter(pk=data.get("p"), owner__is_active=True)
+        .first()
+    )
+    if project is None or not can_view(user, project):
+        raise Http404()
+    stored = project.files.filter(path=data.get("f", "")).first()
+    if stored is None:
+        raise Http404()
+    filename = stored.path.rsplit("/", 1)[-1] or "file"
+    return get_store().get(stored.storage_key), filename
 
 
 def _find(user, ref: str, *, lock: bool) -> Project | None:

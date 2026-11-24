@@ -1,0 +1,12 @@
+{% with here=request.path %}
+<nav class="bottombar" aria-label="vPages">
+  <a href="{% url 'home' %}"{% if here == '/' %} aria-current="page"{% endif %}><svg class="i" aria-hidden="true"><use href="#i-globe"/></svg><span>Pages</span></a>
+  <a href="{% url 'profile-edit' %}"{% if here == '/_profile' %} aria-current="page"{% endif %}><svg class="i" aria-hidden="true"><use href="#i-user"/></svg><span>Profile</span></a>
+  {% if is_operator %}
+  <a href="{% url 'admin-home' %}"{% if here|slice:':7' == '/_admin' %} aria-current="page"{% endif %}><svg class="i" aria-hidden="true"><use href="#i-shield"/></svg><span>Admin</span></a>
+  {% else %}
+  <a href="{{ shell.profile_url }}" target="_blank" rel="noopener"><svg class="i" aria-hidden="true"><use href="#i-external"/></svg><span>Site</span></a>
+  {% endif %}
+  <button type="button" data-browse-open aria-controls="sidebar"><svg class="i" aria-hidden="true"><use href="#i-grid"/></svg><span>Browse</span></button>
+</nav>
+{% endwith %}

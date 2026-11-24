@@ -1,26 +1,39 @@
 {% extends "base.html" %}
-{% block title %}Log in · vPages{% endblock %}
-{% block content %}
-  <section class="narrow">
-    <h1>Log in</h1>
-    {% if google_configured %}
-      <p class="lede">Pocket ID is for people created there. Google is for an invited email.</p>
-    {% else %}
-      <p class="lede">Pocket ID is the sign-in for vPages.</p>
-    {% endif %}
-    {% if pocket_id_configured %}
-      <form method="post" action="{{ start_url }}">
-        {% csrf_token %}
-        <button type="submit">Continue with Pocket ID</button>
-      </form>
-    {% else %}
-      <p class="error">Pocket ID is not configured on this server.</p>
-    {% endif %}
-    {% if google_configured %}
-      <form method="post" action="{{ google_start_url }}">
-        {% csrf_token %}
-        <button type="submit">Sign in with Google</button>
-      </form>
-    {% endif %}
-  </section>
+{% load static %}
+{% block title %}Sign in · vPages{% endblock %}
+{% block body %}scene{% endblock %}
+{% block frame %}
+  {% include "web/_hills.html" %}
+  <main class="solo">
+    <div class="solo-card">
+      <a class="wordmark" href="{% url 'home' %}"><img src="{% static 'web/logo.svg' %}" alt="">vPages</a>
+      <div class="card panel">
+        <h1>Log in</h1>
+        {% if google_configured %}
+          <p class="muted">Pocket ID is for people created there. Google is for an invited email.</p>
+        {% else %}
+          <p class="muted">Pocket ID is the sign-in for vPages.</p>
+        {% endif %}
+        {% if messages %}
+          <ul class="messages" role="status">
+            {% for message in messages %}<li class="{{ message.tags }}">{{ message }}</li>{% endfor %}
+          </ul>
+        {% endif %}
+        {% if pocket_id_configured %}
+          <form method="post" action="{{ start_url }}" class="stack">
+            {% csrf_token %}
+            <button class="btn wide" type="submit">Continue with Pocket ID</button>
+          </form>
+        {% else %}
+          <p class="error">Pocket ID is not configured on this server.</p>
+        {% endif %}
+        {% if google_configured %}
+          <form method="post" action="{{ google_start_url }}" class="stack">
+            {% csrf_token %}
+            <button class="btn quiet wide" type="submit">Sign in with Google</button>
+          </form>
+        {% endif %}
+      </div>
+    </div>
+  </main>
 {% endblock %}

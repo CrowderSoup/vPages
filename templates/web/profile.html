@@ -13,26 +13,44 @@
     <meta name="twitter:card" content="summary">
   {% endif %}
 {% endblock %}
+{% block body %}profile-page scene{% endblock %}
 {% block content %}
-  <article class="who">
-    {% if profile.picture_key %}
-      <img class="avatar lg" src="/_picture?v={{ picture_version }}" alt="">
-    {% else %}
-      <div class="avatar lg letter" aria-hidden="true">{{ profile.handle|slice:":1"|upper }}</div>
-    {% endif %}
-    <h1>{{ profile.display_name|default:profile.handle }}</h1>
-    <p class="host">{{ profile_host }}</p>
+  {% include "web/_hills.html" %}
+  <article class="card panel who">
+    <div class="who-top">
+      {% if profile.picture_key %}
+        <img class="avatar lg" src="/_picture?v={{ picture_version }}" alt="">
+      {% else %}
+        <div class="avatar lg letter" aria-hidden="true">{{ profile.handle|slice:":1"|upper }}</div>
+      {% endif %}
+      <div class="who-info">
+        <h1>{{ profile.display_name|default:profile.handle }}</h1>
+        <p class="host">{{ profile_host }}</p>
+      </div>
+    </div>
     {% if profile.bio %}<p class="bio">{{ profile.bio }}</p>{% endif %}
-    <p><button class="ghost" type="button" data-copy="{{ profile_url }}">Copy link</button></p>
+    <div class="who-actions">
+      <button class="btn quiet" type="button" data-copy="{{ profile_url }}">Copy link</button>
+    </div>
   </article>
-  <section>
-    <h2>Public projects</h2>
+
+  <section class="dash-section">
+    <h2 class="label">Public projects</h2>
     {% if not projects %}
-      <p class="muted">Nothing public yet.</p>
+      <p class="empty">Nothing public yet.</p>
     {% else %}
-      <ul class="works">
+      <ul class="card plain works">
         {% for project in projects %}
-          <li><a href="/{{ project.slug }}/"><span>{{ project.title|default:project.slug }}</span><span class="go">Open</span></a></li>
+          <li>
+            <a class="row-link" href="/{{ project.slug }}/">
+              <span class="badge list"><svg class="i sm" aria-hidden="true"><use href="#i-globe"/></svg></span>
+              <span class="text">
+                <span class="title">{{ project.title|default:project.slug }}</span>
+                <span class="meta">/{{ project.slug }}/</span>
+              </span>
+              <span class="end">Open</span>
+            </a>
+          </li>
         {% endfor %}
       </ul>
     {% endif %}

@@ -1,84 +1,93 @@
 {% extends "base.html" %}
-{% block title %}vPages · Put the page Claude made on the web{% endblock %}
+{% block title %}vPages · Put the page your agent made on the web{% endblock %}
 {% block head %}
-  <meta name="description" content="Tell Claude to publish the page it already made. It shows up under your name. Confirm your email and that username is held for you.">
-  <meta property="og:title" content="Put the page Claude made on the web">
-  <meta property="og:description" content="Tell Claude to publish it. It shows up under your name.">
+  <meta name="description" content="Tell any MCP-connected agent to publish the page it built. It lives under your name, public or private. Confirm your email and that username is held for you.">
+  <meta property="og:title" content="Put the page your agent made on the web">
+  <meta property="og:description" content="Tell your agent to publish it. It shows up under your name, public or private.">
   <meta property="og:url" content="{{ public_url }}/">
   <meta property="og:type" content="website">
 {% endblock %}
-{% block body %}home{% endblock %}
+{% block body %}home scene{% endblock %}
 {% block bar_end %}
-  <a class="nav" href="#waitlist">Hold your name</a>
+  <a class="nav-pill" href="#waitlist">Hold your name</a>
 {% endblock %}
 {% block content %}
-  <section class="hero">
-    <p class="kicker">Already in the chat</p>
-    <h1>Put the page Claude made on the web.</h1>
-    <p class="lede">Tell Claude to publish it. The page shows up under your name, where your public pages are listed. A private page opens for you and the people you name.</p>
+  {% include "web/_hills.html" %}
+  <section class="landing-hero">
+    <span class="chip">Part of vSuite · MCP native</span>
+    <h1>Put the page your agent made on the web.</h1>
+    <p class="lede">Connect vPages to Claude, Cursor, Grok, Claude Code, or any MCP client. Publish static pages, dashboards, and reports under your own subdomain — public for the world or private for you, your team, and your agents.</p>
     <p class="example"><span>you</span>.vpages.site/<span>training-log</span>/</p>
-    <p class="origin">It started as a training log that already existed in a chat. The missing piece was an address.</p>
-    <p class="hero-go"><a class="button" href="#waitlist">Hold your name</a></p>
+    <p class="origin">It started as a training log that already existed in a chat. The missing piece was an address — and a way for other agents to read it too.</p>
+    <div class="hero-actions">
+      <a class="btn" href="#waitlist">Hold your name</a>
+      {% if pocket_id_configured %}
+        <form method="post" action="{% url 'openid_connect_login' provider_id='pocketid' %}">
+          {% csrf_token %}
+          <button class="btn quiet" type="submit">Log in with Pocket ID</button>
+        </form>
+      {% endif %}
+    </div>
   </section>
 
   <ol class="steps">
-    <li>
-      <span class="n">01</span>
+    <li class="card step-card">
+      <span class="step-num">01</span>
       <div>
-        <h2>Tell Claude</h2>
-        <p>Connect vPages, then say publish. The page leaves the chat. There is no builder to learn, and nothing to upload.</p>
+        <h2>Tell any agent</h2>
+        <p>Connect vPages over MCP, then say publish. One agent can write and refresh data; other connected agents can read files or open private pages directly.</p>
       </div>
     </li>
-    <li>
-      <span class="n">02</span>
+    <li class="card step-card">
+      <span class="step-num">02</span>
       <div>
         <h2>Your name, on the door</h2>
-        <p><span class="url">you.vpages.site</span> is yours. Every public page is listed there, and each one has its own path. Someone else's pages are a different site.</p>
+        <p><span class="url">you.vpages.site</span> is yours. Every public page is listed on your profile, and each person gets an isolated subdomain.</p>
       </div>
     </li>
-    <li>
-      <span class="n">03</span>
+    <li class="card step-card">
+      <span class="step-num">03</span>
       <div>
-        <h2>Show it, or keep it with you</h2>
-        <p>A public page is open to anyone. A private page is for you and the people you name.</p>
+        <h2>Public, or private with agents</h2>
+        <p>Public pages open to anyone. Private pages stay gated to you, the people you share with, and short-lived links minted for your MCP agents.</p>
       </div>
     </li>
   </ol>
 
-  <section class="offer" id="waitlist">
+  <section class="offer card" id="waitlist">
     <div class="offer-copy">
-      <p class="kicker">The list</p>
+      <p class="label">The waitlist</p>
       <h2>Hold your name.</h2>
-      <p>Pick the username you want. Confirm the email, and that name is held for you. Joining does not create the site. The name is waiting when you are invited in.</p>
+      <p class="muted">Pick the username you want. Confirm the email, and that name is held for you. Joining does not create the site. The name is waiting when you are invited in.</p>
+      <div class="already">
+        {% if pocket_id_configured %}
+          <p class="muted">Already publishing?</p>
+          <form method="post" action="{% url 'openid_connect_login' provider_id='pocketid' %}">
+            {% csrf_token %}
+            <button class="btn quiet" type="submit">Log in with Pocket ID</button>
+          </form>
+        {% else %}
+          <p class="muted">Pocket ID is not configured on this server yet.</p>
+        {% endif %}
+        {% if google_configured %}
+          <p class="muted">Invited?</p>
+          <form method="post" action="{% url 'google_login' %}">
+            {% csrf_token %}
+            <button class="btn quiet" type="submit">Sign in with Google</button>
+          </form>
+        {% endif %}
+      </div>
     </div>
-    <form class="hold" method="post" action="{% url 'waitlist-join' %}">
+    <form class="hold stack" method="post" action="{% url 'waitlist-join' %}">
       {% csrf_token %}
-      <label>Username <input name="username" autocomplete="off" required value="{{ username|default:'' }}"></label>
-      <label>Email <input name="email" type="email" autocomplete="email" required value="{{ email|default:'' }}"></label>
+      <label class="field"><span>Username</span><input name="username" autocomplete="off" required value="{{ username|default:'' }}" placeholder="your-handle"></label>
+      <label class="field"><span>Email</span><input name="email" type="email" autocomplete="email" required value="{{ email|default:'' }}" placeholder="you@example.com"></label>
       <div class="hp" aria-hidden="true">
         <label>Company <input name="company" tabindex="-1" autocomplete="off"></label>
       </div>
       {% if error %}<p class="error">{{ error }}</p>{% endif %}
-      <button type="submit">Join the waitlist</button>
+      <button class="btn wide" type="submit">Join the waitlist</button>
       <p class="hint">The confirmation link expires in two days.</p>
     </form>
-    <div class="already">
-      {% if pocket_id_configured %}
-        <p>Already publishing?</p>
-        <form method="post" action="{% url 'openid_connect_login' provider_id='pocketid' %}">
-          {% csrf_token %}
-          <button class="ghost" type="submit">Log in with Pocket ID</button>
-        </form>
-      {% else %}
-        <p class="muted">Pocket ID is not configured on this server yet.</p>
-      {% endif %}
-      {% if google_configured %}
-        <p>Invited?</p>
-        <form method="post" action="{% url 'google_login' %}">
-          {% csrf_token %}
-          <button type="submit">Sign in with Google</button>
-        </form>
-      {% endif %}
-    </div>
   </section>
 {% endblock %}
