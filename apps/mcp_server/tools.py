@@ -9,6 +9,7 @@ from __future__ import annotations
 import builtins
 from functools import wraps
 
+import sentry_sdk
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -20,7 +21,9 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
+import observability
 from apps.pages import services
+from observability import profiling
 
 from .auth import SCOPE, DjangoTokenVerifier
 
@@ -104,7 +107,18 @@ def tool(annotations: ToolAnnotations, name: str | None = None):
     def decorate(fn):
         @wraps(fn)
         async def run(*args, **kwargs):
-            return await sync_to_async(_call, thread_sensitive=True)(fn, args, kwargs)
+            # A span per tool call (observability/), around the thread hop,
+            # so the tool's SQL and S3 calls nest under it in the trace.
+            with sentry_sdk.start_span(op="mcp.tool", name=fn.__name__):
+                try:
+                    return await sync_to_async(_call, thread_sensitive=True)(fn, args, kwargs)
+                except ToolError:
+                    raise
+                except Exception:
+                    # A bug. The MCP server wraps it in UnexpectedToolError,
+                    # which observability drops, so report the real one here.
+                    sentry_sdk.capture_exception()
+                    raise
 
         import inspect
 
@@ -118,13 +132,16 @@ def tool(annotations: ToolAnnotations, name: str | None = None):
 def _call(fn, args, kwargs):
     close_old_connections()
     try:
-        return _run(fn, args, kwargs)
+        # Profile samples labelled with the tool (observability/profiling.py).
+        with profiling.endpoint(f"tool {fn.__name__}"):
+            return _run(fn, args, kwargs)
     finally:
         close_old_connections()
 
 
 def _run(fn, args, kwargs):
     user = current_user()
+    observability.set_user(user)
     try:
         with transaction.atomic():
             return fn(user, *args, **kwargs)

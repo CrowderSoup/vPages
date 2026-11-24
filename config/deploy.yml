@@ -68,6 +68,12 @@ env:
     EMAIL_HOST_USER: resend
     EMAIL_USE_TLS: "true"
     DEFAULT_FROM_EMAIL: vPages <noreply@vpages.site>
+    # GlitchTip (errors, traces, logs) and Pyroscope (profiles), see
+    # observability/. Each is off while its secret below is empty. The
+    # release is the deployed commit.
+    SENTRY_ENVIRONMENT: production
+    SENTRY_RELEASE: vpages@<%= `git rev-parse --short=12 HEAD`.strip %>
+    PYROSCOPE_SERVER: https://errors.crowder.cloud/pyroscope
   secret:
     - SECRET_KEY
     - DATABASE_URL
@@ -78,3 +84,8 @@ env:
     - GOOGLE_CLIENT_ID
     - GOOGLE_CLIENT_SECRET
     - EMAIL_HOST_PASSWORD
+    # GlitchTip DSN for the "vpages" project (errors.crowder.cloud)
+    - SENTRY_DSN
+    # Basic auth for Pyroscope's ingest (~/.config/pyroscope-ingest.txt on
+    # the home server)
+    - PYROSCOPE_PASSWORD
