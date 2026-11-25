@@ -20,10 +20,12 @@ from datetime import timedelta
 from urllib.parse import urlsplit
 
 from django.conf import settings
+from django.contrib.auth.hashers import get_hasher, identify_hasher, make_password
 from django.http import JsonResponse
 from django.utils import timezone
 from oauth2_provider.models import get_access_token_model, get_refresh_token_model
 from oauth2_provider.oauth2_validators import OAuth2Validator
+from oauth2_provider.settings import oauth2_settings
 from oauth2_provider.views.dynamic_client_registration import (
     DynamicClientRegistrationManagementView,
     DynamicClientRegistrationView,
@@ -82,7 +84,43 @@ def redirect_uri_allowed(uri: str) -> bool:
     return False
 
 
-class VPagesOAuthValidator(OAuth2Validator):
+class FastClientSecrets:
+    """Re-hashes a client secret stored with an older, slower hasher
+    (apps/accounts/hashers.py) once its client has signed in with it: the only
+    time we have the secret itself. A validator handles one request."""
+
+    _proven_secret = None
+
+    def _check_secret(self, provided_secret, stored_secret):
+        ok = super()._check_secret(provided_secret, stored_secret)
+        if ok:
+            self._proven_secret = provided_secret
+        return ok
+
+    def authenticate_client(self, request, *args, **kwargs):
+        self._proven_secret = None
+        ok = super().authenticate_client(request, *args, **kwargs)
+        if ok and self._proven_secret is not None:
+            rehash_client_secret(request.client, self._proven_secret)
+        return ok
+
+
+def rehash_client_secret(client, secret):
+    stored = client.client_secret
+    try:
+        current = identify_hasher(stored)
+    except ValueError:
+        return  # Kept in plain text (hash_client_secret=False).
+    wanted = get_hasher(oauth2_settings.CLIENT_SECRET_HASHER)
+    if current.algorithm == wanted.algorithm and not current.must_update(stored):
+        return
+    rehashed = make_password(secret, hasher=wanted)
+    # Only if no one changed it meanwhile; update() skips the field's hashing.
+    type(client).objects.filter(pk=client.pk, client_secret=stored).update(client_secret=rehashed)
+    client.client_secret = rehashed
+
+
+class VPagesOAuthValidator(FastClientSecrets, OAuth2Validator):
     def validate_redirect_uri(self, client_id, redirect_uri, request, *args, **kwargs):
         if not redirect_uri_allowed(redirect_uri):
             return False
