@@ -2,6 +2,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import environ
+from django.conf import global_settings
 
 env = environ.Env(
     DEBUG=(bool, False),
@@ -242,6 +243,9 @@ WAITLIST_CONFIRM_HOURS = env.int("WAITLIST_CONFIRM_HOURS", default=48)
 # The token's user is the publisher. Tools never take a username argument.
 OAUTH2_PROVIDER = {
     "OAUTH2_VALIDATOR_CLASS": "apps.accounts.oauth.VPagesOAuthValidator",
+    # Client secrets are long and random, so they skip the password hasher's
+    # million rounds (apps/accounts/hashers.py).
+    "CLIENT_SECRET_HASHER": "client_secret_pbkdf2_sha256",
     "PKCE_REQUIRED": True,
     # localhost is a loopback name for local MCP clients. The port changes every launch.
     "ALLOW_LOCALHOST_LOOPBACK": True,
@@ -282,6 +286,8 @@ OAUTH2_PROVIDER = {
     "COMPLIANT_BCP_RFC9700_AUTHZ_RESPONSE_ISS": True,
     "COMPLIANT_BCP_RFC9700_TOKEN_STORAGE": True,
 }
+# Django's own list first, so people's passwords keep its default.
+PASSWORD_HASHERS = [*global_settings.PASSWORD_HASHERS, "apps.accounts.hashers.ClientSecretHasher"]
 
 # Logs to stdout, each line with the trace id GlitchTip shows for its request
 # ("-" outside one), so a log line and a trace can be matched up.
