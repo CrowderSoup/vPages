@@ -20,40 +20,51 @@ def _idp_origin() -> str:
     return f"{parts.scheme}://{host}"
 
 
-def _form_action(request=None) -> str:
+def _form_action() -> str:
     """Where a form on the parent site may send the browser.
 
-    Login and Connect both post to this site. The response then redirects to
-    Pocket ID, Google, or the MCP client. Chrome applies form-action to that
-    redirect, so the OAuth consent page adds the validated client redirect
-    target (origin for http/https, scheme-source like `cursor:` for custom
-    desktop schemes). Other parent pages stay locked to `'self'` and the IdPs.
+    Login posts to this site, then redirects to Pocket ID or Google. Chrome
+    applies form-action to that redirect, so parent pages allow `'self'` and
+    the configured IdPs.
     """
-    from apps.accounts.oauth import csp_form_action_target
-
     targets = ["'self'"]
     origin = _idp_origin()
     if origin:
         targets.append(origin)
     if google_configured():
         targets.append("https://accounts.google.com")
-    if request is not None and request.path.startswith("/o/authorize"):
-        redirect_uri = request.POST.get("redirect_uri") or request.GET.get("redirect_uri") or ""
-        extra = csp_form_action_target(redirect_uri)
-        if extra and extra not in targets:
-            targets.append(extra)
     return "form-action " + " ".join(targets)
+
+
+def _is_oauth_authorize(request) -> bool:
+    if request is None:
+        return False
+    return request.path == "/o/authorize" or request.path.startswith("/o/authorize/")
 
 
 def _parent_csp(request=None) -> str:
     scheme = urlparse(settings.PUBLIC_URL).scheme or "https"
     host = settings.PARENT_HOST
-    return (
-        "default-src 'self'; "
-        f"img-src 'self' {scheme}://*.{host}; "
-        "script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; "
-        f"base-uri 'self'; {_form_action(request)}; frame-ancestors 'none'; object-src 'none'"
-    )
+    directives = [
+        "default-src 'self'",
+        f"img-src 'self' {scheme}://*.{host}",
+        "script-src 'self'",
+        "style-src 'self'",
+        "font-src 'self'",
+        "connect-src 'self'",
+        "base-uri 'self'",
+    ]
+    # Chrome and Safari enforce form-action across the entire redirect chain of
+    # a form POST. OAuth callbacks frequently relay to a second origin (such as
+    # Google's oauth-redirect.googleusercontent.com -> gemini.google.com) that
+    # the authorization server cannot predict, causing the browser to drop the
+    # redirect and stay on /o/authorize/. form-action does not fall back to
+    # default-src, so omitting it here lets any registered client's redirect
+    # chain finish while the server still strictly validates redirect_uri.
+    if not _is_oauth_authorize(request):
+        directives.append(_form_action())
+    directives.extend(["frame-ancestors 'none'", "object-src 'none'"])
+    return "; ".join(directives)
 
 
 PROFILE_CSP = (
