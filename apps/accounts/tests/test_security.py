@@ -55,6 +55,7 @@ def test_redirect_validation_allows_hosted_https_loopback_and_desktop_clients():
         "antigravity://oauth/callback",
         "https://grok.com/connectors-oauth-exchange-code/",
         "https://chatgpt.com/connector_platform_oauth_redirect",
+        "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-example",
         "https://vscode.dev/redirect",
         LOOPBACK,
         "http://localhost:4312/callback",

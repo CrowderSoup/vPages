@@ -82,24 +82,6 @@ def redirect_uri_allowed(uri: str) -> bool:
     return False
 
 
-def csp_form_action_target(uri: str) -> str:
-    """Origin (for http/https) or scheme-source (`cursor:`) for CSP form-action."""
-    if not redirect_uri_allowed(uri):
-        return ""
-    parts = urlsplit(uri)
-    scheme = parts.scheme.lower()
-    if scheme in {"http", "https"}:
-        host = parts.hostname or ""
-        if not host:
-            return ""
-        if ":" in host:
-            host = f"[{host}]"
-        if parts.port:
-            host = f"{host}:{parts.port}"
-        return f"{scheme}://{host}"
-    return f"{scheme}:"
-
-
 class VPagesOAuthValidator(OAuth2Validator):
     def validate_redirect_uri(self, client_id, redirect_uri, request, *args, **kwargs):
         if not redirect_uri_allowed(redirect_uri):
