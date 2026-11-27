@@ -133,6 +133,21 @@ ASGI_APPLICATION = "config.asgi.application"
 DATABASES = {
     "default": env.db("DATABASE_URL", default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}"),
 }
+# DATABASE_PORT moves the connection to another port of the same server: 25061
+# is DigitalOcean's PgBouncer pool, which is named after its database and
+# takes the same login (crowder-cloud's docs/database-users.md). It's set in
+# config/deploy.yml, so moving onto the pool or off it is a commit, not a
+# change to the DATABASE_URL secret.
+if env("DATABASE_PORT", default=""):
+    DATABASES["default"]["PORT"] = env.int("DATABASE_PORT")
+# Behind the pool (transaction mode) each transaction may run on a different
+# server connection, so nothing may outlive one: no server-side cursors
+# (.iterator()), and no prepared statements, which psycopg makes of a query
+# it has run 5 times. Turning PGBOUNCER on without a pool costs nothing.
+PGBOUNCER = env.bool("PGBOUNCER", default=str(DATABASES["default"].get("PORT", "")) == "25061")
+if PGBOUNCER:
+    DATABASES["default"]["DISABLE_SERVER_SIDE_CURSORS"] = True
+    DATABASES["default"].setdefault("OPTIONS", {})["prepare_threshold"] = None
 
 AUTH_USER_MODEL = "users.User"
 AUTHENTICATION_BACKENDS = [
