@@ -58,6 +58,10 @@ env:
     TRUST_X_FORWARDED_FOR: "true"
     WEB_WORKERS: "2"
     POCKET_ID_URL: https://id.crowdersoup.com
+    # Through DigitalOcean's PgBouncer pool: DATABASE_URL's server and login on
+    # port 25061 (config/settings.py, and crowder-cloud's
+    # docs/database-users.md). Remove it to connect directly again.
+    DATABASE_PORT: "25061"
     FILE_STORE: s3
     FILE_STORE_S3_BUCKET: crowdersoup-vpages
     FILE_STORE_S3_ENDPOINT: https://sfo3.digitaloceanspaces.com
