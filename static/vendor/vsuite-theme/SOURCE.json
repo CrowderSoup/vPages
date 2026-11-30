@@ -12,13 +12,13 @@
     "fonts/literata-italic.woff2": "packages/theme/fonts/literata-italic.woff2",
     "fonts/LICENSE.md": "packages/theme/fonts/LICENSE.md"
   },
-  "commit": "abb569cec9f514f8587008b2f26ddd47f1a108ab",
+  "commit": "df5d38e4c0a6c111b1ef4499c86ae49961580a51",
   "files": {
     "tokens.css": "9a54229994aa8a33d1f5deb1865735b851cd6f86d88ce25c43243507366c42c7",
-    "frame.css": "ac07133b519083ae104bc4b804f1576b1ba33853016eb35343a813625ab8e915",
+    "frame.css": "575d40056e38b34e39c30e1657cfb0c47823b47b2e4bc28498cb1d98d8f1d44b",
     "components.css": "1bb7eb6665721115aa95880b0ce3f3f49a00cb3548359019876a50241a3ee212",
     "fonts.css": "aec7eac10979ae71a4edc819140a7218438257dc57652968c680157992e2db57",
-    "icons.svg": "1ce4f588030ced7714e110232b66492e96e4d4dfb1ee5a1441050a52edee6ee6",
+    "icons.svg": "06b52a7345156c78791b5e362442e83648c27b66aaf8b926b11b345866312313",
     "fonts/plus-jakarta-sans.woff2": "153fc85b70298beeb1d61a5f723331649e7f23bb77302a66e61cb3e2fbdb5e79",
     "fonts/plus-jakarta-sans-italic.woff2": "bb113d8f5be89636a9a31ffa0966762126546b98be171d6fa81115abb2cd5352",
     "fonts/literata.woff2": "7478e1920209e51dcc235d151d2056a0a6e3c54b4436f7030d256f231fe09b58",

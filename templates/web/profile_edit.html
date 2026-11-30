@@ -1,54 +1,104 @@
-{% extends "base.html" %}
-{% block title %}Profile · vPages{% endblock %}
-{% block body %}dash{% endblock %}
-{% block content %}
-  <header class="frame-head page-header">
-    <div>
-      <h1 class="frame-title">Profile</h1>
-      <p class="frame-kicker">This is what people see at your public address. Private projects stay off it.</p>
+{% extends "web/settings/_base.html" %}
+{% block settings_title %}Profile{% endblock %}
+{% block settings_head_actions %}
+  <a class="btn quiet settings-btn" href="{{ profile_url }}" target="_blank" rel="noopener">
+    <svg class="i sm" aria-hidden="true"><use href="#i-external"/></svg>
+    Open profile
+  </a>
+{% endblock %}
+{% block settings_content %}
+  <section class="frame-settings-section">
+    <div class="frame-settings-section-head">
+      <h2>Public profile</h2>
+      <p>This is what people see at your public address. Private projects stay off it.</p>
     </div>
-    <div class="frame-actions">
-      <a class="btn quiet" href="{{ profile_url }}" target="_blank" rel="noopener">
-        <svg class="i sm" aria-hidden="true"><use href="#i-external"/></svg>
-        Open profile
-      </a>
-    </div>
-  </header>
-
-  <section class="card panel identity">
-    <div class="identity-top">
-      {% if request.user.picture_key %}
-        <img class="avatar lg" src="{{ profile_url }}_picture?v={{ picture_version }}" alt="">
-      {% else %}
-        <div class="avatar lg letter" aria-hidden="true">{{ request.user.handle|slice:":1"|upper }}</div>
-      {% endif %}
-      <div class="identity-body">
-        <p class="muted">Name, bio, and picture for your public page.</p>
-        <div class="linkrow">
-          <code>{{ profile_url }}</code>
+    <form class="frame-settings-card" method="post" action="{{ request.path }}" enctype="multipart/form-data">
+      {% csrf_token %}
+      <div class="frame-settings-row">
+        <div class="frame-settings-row-copy profile-preview-copy">
+          {% if request.user.picture_key %}
+            <img class="avatar" src="{{ profile_url }}_picture?v={{ picture_version }}" alt="">
+          {% else %}
+            <div class="avatar letter" aria-hidden="true">{{ request.user.handle|slice:":1"|upper }}</div>
+          {% endif %}
+          <div>
+            <div class="frame-settings-row-label">{{ request.user.display_name|default:request.user.handle }}</div>
+            <p class="frame-settings-row-desc"><code class="profile-url-inline">{{ profile_url }}</code></p>
+          </div>
+        </div>
+        <div class="frame-settings-row-control">
           <button class="btn-sm quiet" type="button" data-copy="{{ profile_url }}">Copy</button>
           <a class="btn-sm quiet" href="{{ profile_url }}" target="_blank" rel="noopener">Open</a>
         </div>
       </div>
-    </div>
-    <form class="fields stack" method="post" action="{% url 'profile-edit' %}" enctype="multipart/form-data">
-      {% csrf_token %}
-      <label class="field"><span>Name</span><input name="display_name" maxlength="80" value="{{ request.user.display_name }}"></label>
-      <label class="field">
-        <span>Bio</span>
-        <textarea name="bio" maxlength="500" rows="5">{{ request.user.bio }}</textarea>
-      </label>
-      <label class="field">
-        <span>Picture</span>
-        <span class="hint">PNG, JPEG, GIF, or WebP. Up to 2 MB.</span>
-        <input name="picture" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
-      </label>
-      {% if request.user.picture_key %}
-        <label class="check"><input type="checkbox" name="remove_picture"> Remove picture</label>
-      {% endif %}
-      <div>
-        <button class="btn" type="submit">Save profile</button>
+
+      <div class="frame-settings-row">
+        <div class="frame-settings-row-copy">
+          <label class="frame-settings-row-label" for="id_display_name">Name</label>
+          <p class="frame-settings-row-desc">Shown on your public page. Leave blank to show your handle.</p>
+        </div>
+        <div class="frame-settings-row-control">
+          <input id="id_display_name" class="settings-control-input" name="display_name" maxlength="80" value="{{ request.user.display_name }}">
+        </div>
+      </div>
+
+      <div class="frame-settings-row">
+        <div class="frame-settings-row-copy">
+          <label class="frame-settings-row-label" for="id_bio">Bio</label>
+          <p class="frame-settings-row-desc">Short intro rendered on your public profile.</p>
+        </div>
+        <div class="frame-settings-row-control">
+          <textarea id="id_bio" class="settings-control-input" name="bio" maxlength="500" rows="3">{{ request.user.bio }}</textarea>
+        </div>
+      </div>
+
+      <div class="frame-settings-row">
+        <div class="frame-settings-row-copy">
+          <label class="frame-settings-row-label" for="id_picture">Picture</label>
+          <p class="frame-settings-row-desc">PNG, JPEG, GIF, or WebP. Up to 2 MB.</p>
+          {% if request.user.picture_key %}
+            <label class="check settings-check-inline"><input type="checkbox" name="remove_picture"> Remove picture</label>
+          {% endif %}
+        </div>
+        <div class="frame-settings-row-control">
+          <input id="id_picture" class="settings-file-input" name="picture" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
+        </div>
+      </div>
+
+      <div class="frame-settings-card-foot">
+        <button class="btn settings-btn" type="submit">Save profile</button>
       </div>
     </form>
+  </section>
+
+  <section class="frame-settings-section">
+    <div class="frame-settings-section-head">
+      <h2>Appearance &amp; account</h2>
+      <p>Local theme preference and sign-in identity.</p>
+    </div>
+    <div class="frame-settings-card">
+      <div class="frame-settings-row js-only">
+        <div class="frame-settings-row-copy">
+          <div class="frame-settings-row-label">Theme</div>
+          <p class="frame-settings-row-desc">Synced with the quick toggle in your sidebar account menu.</p>
+        </div>
+        <div class="frame-settings-row-control">
+          <div class="frame-theme-switch frame-theme-inline js-only" role="group" aria-label="Theme">
+            <button type="button" data-theme-choice="system" aria-pressed="true"><svg class="i sm" aria-hidden="true"><use href="#i-monitor"/></svg><span>Auto</span></button>
+            <button type="button" data-theme-choice="light" aria-pressed="false"><svg class="i sm" aria-hidden="true"><use href="#i-sun"/></svg><span>Light</span></button>
+            <button type="button" data-theme-choice="dark" aria-pressed="false"><svg class="i sm" aria-hidden="true"><use href="#i-moon"/></svg><span>Dark</span></button>
+          </div>
+        </div>
+      </div>
+      <div class="frame-settings-row">
+        <div class="frame-settings-row-copy">
+          <div class="frame-settings-row-label">Signed in as</div>
+          <p class="frame-settings-row-desc">Handle <code>{{ request.user.handle }}</code> is permanent.</p>
+        </div>
+        <div class="frame-settings-row-control">
+          <span class="frame-settings-pill frame-settings-pill-teal">@{{ request.user.handle }}</span>
+        </div>
+      </div>
+    </div>
   </section>
 {% endblock %}

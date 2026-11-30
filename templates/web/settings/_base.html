@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}{% block settings_title %}Settings{% endblock %} · vPages{% endblock %}
+{% block body %}dash settings-page{% endblock %}
+{% block content %}
+<div class="frame-settings">
+  <header class="frame-settings-head">
+    <div>
+      <h1 class="frame-settings-title">{% block settings_heading %}Settings{% endblock %}</h1>
+      <p class="frame-settings-kicker">{% block settings_kicker %}Manage your public profile, appearance, and MCP agents.{% endblock %}</p>
+    </div>
+    {% block settings_head_actions %}{% endblock %}
+  </header>
+
+  <div class="frame-settings-layout">
+    <nav class="frame-settings-rail" aria-label="Settings sections">
+      <a class="frame-settings-rail-link" href="{% url 'settings' %}"{% if settings_tab == 'profile' %} aria-current="page"{% endif %}>
+        <svg class="i sm" aria-hidden="true"><use href="#i-user"/></svg><span>Profile</span>
+      </a>
+      <a class="frame-settings-rail-link" href="{% url 'settings-mcp' %}"{% if settings_tab == 'mcp' %} aria-current="page"{% endif %}>
+        <svg class="i sm" aria-hidden="true"><use href="#i-code"/></svg><span>MCP &amp; Agents</span>
+      </a>
+      {% if is_operator %}
+      <div class="frame-settings-rail-divider" aria-hidden="true"></div>
+      <a class="frame-settings-rail-link" href="{% url 'admin-home' %}"{% if settings_tab == 'admin' %} aria-current="page"{% endif %}>
+        <svg class="i sm" aria-hidden="true"><use href="#i-shield"/></svg><span>Admin</span>
+      </a>
+      {% endif %}
+    </nav>
+
+    <div class="frame-settings-body">
+      {% block settings_content %}{% endblock %}
+    </div>
+  </div>
+</div>
+{% endblock %}

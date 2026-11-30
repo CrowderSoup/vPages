@@ -45,15 +45,9 @@ class Shell:
     @property
     def places(self) -> list[NavItem]:
         path = self.request.path
-        items = [
+        return [
             NavItem("Pages", reverse("home"), icon="globe", current=path == "/"),
-            NavItem("Profile", reverse("profile-edit"), icon="user", current=path == "/_profile"),
         ]
-        if is_operator(self.user):
-            items.append(
-                NavItem("Admin", reverse("admin-home"), icon="shield", current=path.startswith("/_admin"))
-            )
-        return items
 
     @cached_property
     def projects(self) -> list[NavItem]:

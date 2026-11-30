@@ -2,7 +2,7 @@ from urllib.parse import urlencode
 
 from django.conf import settings
 from django.contrib import messages
-from oauth2_provider.models import RefreshToken
+from oauth2_provider.models import AccessToken, RefreshToken
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import RequestDataTooBig, ValidationError
 from django.http import Http404, HttpResponse, JsonResponse
@@ -147,11 +147,12 @@ def profile_picture(request):
 @login_required
 @require_http_methods(["GET", "POST"])
 def profile_edit(request):
+    dest = "settings" if request.path.startswith("/_settings") else "profile-edit"
     if request.method == "POST":
         upload = request.FILES.get("picture")
         if upload is not None and upload.size > PICTURE_MAX_BYTES:
             messages.error(request, "That picture is over 2 MB.")
-            return redirect("profile-edit")
+            return redirect(dest)
         try:
             update_profile(
                 request.user,
@@ -164,15 +165,95 @@ def profile_edit(request):
             messages.error(request, exc.messages[0])
         else:
             messages.success(request, "Profile saved.")
-        return redirect("profile-edit")
+        return redirect(dest)
     return render(
         request,
         "web/profile_edit.html",
         {
+            "settings_tab": "profile",
             "profile_url": profile_url(request.user.handle),
             "picture_version": picture_version(request.user),
         },
     )
+
+
+def _connected_oauth_apps(user):
+    apps_by_id = {}
+    refreshes = (
+        RefreshToken.objects.filter(user=user, revoked__isnull=True)
+        .select_related("application")
+        .order_by("-updated")
+    )
+    for rt in refreshes:
+        if rt.application_id is None:
+            continue
+        entry = apps_by_id.setdefault(
+            rt.application_id,
+            {
+                "id": rt.application_id,
+                "name": rt.application.name or rt.application.client_id,
+                "created": rt.created,
+                "updated": rt.updated,
+            },
+        )
+        if rt.updated and (entry["updated"] is None or rt.updated > entry["updated"]):
+            entry["updated"] = rt.updated
+        if rt.created and (entry["created"] is None or rt.created < entry["created"]):
+            entry["created"] = rt.created
+
+    tokens = (
+        AccessToken.objects.filter(user=user, application__isnull=False)
+        .select_related("application")
+        .order_by("-updated")
+    )
+    for tok in tokens:
+        if tok.application_id in apps_by_id or tok.source_refresh_token_id:
+            continue
+        apps_by_id[tok.application_id] = {
+            "id": tok.application_id,
+            "name": tok.application.name or tok.application.client_id,
+            "created": tok.created,
+            "updated": tok.updated,
+        }
+
+    return sorted(apps_by_id.values(), key=lambda a: a["updated"] or a["created"], reverse=True)
+
+
+@parent_only
+@login_required
+@require_safe
+def settings_mcp(request):
+    oauth_apps = _connected_oauth_apps(request.user)
+    return render(
+        request,
+        "web/settings/mcp.html",
+        {
+            "settings_tab": "mcp",
+            "mcp_url": settings.MCP_RESOURCE_URL,
+            "mcp_connected": bool(oauth_apps),
+            "oauth_apps": oauth_apps,
+        },
+    )
+
+
+@parent_only
+@login_required
+@require_POST
+def revoke_oauth_app(request, app_id: int):
+    refreshes = list(
+        RefreshToken.objects.filter(
+            user=request.user, application_id=app_id, revoked__isnull=True
+        ).select_related("application")
+    )
+    app_name = refreshes[0].application.name if refreshes and refreshes[0].application else "Connected agent"
+    for rt in refreshes:
+        rt.revoke()
+    deleted_access, _ = AccessToken.objects.filter(
+        user=request.user, application_id=app_id
+    ).delete()
+    if refreshes or deleted_access:
+        messages.success(request, f"Disconnected {app_name}.")
+    return redirect("settings-mcp")
 
 
 def _queue_next(request) -> str:
@@ -201,6 +282,7 @@ def admin_home(request):
         request,
         "web/admin.html",
         {
+            "settings_tab": "admin",
             "confirmed": confirmed,
             "pending": pending,
             "query": (query or "").strip()[:80],

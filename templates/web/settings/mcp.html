@@ -1,0 +1,74 @@
+{% extends "web/settings/_base.html" %}
+{% block settings_title %}MCP &amp; Agents{% endblock %}
+{% block settings_content %}
+  <section class="frame-settings-section" id="connect">
+    <div class="frame-settings-section-head">
+      <h2>Connect an agent (MCP)</h2>
+      <p>Add vPages as a remote MCP server in any OAuth-capable client — Claude, Claude Code, Cursor, Grok, ChatGPT, VS Code, Windsurf, or your own agent.</p>
+    </div>
+    <div class="frame-settings-card">
+      <div class="frame-settings-row">
+        <div class="frame-settings-row-copy">
+          <div class="frame-settings-row-label">
+            <code class="frame-settings-code">{{ mcp_url }}</code>
+            {% if mcp_connected %}<span class="frame-settings-pill frame-settings-pill-success">Connected</span>{% endif %}
+          </div>
+          <p class="frame-settings-row-desc">
+            {% if mcp_connected %}
+              Connected agents can publish pages, read files directly, and open private pages via short-lived links.
+            {% else %}
+              Supports OAuth 2.1 + PKCE with dynamic client registration (RFC 7591).
+            {% endif %}
+          </p>
+        </div>
+        <div class="frame-settings-row-control">
+          <button class="btn-sm quiet" type="button" data-copy="{{ mcp_url }}">Copy</button>
+        </div>
+      </div>
+
+      <div class="frame-settings-row-stack">
+        <details class="mcp-steps" {% if not mcp_connected %}open{% endif %}>
+          <summary>How to connect</summary>
+          <ol>
+            <li>In your MCP client (such as <a href="https://claude.ai/customize/connectors" target="_blank" rel="noopener">Claude Connectors</a>, Cursor, Grok, Claude Code, or VS Code), add a new remote MCP server using the URL above.</li>
+            <li>Choose <strong>Sign in / OAuth</strong> with automatic dynamic registration (leave any client fields blank).</li>
+            <li>Approve access on the vPages consent screen to sign the agent in as <code>{{ request.user.handle }}</code>.</li>
+            <li>Ask your agent to publish a page, read a file from a private page, or open a private page in a browser.</li>
+          </ol>
+          <p class="hint">Supports OAuth 2.1 + PKCE with dynamic client registration (RFC 7591) for hosted clients, desktop apps, and local loopback agents.</p>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <section class="frame-settings-section">
+    <div class="frame-settings-section-head">
+      <h2>Connected clients</h2>
+      <p>OAuth and MCP agents currently authorized as <code>{{ request.user.handle }}</code>. Revoking access disconnects the agent immediately.</p>
+    </div>
+    <div class="frame-settings-card">
+      {% if oauth_apps %}
+        {% for app in oauth_apps %}
+        <div class="frame-settings-row">
+          <div class="frame-settings-row-copy">
+            <div class="frame-settings-row-label">{{ app.name }}</div>
+            <p class="frame-settings-row-desc">Connected {{ app.created|date:"M j, Y" }}{% if app.updated %} · Last active {{ app.updated|timesince }} ago{% endif %}</p>
+          </div>
+          <div class="frame-settings-row-control">
+            <form method="post" action="{% url 'revoke-oauth-app' app.id %}">
+              {% csrf_token %}
+              <button class="btn-sm danger" type="submit">Revoke</button>
+            </form>
+          </div>
+        </div>
+        {% endfor %}
+      {% else %}
+        <div class="frame-settings-row">
+          <div class="frame-settings-row-copy">
+            <p class="frame-settings-row-desc">No connected MCP clients yet.</p>
+          </div>
+        </div>
+      {% endif %}
+    </div>
+  </section>
+{% endblock %}

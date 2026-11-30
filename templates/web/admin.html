@@ -1,86 +1,100 @@
-{% extends "base.html" %}
-{% block title %}Admin · vPages{% endblock %}
-{% block body %}dash{% endblock %}
-{% block content %}
-  <header class="frame-head page-header">
-    <div>
-      <p class="label">Admin</p>
-      <h1 class="frame-title">Waitlist</h1>
-      <p class="frame-kicker">Search the list, then invite the people you trust. Signed in means that email already has an account. A collision means the username belongs to someone else, or two accounts share that email.</p>
+{% extends "web/settings/_base.html" %}
+{% block settings_title %}Admin{% endblock %}
+{% block settings_heading %}Admin{% endblock %}
+{% block settings_kicker %}Search the waitlist, invite people you trust, or revoke access.{% endblock %}
+{% block settings_content %}
+  <section class="frame-settings-section">
+    <div class="frame-settings-section-head">
+      <h2>Waitlist</h2>
+      <p>Signed in means that email already has an account. A collision means the username belongs to someone else, or two accounts share that email.</p>
     </div>
-  </header>
 
-  <section class="card panel">
-    <form class="queue" method="get" action="{% url 'admin-home' %}">
-      <label class="field">
-        <span>Username or email</span>
-        <input type="text" name="q" value="{{ query }}" maxlength="80" autocomplete="off" placeholder="Search waitlist…">
-      </label>
-      {% if status %}<input type="hidden" name="status" value="{{ status }}">{% endif %}
-      <button class="btn" type="submit">Search</button>
-    </form>
-    <nav class="filters" aria-label="Waitlist status">
-      <a class="chip pick{% if not status %} on{% endif %}" href="{% url 'admin-home' %}{% if query %}?q={{ query|urlencode }}{% endif %}"{% if not status %} aria-current="page"{% endif %}>All</a>
-      <a class="chip pick{% if status == 'confirmed' %} on{% endif %}" href="?status=confirmed{% if query %}&amp;q={{ query|urlencode }}{% endif %}"{% if status == "confirmed" %} aria-current="page"{% endif %}>Confirmed</a>
-      <a class="chip pick{% if status == 'waiting' %} on{% endif %}" href="?status=waiting{% if query %}&amp;q={{ query|urlencode }}{% endif %}"{% if status == "waiting" %} aria-current="page"{% endif %}>Waiting on confirmation</a>
-      <a class="chip pick{% if status == 'invited' %} on{% endif %}" href="?status=invited{% if query %}&amp;q={{ query|urlencode }}{% endif %}"{% if status == "invited" %} aria-current="page"{% endif %}>Invited</a>
-      <a class="chip pick{% if status == 'signed-in' %} on{% endif %}" href="?status=signed-in{% if query %}&amp;q={{ query|urlencode }}{% endif %}"{% if status == "signed-in" %} aria-current="page"{% endif %}>Signed in</a>
-      <a class="chip pick{% if status == 'collision' %} on{% endif %}" href="?status=collision{% if query %}&amp;q={{ query|urlencode }}{% endif %}"{% if status == "collision" %} aria-current="page"{% endif %}>Collision</a>
-    </nav>
+    <div class="frame-settings-card">
+      <div class="frame-settings-row-stack">
+        <form class="queue" method="get" action="{% url 'admin-home' %}">
+          <label class="field">
+            <span>Username or email</span>
+            <input type="text" name="q" value="{{ query }}" maxlength="80" autocomplete="off" placeholder="Search waitlist…">
+          </label>
+          {% if status %}<input type="hidden" name="status" value="{{ status }}">{% endif %}
+          <button class="btn settings-btn" type="submit">Search</button>
+        </form>
 
-    {% if not confirmed and not pending %}
-      <p class="empty">{% if query or status %}No one matches.{% else %}No one is waiting.{% endif %}</p>
-    {% endif %}
-    {% if confirmed %}
-      <div class="tablewrap">
-        <table>
-          <thead><tr><th>Username</th><th>Email</th><th>Sign-in</th><th>Status</th><th></th></tr></thead>
-          <tbody>
-            {% for row in confirmed %}
-              <tr>
-                <td><code>{{ row.entry.preferred_username }}</code></td>
-                <td>{{ row.entry.email }}</td>
-                <td><span class="chip plain">{{ row.entry.provider }}</span></td>
-                <td>
-                  {% if row.ambiguous %}two accounts{% endif %}
-                  {% if row.signed_in %}signed in as {{ row.user.handle }}{% endif %}
-                  {% if row.locked %}locked{% endif %}
-                  {% if row.invited %}invited{% endif %}
-                  {% if row.collision %} <span class="error">collision</span>{% endif %}
-                </td>
-                <td class="row-actions">
-                  {% if row.can_revoke %}
-                    <form method="post" action="{% url 'admin-revoke' row.entry.pk %}">
-                      {% csrf_token %}
-                      <input type="hidden" name="next" value="{{ queue_next }}">
-                      <button class="btn-sm danger" type="submit">Revoke</button>
-                    </form>
-                  {% elif row.can_invite %}
-                    <form method="post" action="{% url 'admin-invite' row.entry.pk %}">
-                      {% csrf_token %}
-                      <input type="hidden" name="next" value="{{ queue_next }}">
-                      <button class="btn-sm" type="submit">{% if row.locked %}Invite again{% else %}Invite{% endif %}</button>
-                    </form>
-                  {% endif %}
-                </td>
-              </tr>
-            {% endfor %}
-          </tbody>
-        </table>
+        <nav class="filters" aria-label="Waitlist status">
+          <a class="chip pick{% if not status %} on{% endif %}" href="{% url 'admin-home' %}{% if query %}?q={{ query|urlencode }}{% endif %}"{% if not status %} aria-current="page"{% endif %}>All</a>
+          <a class="chip pick{% if status == 'confirmed' %} on{% endif %}" href="?status=confirmed{% if query %}&amp;q={{ query|urlencode }}{% endif %}"{% if status == "confirmed" %} aria-current="page"{% endif %}>Confirmed</a>
+          <a class="chip pick{% if status == 'waiting' %} on{% endif %}" href="?status=waiting{% if query %}&amp;q={{ query|urlencode }}{% endif %}"{% if status == "waiting" %} aria-current="page"{% endif %}>Waiting on confirmation</a>
+          <a class="chip pick{% if status == 'invited' %} on{% endif %}" href="?status=invited{% if query %}&amp;q={{ query|urlencode }}{% endif %}"{% if status == "invited" %} aria-current="page"{% endif %}>Invited</a>
+          <a class="chip pick{% if status == 'signed-in' %} on{% endif %}" href="?status=signed-in{% if query %}&amp;q={{ query|urlencode }}{% endif %}"{% if status == "signed-in" %} aria-current="page"{% endif %}>Signed in</a>
+          <a class="chip pick{% if status == 'collision' %} on{% endif %}" href="?status=collision{% if query %}&amp;q={{ query|urlencode }}{% endif %}"{% if status == "collision" %} aria-current="page"{% endif %}>Collision</a>
+        </nav>
       </div>
-    {% endif %}
+
+      {% if not confirmed and not pending %}
+      <div class="frame-settings-row">
+        <div class="frame-settings-row-copy">
+          <p class="frame-settings-row-desc">{% if query or status %}No one matches.{% else %}No one is waiting.{% endif %}</p>
+        </div>
+      </div>
+      {% endif %}
+
+      {% if confirmed %}
+      <div class="frame-settings-row-stack">
+        <div class="tablewrap">
+          <table>
+            <thead><tr><th>Username</th><th>Email</th><th>Sign-in</th><th>Status</th><th></th></tr></thead>
+            <tbody>
+              {% for row in confirmed %}
+                <tr>
+                  <td><code>{{ row.entry.preferred_username }}</code></td>
+                  <td>{{ row.entry.email }}</td>
+                  <td><span class="chip plain">{{ row.entry.provider }}</span></td>
+                  <td>
+                    {% if row.ambiguous %}two accounts{% endif %}
+                    {% if row.signed_in %}signed in as {{ row.user.handle }}{% endif %}
+                    {% if row.locked %}locked{% endif %}
+                    {% if row.invited %}invited{% endif %}
+                    {% if row.collision %} <span class="error">collision</span>{% endif %}
+                  </td>
+                  <td class="row-actions">
+                    {% if row.can_revoke %}
+                      <form method="post" action="{% url 'admin-revoke' row.entry.pk %}">
+                        {% csrf_token %}
+                        <input type="hidden" name="next" value="{{ queue_next }}">
+                        <button class="btn-sm danger" type="submit">Revoke</button>
+                      </form>
+                    {% elif row.can_invite %}
+                      <form method="post" action="{% url 'admin-invite' row.entry.pk %}">
+                        {% csrf_token %}
+                        <input type="hidden" name="next" value="{{ queue_next }}">
+                        <button class="btn-sm" type="submit">{% if row.locked %}Invite again{% else %}Invite{% endif %}</button>
+                      </form>
+                    {% endif %}
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+      {% endif %}
+    </div>
   </section>
 
   {% if pending %}
-    <section class="dash-section">
-      <h2 class="label">Waiting on confirmation</h2>
-      <div class="card panel">
+  <section class="frame-settings-section">
+    <div class="frame-settings-section-head">
+      <h2>Waiting on confirmation</h2>
+    </div>
+    <div class="frame-settings-card">
+      <div class="frame-settings-row-stack">
         <ul class="chips pending-list">
           {% for entry in pending %}
             <li><span class="chip plain">{{ entry.preferred_username }} · {{ entry.email }} · {{ entry.provider }}</span></li>
           {% endfor %}
         </ul>
       </div>
-    </section>
+    </div>
+  </section>
   {% endif %}
 {% endblock %}

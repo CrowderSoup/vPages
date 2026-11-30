@@ -149,19 +149,22 @@ def test_dashboard_shows_how_to_connect_mcp_and_vsuite_shell(alice):
     client = Client()
     client.force_login(alice)
     body = client.get("/").content.decode()
-    assert "http://testserver/mcp" in body
-    assert "dynamic registration" in body
-    assert "https://claude.ai/customize/connectors" in body
-    assert "Add the MCP connector below" in body
-    assert body.index(">Projects<") < body.index('id="connect"')
-    assert "<details open>" in body
-    # vSuite frame, theme switch, app switcher, and shared-with-you list
+    assert 'href="/_settings/mcp/"' in body
+    # vSuite frame, anchored popover, theme switch, app switcher, and shared-with-you list
     assert 'class="frame-sidebar"' in body
+    assert 'class="frame-popover"' in body
     assert "vTodo" in body
     assert "vJournal" in body
     assert 'data-theme-choice="dark"' in body
     assert "Shared with you" in body
     assert "sam/finance" in body
+
+    # MCP setup and OAuth revocation live in Settings -> MCP & Agents
+    mcp_body = client.get("/_settings/mcp/").content.decode()
+    assert "http://testserver/mcp" in mcp_body
+    assert "dynamic registration" in mcp_body
+    assert "https://claude.ai/customize/connectors" in mcp_body
+    assert 'class="mcp-steps" open>' in mcp_body
 
     from oauth2_provider.models import RefreshToken, get_application_model
 
@@ -171,11 +174,18 @@ def test_dashboard_shows_how_to_connect_mcp_and_vsuite_shell(alice):
         authorization_grant_type="authorization-code",
         redirect_uris="https://claude.ai/api/mcp/auth_callback",
     )
-    RefreshToken.objects.create(user=alice, token="refresh-token", application=app)
-    connected = client.get("/").content.decode()
-    assert "An MCP client has signed in as you" in connected
-    assert "<details open>" not in connected
+    rt = RefreshToken.objects.create(user=alice, token="refresh-token", application=app)
+    connected = client.get("/_settings/mcp/").content.decode()
+    assert "Connected agents can publish pages" in connected
+    assert 'class="mcp-steps" open>' not in connected
+    assert "Claude" in connected
     assert "http://testserver/mcp" in connected
+
+    # Revoking an OAuth client disconnects it immediately
+    revoke = client.post(f"/_settings/mcp/oauth/{app.id}/revoke/")
+    assert revoke.status_code == 302
+    rt.refresh_from_db()
+    assert rt.revoked is not None
 
 
 def test_profile_editor_is_its_own_page(alice):
@@ -184,15 +194,18 @@ def test_profile_editor_is_its_own_page(alice):
     home = client.get("/").content.decode()
     assert "Your pages" in home
     assert "Save profile" not in home
-    assert 'href="/_profile"' in home
+    assert 'href="/_settings/"' in home
     assert "/_admin" not in home
-    page = client.get("/_profile")
-    assert page.status_code == 200
-    body = page.content.decode()
-    assert "Save profile" in body
-    assert 'name="bio"' in body
-    assert 'name="display_name"' in body
+    for path in ("/_settings/", "/_profile"):
+        page = client.get(path)
+        assert page.status_code == 200
+        body = page.content.decode()
+        assert 'class="frame-settings-rail"' in body
+        assert "Save profile" in body
+        assert 'name="bio"' in body
+        assert 'name="display_name"' in body
     assert client.get("/_profile", HTTP_HOST="alice.testserver").status_code == 404
+    assert client.get("/_settings/", HTTP_HOST="alice.testserver").status_code == 404
 
 
 def test_waitlist_review_is_operator_only(db):
