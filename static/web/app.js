@@ -44,13 +44,13 @@ document.querySelectorAll("[data-browse-close]").forEach((btn) => {
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
   setBrowse(false);
-  document.querySelectorAll("details.app-switcher[open], details.sheet[open]").forEach((el) => {
+  document.querySelectorAll("details.app-switcher[open], details.frame-account-menu[open], details.sheet[open]").forEach((el) => {
     el.open = false;
   });
 });
 
 document.addEventListener("click", (event) => {
-  document.querySelectorAll("details.app-switcher[open]").forEach((el) => {
+  document.querySelectorAll("details.app-switcher[open], details.frame-account-menu[open]").forEach((el) => {
     if (!el.contains(event.target)) el.open = false;
   });
 });

@@ -16,35 +16,13 @@
     </div>
   </header>
 
-  <section class="card panel identity">
-    <div class="identity-top">
-      {% if request.user.picture_key %}
-        <img class="avatar" src="{{ profile_url }}_picture?v={{ picture_version }}" alt="">
-      {% else %}
-        <div class="avatar letter" aria-hidden="true">{{ request.user.handle|slice:":1"|upper }}</div>
-      {% endif %}
-      <div class="identity-body">
-        <div class="identity-head">
-          <h2>{{ request.user.display_name|default:request.user.handle }}</h2>
-          <a class="btn-inline" href="{% url 'profile-edit' %}">Edit profile</a>
-        </div>
-        <p class="muted">Public projects, your name, and a picture. Private projects stay off it.</p>
-        <div class="linkrow">
-          <code>{{ profile_url }}</code>
-          <button class="btn-sm quiet" type="button" data-copy="{{ profile_url }}">Copy</button>
-          <a class="btn-sm quiet" href="{{ profile_url }}" target="_blank" rel="noopener">Open</a>
-        </div>
-      </div>
-    </div>
-  </section>
-
   <section class="dash-section">
     <div class="section-head">
       <h2 class="label">Projects</h2>
       {% if projects %}<span class="chip plain">{{ projects|length }}</span>{% endif %}
     </div>
     {% if not projects %}
-      <p class="empty">Nothing published yet. Add the MCP connector below, then ask an agent to publish a project.</p>
+      <p class="empty">Nothing published yet. Connect an agent in <a href="{% url 'settings-mcp' %}">Settings → MCP &amp; Agents</a>, then ask it to publish a project.</p>
     {% endif %}
     {% for row in projects %}
       <article class="card project" data-slug="{{ row.project.slug }}">
@@ -129,30 +107,4 @@
       </div>
     </section>
   {% endif %}
-
-  <section class="card panel connect" id="connect">
-    <div class="connect-head">
-      <h2>Connect an agent (MCP)</h2>
-      {% if mcp_connected %}<span class="chip">Connected</span>{% endif %}
-    </div>
-    {% if mcp_connected %}
-      <p class="muted">An MCP client has signed in as you. Connected agents can publish pages, read files directly, and open private pages via short-lived links.</p>
-    {% else %}
-      <p class="muted">Add vPages as a remote MCP server in any OAuth-capable client — Claude, Claude Code, Cursor, Grok, ChatGPT, VS Code, Windsurf, or your own agent.</p>
-    {% endif %}
-    <div class="linkrow">
-      <code>{{ mcp_url }}</code>
-      <button class="btn-sm quiet" type="button" data-copy="{{ mcp_url }}">Copy</button>
-    </div>
-    <details {% if not mcp_connected %}open{% endif %}>
-      <summary>How to connect</summary>
-      <ol>
-        <li>In your MCP client (such as <a href="https://claude.ai/customize/connectors" target="_blank" rel="noopener">Claude Connectors</a>, Cursor, Grok, Claude Code, or VS Code), add a new remote MCP server using the URL above.</li>
-        <li>Choose <strong>Sign in / OAuth</strong> with automatic dynamic registration (leave any client fields blank).</li>
-        <li>Approve access on the vPages consent screen to sign the agent in as <code>{{ request.user.handle }}</code>.</li>
-        <li>Ask your agent to publish a page, read a file from a private page, or open a private page in a browser.</li>
-      </ol>
-      <p class="hint">Supports OAuth 2.1 + PKCE with dynamic client registration (RFC 7591) for hosted clients, desktop apps, and local loopback agents.</p>
-    </details>
-  </section>
 {% endblock %}
