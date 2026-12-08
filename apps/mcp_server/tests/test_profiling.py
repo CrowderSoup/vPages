@@ -39,7 +39,19 @@ def fake_pyroscope(monkeypatch):
             for item in tags.items():
                 _tags.remove(item)
 
-    monkeypatch.setitem(sys.modules, "pyroscope", types.SimpleNamespace(tag_wrapper=tag_wrapper))
+    def add_thread_tag(key, value):
+        _tags.append((key, value))
+
+    def remove_thread_tag(key, value):
+        _tags.remove((key, value))
+
+    monkeypatch.setitem(
+        sys.modules,
+        "pyroscope",
+        types.SimpleNamespace(
+            tag_wrapper=tag_wrapper, add_thread_tag=add_thread_tag, remove_thread_tag=remove_thread_tag
+        ),
+    )
     monkeypatch.setattr(profiling, "_started", True)
     labels.clear()
     yield
@@ -159,3 +171,73 @@ def test_wall_clock_profiles_go_to_pyroscope_as_the_wall_type(monkeypatch):
     assert (query["from"], query["until"], query["sampleRate"]) == ("100", "101", "1000")
     assert request.data == b"a;b 1250"  # under a millisecond is dropped
     assert request.get_header("Authorization").startswith("Basic ")
+
+
+def test_overlapping_loop_requests_keep_the_label_until_the_last_ends(fake_pyroscope):
+    first = profiling.loop_endpoint("POST /mcp")
+    second = profiling.loop_endpoint("POST /mcp")
+    first.__enter__()
+    second.__enter__()
+    assert _tags == [("endpoint", "POST /mcp")]  # once, not twice
+    first.__exit__(None, None, None)
+    assert _tags == [("endpoint", "POST /mcp")]  # the second is still running
+    second.__exit__(None, None, None)
+    assert _tags == []
+
+
+def test_mcp_requests_are_labelled_post_mcp(fake_pyroscope):
+    """The MCP app bypasses Django, so ProfileMiddleware never sees it."""
+    import asyncio
+
+    from config.asgi import build
+
+    seen = []
+
+    async def mcp_app(scope, receive, send):
+        seen.append((scope["path"], list(_tags)))
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    async def receive():
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    async def send(message):
+        pass
+
+    app = build(mcp_app)
+    for method, path in [("POST", "/mcp"), ("GET", "/.well-known/oauth-protected-resource/mcp")]:
+        scope = {"type": "http", "method": method, "path": path, "headers": []}
+        asyncio.run(app(scope, receive, send))
+    assert seen == [
+        ("/mcp", [("endpoint", "POST /mcp")]),
+        ("/.well-known/oauth-protected-resource/mcp", []),
+    ]
+    assert _tags == []
+
+
+def test_serve_and_mcp_are_wall_clock_sampled(settings):
+    """By the labels they really get: the serve route as route_name() names
+    it, and the MCP threads' "POST /mcp"."""
+    from django.test import RequestFactory
+
+    settings.ROOT_URLCONF = "config.urls"
+    assert profiling.route_name(RequestFactory().get("/site/index.html")) == "/{path}"
+    assert {"/{path}", "POST /mcp", "/o/token/"} <= profiling.WALL_CLOCK_ENDPOINTS
+
+
+def test_one_request_per_endpoint_is_wall_clock_sampled_at_a_time(monkeypatch):
+    import threading
+
+    sent = []
+    monkeypatch.setattr(profiling, "_started", True)
+    monkeypatch.setattr(profiling, "send_wall", lambda *args: sent.append(args))
+    before = {t for t in threading.enumerate() if t.name == "wall-clock-sampler"}
+    with profiling.wall_clock("/{path}"):
+        with profiling.wall_clock("/{path}"):  # another request meanwhile
+            samplers = [t for t in threading.enumerate() if t.name == "wall-clock-sampler" and t not in before]
+            assert len(samplers) == 1
+        _blocked_on_a_lock(0.03)
+    samplers[0].join(2)
+    assert len(sent) == 1
+    with profiling.wall_clock("/{path}"):  # free again once that one ended
+        pass

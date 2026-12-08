@@ -86,6 +86,41 @@ def endpoint(name: str | None) -> Iterator[None]:
         yield
 
 
+# Requests in flight per (event loop thread, endpoint), for loop_endpoint().
+_on_loop: Counter[tuple[int, str]] = Counter()
+
+
+@contextmanager
+def loop_endpoint(name: str | None) -> Iterator[None]:
+    """Label the event loop thread with `endpoint` while at least one request
+    for it is in flight.
+
+    For an ASGI app that runs on the event loop rather than in Django
+    (the MCP app at /mcp: JSON-RPC parsing, validation, the SDK's message
+    routing). Labels are per thread and requests on the loop interleave, so
+    endpoint() would come off when the first of two overlapping requests
+    ends. This counts them instead. Anything else the loop does while one is
+    in flight (another request's ASGI plumbing) is labelled with it too; the
+    work of a view or tool runs on its own thread and keeps its own label.
+    """
+    if not _started or not name:
+        yield
+        return
+    import pyroscope
+
+    key = (threading.get_ident(), name)
+    _on_loop[key] += 1
+    if _on_loop[key] == 1:
+        pyroscope.add_thread_tag("endpoint", name)
+    try:
+        yield
+    finally:
+        _on_loop[key] -= 1
+        if not _on_loop[key]:
+            del _on_loop[key]
+            pyroscope.remove_thread_tag("endpoint", name)
+
+
 # Wall-clock sampling for a few endpoints.
 #
 # The agent samples CPU, so a request that spends its time blocked (on a row
@@ -95,8 +130,18 @@ def endpoint(name: str | None) -> Iterator[None]:
 # ends, sends what it saw as Pyroscope's "wall" profile type for this service
 # (same labels, plus `endpoint`). The agent can't do this itself: its
 # oncpu=False is process-wide and would turn every CPU profile into wall time.
-WALL_CLOCK_ENDPOINTS = frozenset({"/o/token/"})
+# While one request per endpoint is being sampled in a process, others for it
+# run unsampled, so a busy endpoint costs one sampler thread and a steady
+# trickle of uploads, not one per request.
+#
+# "/{path}" is published files (the serve view): only the view itself, the
+# body streams after it returns. "POST /mcp" is sampled on the MCP threads
+# (apps/mcp_server/threads.py): the token check and each tool call, not the
+# event loop, whose stack while waiting says nothing.
+WALL_CLOCK_ENDPOINTS = frozenset({"/o/token/", "/{path}", "POST /mcp"})
 WALL_CLOCK_INTERVAL = 0.01
+_sampling: set[str] = set()
+_sampling_lock = threading.Lock()
 
 
 @contextmanager
@@ -106,12 +151,25 @@ def wall_clock(name: str | None) -> Iterator[None]:
     if not _started or name not in WALL_CLOCK_ENDPOINTS:
         yield
         return
-    sampler = _WallSampler(threading.get_ident(), name)
-    sampler.start()
-    try:
+    with _sampling_lock:
+        if name in _sampling:
+            busy = True
+        else:
+            busy = False
+            _sampling.add(name)
+    if busy:
         yield
+        return
+    try:
+        sampler = _WallSampler(threading.get_ident(), name)
+        sampler.start()
+        try:
+            yield
+        finally:
+            sampler.done.set()
     finally:
-        sampler.done.set()
+        with _sampling_lock:
+            _sampling.discard(name)
 
 
 class _WallSampler(threading.Thread):

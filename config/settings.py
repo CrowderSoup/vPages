@@ -145,9 +145,43 @@ if env("DATABASE_PORT", default=""):
 # (.iterator()), and no prepared statements, which psycopg makes of a query
 # it has run 5 times. Turning PGBOUNCER on without a pool costs nothing.
 PGBOUNCER = env.bool("PGBOUNCER", default=str(DATABASES["default"].get("PORT", "")) == "25061")
+POSTGRES = DATABASES["default"]["ENGINE"] == "django.db.backends.postgresql"
 if PGBOUNCER:
     DATABASES["default"]["DISABLE_SERVER_SIDE_CURSORS"] = True
-    DATABASES["default"].setdefault("OPTIONS", {})["prepare_threshold"] = None
+    if POSTGRES:
+        DATABASES["default"].setdefault("OPTIONS", {})["prepare_threshold"] = None
+# A pool of connections per uvicorn worker, as vTodo and vJournal keep. Under
+# ASGI Django can't keep a connection between requests (each request runs on
+# a thread of its own), so without one every request opened a new TLS
+# connection to PgBouncer before its first query: 39% of /o/token/'s wall
+# time. CONN_HEALTH_CHECKS has psycopg_pool check a connection before handing
+# it out, so one PgBouncer or the network dropped is replaced, not an error.
+#
+# Sizing (crowder-cloud's terraform/database.tf and docs/database-users.md):
+# the cluster has 22 connections for every app, and the vpages PgBouncer pool
+# is 1 of them. Ours are PgBouncer's clients, not the cluster's, so they never
+# count against the 22; past 1 they only queue at PgBouncer for that one
+# server connection. WEB_WORKERS (2) x DB_POOL_MAX (4) = 8 client connections
+# is enough for a few requests at once without waiting on our side, and
+# min_size 1 keeps one warm per worker. Off PgBouncer (DATABASE_PORT unset)
+# these are real cluster connections, so the default drops to 2 per worker:
+# 4, out of the budget that ran out on 2026-11-27 and 2026-12-04. Timeout is
+# how long a request waits for a free one before it fails. max_idle closes
+# extras after 5 idle minutes. DB_POOL=False turns it off.
+DB_POOL = POSTGRES and env.bool("DB_POOL", default=True)
+if DB_POOL:
+    DATABASES["default"]["CONN_MAX_AGE"] = 0
+    DATABASES["default"]["CONN_HEALTH_CHECKS"] = True
+    DATABASES["default"].setdefault("OPTIONS", {})["pool"] = {
+        "min_size": env.int("DB_POOL_MIN", default=1),
+        "max_size": env.int("DB_POOL_MAX", default=4 if PGBOUNCER else 2),
+        "timeout": env.int("DB_POOL_TIMEOUT", default=10),
+        "max_idle": env.int("DB_POOL_MAX_IDLE", default=300),
+    }
+# Threads per worker for MCP token checks and tool calls
+# (apps/mcp_server/threads.py). Each holds at most one connection, so this
+# follows the pool's size.
+MCP_THREADS = env.int("MCP_THREADS", default=DATABASES["default"].get("OPTIONS", {}).get("pool", {}).get("max_size", 4))
 
 AUTH_USER_MODEL = "users.User"
 AUTHENTICATION_BACKENDS = [
