@@ -86,6 +86,68 @@ def endpoint(name: str | None) -> Iterator[None]:
         yield
 
 
+# Requests in flight per event loop thread -> {endpoint: count}, and the tag
+# currently installed on that thread, for loop_endpoint().
+_on_loop: dict[int, Counter[str]] = {}
+_loop_active: dict[int, str] = {}
+_loop_lock = threading.Lock()
+
+
+@contextmanager
+def loop_endpoint(name: str | None) -> Iterator[None]:
+    """Label the event loop thread with `endpoint` while at least one request
+    for it is in flight.
+
+    For an ASGI app that runs on the event loop rather than in Django
+    (the MCP app at /mcp: JSON-RPC parsing, validation, the SDK's message
+    routing). Labels are per thread and requests on the loop interleave, so
+    endpoint() would come off when the first of two overlapping requests
+    ends. This counts them instead, and restores a remaining active label if
+    two different endpoints overlap on the same thread. Anything else the loop
+    does while one is in flight (another request's ASGI plumbing) is labelled
+    with it too; the work of a view or tool runs on its own thread and keeps
+    its own label.
+    """
+    if not _started or not name:
+        yield
+        return
+    import pyroscope
+
+    tid = threading.get_ident()
+    with _loop_lock:
+        counts = _on_loop.setdefault(tid, Counter())
+        prev = _loop_active.get(tid)
+        counts[name] += 1
+        if prev != name:
+            try:
+                pyroscope.add_thread_tag("endpoint", name)
+            except BaseException:
+                counts[name] -= 1
+                if not counts[name]:
+                    del counts[name]
+                if not counts:
+                    del _on_loop[tid]
+                raise
+            _loop_active[tid] = name
+    try:
+        yield
+    finally:
+        with _loop_lock:
+            counts = _on_loop[tid]
+            counts[name] -= 1
+            if not counts[name]:
+                del counts[name]
+            if not counts:
+                del _on_loop[tid]
+                active = _loop_active.pop(tid, None)
+                if active is not None:
+                    pyroscope.remove_thread_tag("endpoint", active)
+            elif _loop_active.get(tid) == name and name not in counts:
+                fallback = next(iter(counts))
+                pyroscope.add_thread_tag("endpoint", fallback)
+                _loop_active[tid] = fallback
+
+
 # Wall-clock sampling for a few endpoints.
 #
 # The agent samples CPU, so a request that spends its time blocked (on a row
@@ -95,8 +157,18 @@ def endpoint(name: str | None) -> Iterator[None]:
 # ends, sends what it saw as Pyroscope's "wall" profile type for this service
 # (same labels, plus `endpoint`). The agent can't do this itself: its
 # oncpu=False is process-wide and would turn every CPU profile into wall time.
-WALL_CLOCK_ENDPOINTS = frozenset({"/o/token/"})
+# While one request per endpoint is being sampled in a process, others for it
+# run unsampled, so a busy endpoint costs one sampler thread and a steady
+# trickle of uploads, not one per request.
+#
+# "/{path}" is published files (the serve view): only the view itself, the
+# body streams after it returns. "POST /mcp" is sampled on the MCP threads
+# (apps/mcp_server/threads.py): the token check and each tool call, not the
+# event loop, whose stack while waiting says nothing.
+WALL_CLOCK_ENDPOINTS = frozenset({"/o/token/", "/{path}", "POST /mcp"})
 WALL_CLOCK_INTERVAL = 0.01
+_sampling: set[str] = set()
+_sampling_lock = threading.Lock()
 
 
 @contextmanager
@@ -106,8 +178,22 @@ def wall_clock(name: str | None) -> Iterator[None]:
     if not _started or name not in WALL_CLOCK_ENDPOINTS:
         yield
         return
+    with _sampling_lock:
+        if name in _sampling:
+            busy = True
+        else:
+            busy = False
+            _sampling.add(name)
+    if busy:
+        yield
+        return
     sampler = _WallSampler(threading.get_ident(), name)
-    sampler.start()
+    try:
+        sampler.start()
+    except BaseException:
+        with _sampling_lock:
+            _sampling.discard(name)
+        raise
     try:
         yield
     finally:
@@ -125,16 +211,22 @@ class _WallSampler(threading.Thread):
 
     def run(self) -> None:
         start = last = time.time()
-        while not self.done.wait(WALL_CLOCK_INTERVAL):
-            now = time.time()
-            frame = sys._current_frames().get(self.target)
-            if frame is not None:
-                self.stacks[fold(frame)] += now - last
-            last = now
         try:
-            send_wall(self.endpoint, self.stacks, start, time.time())
-        except Exception:
-            log.warning("wall-clock profile not sent", exc_info=True)
+            while not self.done.wait(WALL_CLOCK_INTERVAL):
+                now = time.time()
+                frame = sys._current_frames().get(self.target)
+                if frame is not None:
+                    self.stacks[fold(frame)] += now - last
+                last = now
+            try:
+                send_wall(self.endpoint, self.stacks, start, time.time())
+            except Exception:
+                log.warning("wall-clock profile not sent", exc_info=True)
+        finally:
+            # Keep the slot held through send_wall() so a slow or unreachable
+            # Pyroscope cannot pile up upload threads for the same endpoint.
+            with _sampling_lock:
+                _sampling.discard(self.endpoint)
 
 
 def fold(frame) -> str:
@@ -147,12 +239,21 @@ def fold(frame) -> str:
     return ";".join(reversed(names))
 
 
+_WALL_LABEL_DELIMITERS = str.maketrans("", "", "{},=")
+
+
+def _wall_label_value(value: str) -> str:
+    """Strip characters that delimit Pyroscope's /ingest?name=app{k=v,...}
+    tag block (`{`, `}`, `,`, `=`), such as `/{path}`."""
+    return value.translate(_WALL_LABEL_DELIMITERS)
+
+
 def send_wall(name: str, stacks: Counter[str], start: float, end: float) -> None:
     lines = [f"{stack} {round(seconds * 1000)}" for stack, seconds in stacks.items()]
     lines = [line for line in lines if not line.endswith(" 0")]
     if not lines:
         return
-    labels = ",".join(f"{k}={v}" for k, v in sorted({**_tags, "endpoint": name}.items()))
+    labels = ",".join(f"{k}={_wall_label_value(v)}" for k, v in sorted({**_tags, "endpoint": name}.items()))
     query = urllib.parse.urlencode(
         {
             "name": f"{SERVICE}.wall{{{labels}}}",

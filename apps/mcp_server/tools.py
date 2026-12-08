@@ -10,7 +10,6 @@ import builtins
 from functools import wraps
 
 import sentry_sdk
-from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
@@ -26,6 +25,7 @@ from apps.pages import services
 from observability import profiling
 
 from .auth import SCOPE, DjangoTokenVerifier
+from .threads import to_async
 
 INSTRUCTIONS = """\
 vPages publishes and serves static sites for the signed-in person. Their \
@@ -111,7 +111,7 @@ def tool(annotations: ToolAnnotations, name: str | None = None):
             # so the tool's SQL and S3 calls nest under it in the trace.
             with sentry_sdk.start_span(op="mcp.tool", name=fn.__name__):
                 try:
-                    return await sync_to_async(_call, thread_sensitive=True)(fn, args, kwargs)
+                    return await to_async(_call)(fn, args, kwargs)
                 except ToolError:
                     raise
                 except Exception:
@@ -132,8 +132,9 @@ def tool(annotations: ToolAnnotations, name: str | None = None):
 def _call(fn, args, kwargs):
     close_old_connections()
     try:
-        # Profile samples labelled with the tool (observability/profiling.py).
-        with profiling.endpoint(f"tool {fn.__name__}"):
+        # Profile samples labelled with the tool (observability/profiling.py),
+        # and wall-clock samples of the tool's thread under POST /mcp.
+        with profiling.endpoint(f"tool {fn.__name__}"), profiling.wall_clock("POST /mcp"):
             return _run(fn, args, kwargs)
     finally:
         close_old_connections()

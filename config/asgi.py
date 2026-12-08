@@ -18,6 +18,7 @@ django_app = get_asgi_application()
 from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
 
 from apps.mcp_server.tools import server  # noqa: E402
+from observability import profiling  # noqa: E402
 
 MCP_PATHS = ("/mcp", "/mcp/")
 MCP_PREFIXES = ("/.well-known/oauth-protected-resource",)
@@ -107,6 +108,20 @@ async def _guard_mcp(scope, receive, send, app) -> None:
     await app(scope, _replay(body, receive), send)
 
 
+MCP_METHODS = frozenset({"POST", "GET", "DELETE"})
+
+
+def mcp_endpoint(scope) -> str | None:
+    """`POST /mcp`, the profile label for a request to the MCP endpoint
+    (None for its metadata or unexpected HTTP methods)."""
+    if scope.get("path") not in MCP_PATHS:
+        return None
+    method = scope.get("method", "")
+    if method not in MCP_METHODS:
+        return None
+    return f"{method} /mcp"
+
+
 def make_mcp_app():
     return server.streamable_http_app(
         streamable_http_path="/mcp",
@@ -126,7 +141,10 @@ def build(mcp_app):
             await _healthz(send)
             return
         if scope["type"] == "http" and _is_mcp(path):
-            await _guard_mcp(scope, receive, send, mcp_app)
+            # The MCP app bypasses Django, so ProfileMiddleware never labels
+            # it: label the loop's samples as GlitchTip names the request.
+            with profiling.loop_endpoint(mcp_endpoint(scope)):
+                await _guard_mcp(scope, receive, send, mcp_app)
             return
         await _serve_django(scope, receive, send)
 

@@ -7,7 +7,6 @@ gated before a byte is returned.
 
 from __future__ import annotations
 
-import functools
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -161,7 +160,10 @@ class S3FileStore(FileStore):
         from botocore.config import Config
 
         self.bucket = bucket
-        self.client = boto3.client(
+        # Use a fresh Session rather than boto3.client()'s shared default
+        # session, which is not thread-safe to initialize from concurrent
+        # worker threads at cold start.
+        self.client = boto3.session.Session().client(
             "s3",
             endpoint_url=client_kwargs.get("endpoint_url"),
             region_name=client_kwargs.get("region_name"),
@@ -185,8 +187,11 @@ class S3FileStore(FileStore):
         self.client.delete_object(Bucket=self.bucket, Key=key)
 
 
-@functools.cache
-def get_store() -> FileStore:
+_store_lock = threading.Lock()
+_store: FileStore | None = None
+
+
+def _build_store() -> FileStore:
     if settings.FILE_STORE == "s3":
         conf = settings.FILE_STORE_S3
         if not conf["bucket"]:
@@ -195,3 +200,13 @@ def get_store() -> FileStore:
     if settings.FILE_STORE == "local":
         return LocalFileStore(settings.FILE_STORE_DIR)
     raise RuntimeError(f"unknown FILE_STORE {settings.FILE_STORE!r}")
+
+
+def get_store() -> FileStore:
+    global _store
+    if _store is not None:
+        return _store
+    with _store_lock:
+        if _store is None:
+            _store = _build_store()
+        return _store
