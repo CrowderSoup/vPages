@@ -71,7 +71,8 @@ def test_private_files_are_not_stored_or_framed_from_another_site(alice):
     assert page.status_code == 200
     assert page["Referrer-Policy"] == "no-referrer"
     assert page["Cross-Origin-Resource-Policy"] == "same-origin"
-    assert "no-store" in page["Cache-Control"]
+    # Shared caches must not keep it, and the browser revalidates every view.
+    assert page["Cache-Control"] == "private, no-cache"
 
 
 def test_parent_routes_do_not_run_on_a_user_host(alice):

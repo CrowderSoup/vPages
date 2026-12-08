@@ -5,7 +5,9 @@ from django.contrib import messages
 from oauth2_provider.models import AccessToken, RefreshToken
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import RequestDataTooBig, ValidationError
-from django.http import Http404, HttpResponse, JsonResponse
+from django.core.handlers.asgi import ASGIRequest
+from django.db.models import Prefetch
+from django.http import Http404, HttpResponse, HttpResponseNotModified, JsonResponse, StreamingHttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.shortcuts import redirect, render
 from django.urls import reverse
@@ -22,7 +24,7 @@ from apps.pages.access import (
     safe_next,
     set_viewer_cookie,
 )
-from apps.pages.models import Project
+from apps.pages.models import Project, ProjectFile
 from apps.pages.names import is_label
 from apps.accounts.operators import is_operator
 from apps.accounts.redirects import safe_redirect
@@ -553,18 +555,23 @@ def serve(request, path):
     slug, relative, ended_slash = _split(path)
     if slug is None:
         raise Http404()
+    # Only the rows this URL could resolve to, not every file in the project.
+    candidates = [relative, f"{relative}/index.html"] if relative else ["index.html"]
+    files = Prefetch("files", queryset=ProjectFile.objects.filter(path__in=candidates))
     try:
-        project = Project.objects.prefetch_related("files", "grants").get(owner__handle=handle, slug=slug)
+        project = Project.objects.prefetch_related(files).get(owner__handle=handle, slug=slug)
     except Project.DoesNotExist:
         location = services.former_location(handle, slug, relative, ended_slash)
         if location is None:
             raise Http404() from None
         return redirect(location)
 
-    file_path, redirect_to = _locate(project, slug, relative, ended_slash)
+    stored, redirect_to = _locate(project, slug, relative, ended_slash)
     if redirect_to:
         return redirect(redirect_to)
-    if project.visibility == Project.PRIVATE:
+    private = project.visibility == Project.PRIVATE
+    if private:
+        # The access check runs before anything about the file, a 304 included.
         viewer = read_viewer_cookie(request, handle, slug)
         # The parent session is a different origin. Ignore request.user here
         # even if a confused client sends that cookie along.
@@ -572,24 +579,55 @@ def serve(request, path):
             return redirect(parent_view_url(handle, slug, f"/{slug}/{relative}" if relative else f"/{slug}/"))
         if not can_view(viewer, project):
             raise Http404()
-    stored = project.files.get(path=file_path)
-    body = get_store().get(stored.storage_key)
-    response = HttpResponse(body, content_type=stored.content_type)
+
+    etag = f'"{stored.sha256}"' if stored.sha256 else None
+    if etag and _etag_matches(request.headers.get("If-None-Match", ""), etag):
+        # Nothing read from the store: the browser already has these bytes.
+        return _file_headers(HttpResponseNotModified(), stored, private, etag)
+    if request.method == "HEAD":
+        response = HttpResponse(content_type=stored.content_type)
+    else:
+        body = get_store().open(stored.storage_key)
+        # Under ASGI a sync iterator is read whole before the first byte goes out.
+        response = StreamingHttpResponse(
+            body.as_async() if isinstance(request, ASGIRequest) else body,
+            content_type=stored.content_type,
+        )
+    response["Content-Length"] = str(stored.size)
+    response = _file_headers(response, stored, private, etag)
+    if stored.content_type == "application/octet-stream":
+        response["Content-Disposition"] = "attachment"
+    return response
+
+
+def _file_headers(response, stored, private: bool, etag: str | None):
+    if etag:
+        response["ETag"] = etag
     response["X-Content-Type-Options"] = "nosniff"
     response["Referrer-Policy"] = "same-origin"
     # No default-src here: these are the user's pages and their scripts have to run.
     # base-uri and frame-ancestors still stop a page from retargeting itself or being framed.
     response["Content-Security-Policy"] = "base-uri 'none'; object-src 'none'; frame-ancestors 'none'"
-    if project.visibility == Project.PRIVATE:
-        response["Cache-Control"] = "private, no-store"
+    if private:
+        # The browser may keep a copy but asks every time, so the viewer cookie is
+        # checked on each view. Shared caches never store it.
+        response["Cache-Control"] = "private, no-cache"
         response["Referrer-Policy"] = "no-referrer"
         response["Cross-Origin-Resource-Policy"] = "same-origin"
     else:
         response["Cache-Control"] = "public, max-age=60"
         response["Vary"] = "Host"
-    if stored.content_type == "application/octet-stream":
-        response["Content-Disposition"] = "attachment"
     return response
+
+
+def _etag_matches(header: str, etag: str) -> bool:
+    """If-None-Match uses the weak comparison: W/"x" matches "x"."""
+    if not header:
+        return False
+    if header.strip() == "*":
+        return True
+    bare = etag.removeprefix("W/")
+    return any(tag.strip().removeprefix("W/") == bare for tag in header.split(","))
 
 
 def _split(raw: str) -> tuple[str | None, str, bool]:
@@ -605,19 +643,20 @@ def _split(raw: str) -> tuple[str | None, str, bool]:
     return slug, "/".join(rest), ended
 
 
-def _locate(project, slug: str, relative: str, ended_slash: bool) -> tuple[str | None, str | None]:
-    files = {item.path for item in project.files.all()}
+def _locate(project, slug: str, relative: str, ended_slash: bool) -> tuple[ProjectFile | None, str | None]:
+    """The file to serve, or where to redirect. Reads the prefetched files only."""
+    files = {item.path: item for item in project.files.all()}
     if not relative:
         if not ended_slash:
             return None, f"/{slug}/"
         if "index.html" not in files:
             raise Http404()
-        return "index.html", None
+        return files["index.html"], None
     if relative in files and not ended_slash:
-        return relative, None
+        return files[relative], None
     index = f"{relative}/index.html"
     if index in files:
         if not ended_slash:
             return None, f"/{slug}/{relative}/"
-        return index, None
+        return files[index], None
     raise Http404()

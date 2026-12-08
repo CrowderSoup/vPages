@@ -8,9 +8,71 @@ gated before a byte is returned.
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
+from asgiref.sync import sync_to_async
 from django.conf import settings
+
+CHUNK_SIZE = 64 * 1024
+
+
+class StoredBody:
+    """An open stored file, read one chunk at a time.
+
+    A response streams it and Django calls close() when the response is done,
+    or when the client went away. close() is safe to call more than once and
+    before the first chunk.
+    """
+
+    def __init__(self, chunks: Iterator[bytes], close: Callable[[], None] | None = None):
+        self._chunks = chunks
+        self._close = close
+        self.closed = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self) -> bytes:
+        if self.closed:
+            raise StopIteration
+        return next(self._chunks)
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        if self._close is not None:
+            self._close()
+
+    def as_async(self) -> AsyncStoredBody:
+        return AsyncStoredBody(self)
+
+
+class AsyncStoredBody:
+    """The same body for the ASGI handler, which buffers a sync iterator whole.
+
+    Each read runs in a worker thread, so a slow S3 read never blocks the loop.
+    """
+
+    def __init__(self, body: StoredBody):
+        self._body = body
+        self._read = sync_to_async(self._next, thread_sensitive=False)
+
+    def _next(self) -> bytes | None:
+        return next(self._body, None)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> bytes:
+        chunk = await self._read()
+        if chunk is None:
+            raise StopAsyncIteration
+        return chunk
+
+    def close(self) -> None:
+        self._body.close()
 
 
 class FileStore:
@@ -19,6 +81,10 @@ class FileStore:
 
     def get(self, key: str) -> bytes:
         raise NotImplementedError
+
+    def open(self, key: str) -> StoredBody:
+        """The bytes for key, as chunks, without holding the whole file in memory."""
+        return StoredBody(iter([self.get(key)]))
 
     def delete(self, key: str) -> None:
         raise NotImplementedError
@@ -43,6 +109,10 @@ class LocalFileStore(FileStore):
 
     def get(self, key: str) -> bytes:
         return self._path(key).read_bytes()
+
+    def open(self, key: str) -> StoredBody:
+        handle = self._path(key).open("rb")
+        return StoredBody(iter(lambda: handle.read(CHUNK_SIZE), b""), handle.close)
 
     def delete(self, key: str) -> None:
         path = self._path(key)
@@ -71,6 +141,10 @@ class S3FileStore(FileStore):
 
     def get(self, key: str) -> bytes:
         return self.client.get_object(Bucket=self.bucket, Key=key)["Body"].read()
+
+    def open(self, key: str) -> StoredBody:
+        body = self.client.get_object(Bucket=self.bucket, Key=key)["Body"]
+        return StoredBody(body.iter_chunks(CHUNK_SIZE), body.close)
 
     def delete(self, key: str) -> None:
         self.client.delete_object(Bucket=self.bucket, Key=key)

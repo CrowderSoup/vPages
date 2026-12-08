@@ -1,4 +1,5 @@
 import hashlib
+import json
 from urllib.parse import urlparse
 
 import pytest
@@ -201,10 +202,10 @@ def test_create_view_link_opens_private_page_without_logging_in(alice, connect):
 
     page = browser.get("/finance/", HTTP_HOST="alice.testserver")
     assert page.status_code == 200
-    assert b"Personal Finance" in page.content
+    assert b"Personal Finance" in page.getvalue()
     data = browser.get("/finance/data.json", HTTP_HOST="alice.testserver")
     assert data.status_code == 200
-    assert data.json() == {"balance": 4200}
+    assert json.loads(data.getvalue()) == {"balance": 4200}
 
     # Sibling private projects on the same subdomain stay gated.
     sibling = browser.get("/other-secret/", HTTP_HOST="alice.testserver")
@@ -301,7 +302,7 @@ def test_shared_private_projects_are_listed_readable_and_openable_by_recipient(a
     assert accepted.status_code == 302
     page = browser.get("/finance/", HTTP_HOST="alice.testserver")
     assert page.status_code == 200
-    assert b"Budget" in page.content
+    assert b"Budget" in page.getvalue()
 
     # Stranger cannot list, read, or mint a view link.
     assert sam_mcp.call("list")["shared"] == []

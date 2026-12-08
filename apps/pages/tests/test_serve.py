@@ -31,11 +31,11 @@ def test_public_site_is_served_on_the_user_host_and_redirects_to_a_slash(alice):
     assert bare["Location"] == "/hello/"
     page = client.get("/hello/", HTTP_HOST="alice.testserver")
     assert page.status_code == 200
-    assert b"<h1>Hi</h1>" in page.content
+    assert b"<h1>Hi</h1>" in page.getvalue()
     assert page["X-Content-Type-Options"] == "nosniff"
     css = client.get("/hello/app.css", HTTP_HOST="alice.testserver")
     assert css["Content-Type"].startswith("text/css")
-    assert b"body{}" in css.content
+    assert b"body{}" in css.getvalue()
 
 
 def test_a_former_slug_redirects_and_does_not_serve_the_file(alice):
@@ -54,7 +54,7 @@ def test_a_former_slug_redirects_and_does_not_serve_the_file(alice):
     assert css["Location"] == "/notes/app.css"
     page = client.get(slashed["Location"], HTTP_HOST="alice.testserver")
     assert page.status_code == 200
-    assert b"<h1>Hi</h1>" in page.content
+    assert b"<h1>Hi</h1>" in page.getvalue()
     assert Client().get("/hello/").status_code == 404
 
 
@@ -97,8 +97,8 @@ def test_owner_can_enter_through_the_parent_and_gets_a_path_scoped_cookie(alice)
     assert cookie["httponly"]
     page = client.get("/hello/", HTTP_HOST="alice.testserver")
     assert page.status_code == 200
-    assert b"<h1>Hi</h1>" in page.content
-    assert "no-store" in page["Cache-Control"]
+    assert b"<h1>Hi</h1>" in page.getvalue()
+    assert page["Cache-Control"] == "private, no-cache"
 
 
 def test_a_listed_person_can_view_and_a_stranger_cannot(alice, avery):
