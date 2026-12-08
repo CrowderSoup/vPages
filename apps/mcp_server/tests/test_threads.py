@@ -63,3 +63,77 @@ def test_a_slow_tool_call_does_not_hold_up_the_others(alice, monkeypatch):
     assert fast.status_code == 200 and "result" in fast.json()
     assert slow.status_code == 200 and "result" in slow.json()
     assert threads["list_projects"].startswith("mcp") and threads["list_projects"] != threads["create_upload"]
+
+
+def test_mcp_worker_threads_close_db_connections_on_success_and_error(monkeypatch):
+    """Both auth._verify and tools._call must return pooled connections before
+    and after running, even when the lookup or tool raises."""
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from apps.mcp_server import auth
+
+    events = []
+    monkeypatch.setattr(auth, "close_old_connections", lambda: events.append("auth_close"))
+    monkeypatch.setattr(auth, "_lookup", lambda token: events.append("lookup") or None)
+    auth._verify("tok")
+    assert events == ["auth_close", "lookup", "auth_close"]
+
+    events.clear()
+
+    def failing_lookup(token):
+        events.append("lookup_err")
+        raise RuntimeError("db boom")
+
+    monkeypatch.setattr(auth, "_lookup", failing_lookup)
+    with pytest.raises(RuntimeError):
+        auth._verify("tok")
+    assert events == ["auth_close", "lookup_err", "auth_close"]
+
+    events.clear()
+    monkeypatch.setattr(tools, "close_old_connections", lambda: events.append("tool_close"))
+    monkeypatch.setattr(tools, "_run", lambda fn, args, kwargs: events.append("run") or {"ok": True})
+    assert tools._call(lambda: None, (), {}) == {"ok": True}
+    assert events == ["tool_close", "run", "tool_close"]
+
+    for exc_cls in (ToolError, RuntimeError):
+        events.clear()
+
+        def failing_run(fn, args, kwargs, err=exc_cls):
+            events.append("run_err")
+            raise err("nope")
+
+        monkeypatch.setattr(tools, "_run", failing_run)
+        with pytest.raises(exc_cls):
+            tools._call(lambda: None, (), {})
+        assert events == ["tool_close", "run_err", "tool_close"]
+
+
+def test_get_store_initializes_once_under_concurrent_cold_start(monkeypatch):
+    from apps.pages import storage
+
+    built = []
+    barrier = threading.Barrier(4)
+
+    def build():
+        store = object()
+        built.append(store)
+        return store
+
+    monkeypatch.setattr(storage, "_store", None)
+    monkeypatch.setattr(storage, "_build_store", build)
+
+    results = []
+
+    def worker():
+        barrier.wait(5)
+        results.append(storage.get_store())
+
+    workers = [threading.Thread(target=worker) for _ in range(4)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join(5)
+
+    assert len(built) == 1
+    assert len(results) == 4
+    assert all(r is built[0] for r in results)

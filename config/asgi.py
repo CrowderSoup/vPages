@@ -108,12 +108,18 @@ async def _guard_mcp(scope, receive, send, app) -> None:
     await app(scope, _replay(body, receive), send)
 
 
+MCP_METHODS = frozenset({"POST", "GET", "DELETE"})
+
+
 def mcp_endpoint(scope) -> str | None:
     """`POST /mcp`, the profile label for a request to the MCP endpoint
-    (None for its metadata)."""
+    (None for its metadata or unexpected HTTP methods)."""
     if scope.get("path") not in MCP_PATHS:
         return None
-    return f"{scope.get('method', 'GET')} /mcp"
+    method = scope.get("method", "")
+    if method not in MCP_METHODS:
+        return None
+    return f"{method} /mcp"
 
 
 def make_mcp_app():
