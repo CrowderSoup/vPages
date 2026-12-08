@@ -6,6 +6,7 @@ from oauth2_provider.models import AccessToken, RefreshToken
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import RequestDataTooBig, ValidationError
 from django.core.handlers.asgi import ASGIRequest
+from django.db import connections
 from django.db.models import Prefetch
 from django.http import Http404, HttpResponse, HttpResponseNotModified, JsonResponse, StreamingHttpResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -583,24 +584,53 @@ def serve(request, path):
     etag = f'"{stored.sha256}"' if stored.sha256 else None
     if etag and _etag_matches(request.headers.get("If-None-Match", ""), etag):
         # Nothing read from the store: the browser already has these bytes.
-        return _file_headers(HttpResponseNotModified(), stored, private, etag)
+        return _file_headers(HttpResponseNotModified(), private, etag)
     if request.method == "HEAD":
         response = HttpResponse(content_type=stored.content_type)
     else:
+        # Release any DB connection before S3 I/O and before returning a
+        # streaming response: under ASGI, Django otherwise holds it until
+        # response.close() runs after the last chunk is sent to the client.
+        _release_db_connections()
         body = get_store().open(stored.storage_key)
         # Under ASGI a sync iterator is read whole before the first byte goes out.
-        response = StreamingHttpResponse(
+        response = _BodyStreamingResponse(
             body.as_async() if isinstance(request, ASGIRequest) else body,
             content_type=stored.content_type,
         )
     response["Content-Length"] = str(stored.size)
-    response = _file_headers(response, stored, private, etag)
+    response = _file_headers(response, private, etag)
     if stored.content_type == "application/octet-stream":
         response["Content-Disposition"] = "attachment"
     return response
 
 
-def _file_headers(response, stored, private: bool, etag: str | None):
+class _BodyStreamingResponse(StreamingHttpResponse):
+    """StreamingHttpResponse that closes its body when ASGI exits send_response
+    early (a send error or CancelledError skips Django's response.close(), but
+    send_response still acloses aiter(response))."""
+
+    def __init__(self, body, *args, **kwargs):
+        self._body = body
+        super().__init__(body, *args, **kwargs)
+
+    async def __aiter__(self):
+        try:
+            async for part in super().__aiter__():
+                yield part
+        finally:
+            self._body.close()
+
+
+def _release_db_connections() -> None:
+    """Close initialized DB connections outside atomic blocks so test
+    transactions stay intact while production requests return pooled slots."""
+    for conn in connections.all(initialized_only=True):
+        if not conn.in_atomic_block:
+            conn.close()
+
+
+def _file_headers(response, private: bool, etag: str | None):
     if etag:
         response["ETag"] = etag
     response["X-Content-Type-Options"] = "nosniff"

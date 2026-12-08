@@ -83,6 +83,7 @@ def test_a_matching_if_none_match_gets_a_304_without_reading_the_store(alice, no
     assert response["Cache-Control"] == "public, max-age=60"
     assert response["Vary"] == "Host"
     assert "Content-Type" not in response
+    assert "Content-Length" not in response
 
 
 def test_a_stale_etag_gets_the_new_bytes(alice):
@@ -113,12 +114,22 @@ def test_private_pages_check_access_before_any_304(alice, no_store_reads):
     assert anonymous["Location"].startswith("http://testserver/auth/view/")
     assert "ETag" not in anonymous
 
+    anonymous_star = Client().get("/hello/", HTTP_HOST=HOST, HTTP_IF_NONE_MATCH="*")
+    assert anonymous_star.status_code == 302
+    assert "ETag" not in anonymous_star
+
+    anonymous_head = Client().head("/hello/", HTTP_HOST=HOST)
+    assert anonymous_head.status_code == 302
+    assert "ETag" not in anonymous_head
+
     stranger = User.objects.create_user("sam", email="sam@example.com", handle="sam")
     client = Client()
     _viewer(client, stranger)
     refused = client.get("/hello/", HTTP_HOST=HOST, HTTP_IF_NONE_MATCH=etag)
     assert refused.status_code == 404
     assert "ETag" not in refused
+    assert client.get("/hello/", HTTP_HOST=HOST, HTTP_IF_NONE_MATCH="*").status_code == 404
+    assert client.head("/hello/", HTTP_HOST=HOST).status_code == 404
 
     client = Client()
     _viewer(client, alice)
@@ -127,6 +138,7 @@ def test_private_pages_check_access_before_any_304(alice, no_store_reads):
     assert allowed["ETag"] == etag
     assert allowed["Cache-Control"] == "private, no-cache"
     assert allowed["Referrer-Policy"] == "no-referrer"
+    assert "Content-Length" not in allowed
 
 
 def test_private_pages_are_never_stored_by_a_shared_cache(alice):
@@ -244,6 +256,7 @@ def test_asgi_streams_with_an_async_iterator_and_handles_head():
     assert head.headers["content-length"] == str(len(BIG))
     assert cached.status_code == 304
     assert cached.content == b""
+    assert "content-length" not in cached.headers
 
 
 class _FakeS3Body:
@@ -352,3 +365,150 @@ def test_asgi_closes_db_connection_when_django_exits_abnormally(monkeypatch):
     asyncio.run(run())
     assert worker_threads
     assert closed_on == worker_threads
+
+
+@pytest.mark.django_db(transaction=True)
+def test_serve_releases_db_connection_before_opening_the_store(monkeypatch):
+    """Streaming a file must not hold a DB connection across S3 I/O or slow
+    client reads."""
+    from django.db import connection
+
+    alice = User.objects.create_user("alice", email="alice@example.com", handle="alice")
+    _publish(alice)
+    store = get_store()
+    real_open = store.open
+    real_close = connection.close
+    events = []
+
+    def spy_close():
+        events.append("db_close")
+        return real_close()
+
+    def spy_open(key):
+        events.append("store_open")
+        return real_open(key)
+
+    monkeypatch.setattr(connection, "close", spy_close)
+    monkeypatch.setattr(store, "open", spy_open)
+    response = Client().get("/hello/big.txt", HTTP_HOST=HOST)
+    assert response.status_code == 200
+    assert response.getvalue() == BIG.encode()
+    assert events.index("db_close") < events.index("store_open")
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("failure", ["send_error", "disconnect"])
+def test_asgi_closes_stored_body_on_send_error_or_disconnect(monkeypatch, failure):
+    """An abnormal exit in send_response skips Django's response.close(), and
+    http.disconnect aborts mid-stream. Both must still close the stored body."""
+    from config.asgi import build, make_mcp_app
+
+    alice = User.objects.create_user("alice", email="alice@example.com", handle="alice")
+    _publish(alice)
+    store = get_store()
+    real_open = store.open
+    opened = []
+
+    def spy(key):
+        body = real_open(key)
+        opened.append(body)
+        return body
+
+    monkeypatch.setattr(store, "open", spy)
+
+    async def go():
+        app = build(make_mcp_app())
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/hello/big.txt",
+            "raw_path": b"/hello/big.txt",
+            "query_string": b"",
+            "headers": [(b"host", HOST.encode())],
+        }
+        sent_body_chunks = 0
+        disconnect = asyncio.Event()
+        first_receive = True
+
+        async def receive():
+            nonlocal first_receive
+            if first_receive:
+                first_receive = False
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            nonlocal sent_body_chunks
+            if message["type"] == "http.response.body":
+                sent_body_chunks += 1
+                if sent_body_chunks == 1:
+                    if failure == "send_error":
+                        raise ConnectionResetError("client gone")
+                    disconnect.set()
+                    await asyncio.sleep(0.05)
+
+        if failure == "send_error":
+            with pytest.raises(ConnectionResetError):
+                await app(scope, receive, send)
+        else:
+            await app(scope, receive, send)
+
+    asyncio.run(go())
+    assert opened and opened[0].closed
+
+
+def test_close_during_an_in_flight_read_waits_for_the_read_to_finish():
+    """Calling close() from another thread while a chunk read is blocked must
+    not race with the underlying stream, and must close once the read ends."""
+    from apps.pages.storage import StoredBody
+
+    in_read = threading.Event()
+    release = threading.Event()
+    events = []
+
+    def chunks():
+        in_read.set()
+        events.append("read_start")
+        assert release.wait(5)
+        events.append("read_end")
+        yield b"chunk-1"
+        yield b"chunk-2"
+
+    body = StoredBody(chunks(), lambda: events.append("close"))
+    reader = threading.Thread(target=lambda: list(body))
+    reader.start()
+    assert in_read.wait(5)
+
+    # Close while next() is blocked inside chunks(); must defer, not race.
+    body.close()
+    assert not body.closed
+    assert "close" not in events
+
+    release.set()
+    reader.join(5)
+    assert body.closed
+    assert events == ["read_start", "read_end", "close"]
+
+
+def test_stored_body_closes_on_exhaustion_and_on_read_error():
+    from apps.pages.storage import StoredBody
+
+    closed = []
+    body = StoredBody(iter([b"a", b"b"]), lambda: closed.append("done"))
+    assert list(body) == [b"a", b"b"]
+    assert body.closed and closed == ["done"]
+
+    def failing():
+        yield b"a"
+        raise OSError("s3 reset")
+
+    closed_err = []
+    err_body = StoredBody(failing(), lambda: closed_err.append("err"))
+    assert next(err_body) == b"a"
+    with pytest.raises(OSError):
+        next(err_body)
+    assert err_body.closed and closed_err == ["err"]

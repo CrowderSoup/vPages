@@ -79,6 +79,11 @@ class SecurityHeadersMiddleware:
 
     def __call__(self, request):
         response = self.get_response(request)
+        if response.status_code == 304:
+            # CommonMiddleware stamps Content-Length: 0 onto empty responses;
+            # RFC 9110 §8.6 forbids a 304 Content-Length that disagrees with
+            # the 200 representation.
+            response.headers.pop("Content-Length", None)
         response.setdefault("X-Content-Type-Options", "nosniff")
         response.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
         content_type = response.get("Content-Type", "")

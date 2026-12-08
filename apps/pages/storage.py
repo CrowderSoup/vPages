@@ -8,6 +8,7 @@ gated before a byte is returned.
 from __future__ import annotations
 
 import functools
+import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -20,30 +21,64 @@ CHUNK_SIZE = 64 * 1024
 class StoredBody:
     """An open stored file, read one chunk at a time.
 
-    A response streams it and Django calls close() when the response is done,
-    or when the client went away. close() is safe to call more than once and
-    before the first chunk.
+    A response streams it and closes it when the body runs out, errors, or the
+    client goes away. close() is safe to call more than once, before the first
+    chunk, or from another thread while a read is in flight: if a read is
+    active, the reading thread closes the underlying stream as soon as that
+    read returns so urllib3 / BufferedReader never sees read() and close() at
+    once.
     """
 
     def __init__(self, chunks: Iterator[bytes], close: Callable[[], None] | None = None):
         self._chunks = chunks
         self._close = close
+        self._lock = threading.Lock()
+        self._reading = False
+        self._close_pending = False
         self.closed = False
 
     def __iter__(self):
         return self
 
     def __next__(self) -> bytes:
-        if self.closed:
+        with self._lock:
+            if self.closed or self._close_pending:
+                raise StopIteration
+            self._reading = True
+        try:
+            chunk = next(self._chunks)
+        except BaseException:
+            with self._lock:
+                self._reading = False
+                self._close_pending = True
+            self._finish_close()
+            raise
+        with self._lock:
+            self._reading = False
+            close_now = self._close_pending
+        if close_now:
+            self._finish_close()
             raise StopIteration
-        return next(self._chunks)
+        return chunk
 
     def close(self) -> None:
-        if self.closed:
-            return
-        self.closed = True
-        if self._close is not None:
-            self._close()
+        with self._lock:
+            if self.closed:
+                return
+            self._close_pending = True
+            if self._reading:
+                return
+        self._finish_close()
+
+    def _finish_close(self) -> None:
+        with self._lock:
+            if self.closed:
+                return
+            close = self._close
+            self._close = None
+            self.closed = True
+        if close is not None:
+            close()
 
     def as_async(self) -> AsyncStoredBody:
         return AsyncStoredBody(self)
