@@ -8,7 +8,9 @@ else, including the OAuth server at /o, goes to Django. Run with:
 
 import os
 
+from asgiref.sync import SyncToAsync, ThreadSensitiveContext
 from django.core.asgi import get_asgi_application
+from django.db import connections
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
 django_app = get_asgi_application()
@@ -126,9 +128,25 @@ def build(mcp_app):
         if scope["type"] == "http" and _is_mcp(path):
             await _guard_mcp(scope, receive, send, mcp_app)
             return
-        await django_app(scope, receive, send)
+        await _serve_django(scope, receive, send)
 
     return application
+
+
+async def _serve_django(scope, receive, send):
+    """Run Django's ASGI handler inside an outer ThreadSensitiveContext so
+    abnormal exits (CancelledError, client disconnects or errors in
+    send_response that bypass Django's response.close() / request_finished)
+    still return any pooled DB connection on the request's worker thread
+    before ThreadSensitiveContext shuts that thread down."""
+    async with ThreadSensitiveContext() as ctx:
+        try:
+            await django_app(scope, receive, send)
+        except BaseException:
+            executor = SyncToAsync.context_to_thread_executor.get(ctx)
+            if executor is not None:
+                executor.submit(connections.close_all)
+            raise
 
 
 async def _healthz(send):
