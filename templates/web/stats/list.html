@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% load ui %}
+{% block title %}{% if kind == "pages" %}All pages{% else %}All referrers{% endif %} · {{ back_label }} · vPages{% endblock %}
+{% block body %}dash stats-page{% endblock %}
+{% block content %}
+  <a class="crumb" href="{{ back_url }}"><svg class="i sm" aria-hidden="true"><use href="#i-chevron"/></svg>{{ back_label }}</a>
+  <header class="frame-head page-header">
+    <div>
+      <h1 class="frame-title">{% if kind == "pages" %}All pages{% else %}All referrers{% endif %}</h1>
+      <p class="frame-kicker">{% if project %}<span class="stats-url">{{ url|cut:"https://"|cut:"http://" }}</span>{% else %}Every project on <span class="stats-url">{{ site_host }}</span>.{% endif %}</p>
+    </div>
+    <div class="frame-actions">
+      <nav class="range" aria-label="Range">
+        {% for item in ranges %}<a href="{{ item.url }}"{% if item.current %} aria-current="true"{% endif %}>{{ item.label }}</a>{% endfor %}
+      </nav>
+    </div>
+  </header>
+
+  <div class="stack stats">
+    <form class="list-tools" method="get" role="search">
+      {% if range.key != "30d" %}<input type="hidden" name="range" value="{{ range.key }}">{% endif %}
+      {% if sort != "views" and kind == "pages" or sort != "visits" and kind == "referrers" %}<input type="hidden" name="sort" value="{{ sort }}">{% endif %}
+      <label class="searchbox compact">
+        <span class="visually-hidden">Filter</span>
+        <input type="search" name="q" value="{{ q }}" placeholder="Filter" autocomplete="off" spellcheck="false" data-autosubmit>
+      </label>
+      <p class="hint" role="status">
+        {% if q %}{{ matching|num }} of {{ total_rows|num }} {% if kind == "pages" %}page{{ total_rows|pluralize }}{% else %}referrer{{ total_rows|pluralize }}{% endif %} match{% if matching == 1 %}es{% endif %}
+        {% else %}{{ total_rows|num }} {% if kind == "pages" %}page{{ total_rows|pluralize }}{% else %}referrer{{ total_rows|pluralize }}{% endif %} with a visit in the last {{ range.days }} days{% endif %}
+      </p>
+    </form>
+
+    <section class="card full-list">
+      <div class="tablewrap">
+        <table>
+          <thead>
+            <tr>
+              <th class="rank">#</th>
+              <th>{% if kind == "pages" %}Page{% else %}Referrer{% endif %}</th>
+              <th class="num"><a class="sort" href="{{ sort_views }}"{% if sort == "views" %} aria-current="true"{% endif %}>Views</a></th>
+              <th class="num"><a class="sort" href="{{ sort_visits }}"{% if sort == "visits" %} aria-current="true"{% endif %}>Visits</a></th>
+              <th class="share-col">Share</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for row in rows %}
+              <tr>
+                <td class="rank">{{ row.rank }}</td>
+                <td class="what">
+                  {% if kind == "pages" %}
+                    <a href="{{ row.href }}" target="_blank" rel="noopener" title="Open"><code>{% if not project %}<span class="proj">{{ row.slug }}</span>{% endif %}{{ row.path }}</code></a>
+                  {% elif row.host %}{{ row.host }}{% else %}<span class="direct">Direct or unknown</span>{% endif %}
+                </td>
+                <td class="num{% if sort == 'views' %} on{% endif %}">{{ row.views|num }}</td>
+                <td class="num{% if sort == 'visits' %} on{% endif %}">{{ row.visits|num }}</td>
+                <td class="share-col"><span class="share-cell"><span class="share-bar{% if kind == 'referrers' %} refs{% endif %}">{{ row.bar }}</span><span class="pct">{% if sort == "views" %}{{ row.views|pct_of:total }}{% else %}{{ row.visits|pct_of:total }}{% endif %}</span></span></td>
+              </tr>
+            {% empty %}
+              <tr><td colspan="5" class="none-row">{% if q %}Nothing matches “{{ q }}”.{% else %}No visits in the last {{ range.days }} days.{% endif %}</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% if matching > rows|length %}
+        <div class="list-foot"><span class="hint">Showing {{ rows|length|num }} of {{ matching|num }}</span><a class="btn-sm quiet" href="{{ more_url }}">Show {{ more }} more</a></div>
+      {% elif rows|length > 50 %}
+        <div class="list-foot"><span class="hint">All {{ rows|length|num }} shown</span></div>
+      {% endif %}
+    </section>
+    {% include "web/stats/_about.html" %}
+  </div>
+{% endblock %}

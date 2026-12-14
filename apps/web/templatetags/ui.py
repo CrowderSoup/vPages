@@ -48,4 +48,4 @@ def pct_of(value, total):
         share = int(value) / int(total) * 100
     except (TypeError, ValueError, ZeroDivisionError):
         return "0%"
-    return f"{share:.1f}%" if share < 1 else f"{share:.0f}%"
+    return f"{share:.1f}%" if share < 0.95 else f"{share:.0f}%"

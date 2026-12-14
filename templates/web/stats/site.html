@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% load ui %}
+{% block title %}Stats · vPages{% endblock %}
+{% block body %}dash stats-page{% endblock %}
+{% block content %}
+  <header class="frame-head page-header">
+    <div>
+      <h1 class="frame-title">Stats</h1>
+      <p class="frame-kicker">Every project on <span class="stats-url">{{ site_host }}</span>, public and private.</p>
+    </div>
+    <div class="frame-actions">{% include "web/stats/_range.html" %}</div>
+  </header>
+
+  <div class="stack stats">
+    {% include "web/stats/_tiles.html" %}
+    {% with empty_text="Share a link to one of your pages and views will show up here as soon as someone opens it." %}
+      {% include "web/stats/_chart.html" %}
+    {% endwith %}
+
+    <section class="dash-section stats-projects">
+      <div class="section-head"><h2 class="label">Projects</h2><span class="chip plain">{{ rows|length }}</span></div>
+      {% if rows %}
+        <div class="card proj-rows">
+          <div class="row-link cols" aria-hidden="true">
+            <span class="badge-space"></span><span class="label">Project</span><span class="label">Last {{ range.days }} days</span>
+            <span class="label n">Views</span><span class="label n">Visits</span><span class="label d">Change</span><span class="end-space"></span>
+          </div>
+          {% for row in rows %}
+            <a class="row-link" href="{% url 'project-stats' row.project.slug %}{% if range.key != '30d' %}?range={{ range.key }}{% endif %}">
+              <span class="badge{% if row.project.visibility == 'private' %} folder{% endif %}"><svg class="i sm" aria-hidden="true"><use href="#i-{% if row.project.visibility == 'private' %}lock{% else %}globe{% endif %}"/></svg></span>
+              <span class="text">
+                <span class="title">{{ row.project.title|default:row.project.slug }}</span>
+                <span class="meta">{{ row.project.slug }}{% if row.shared_with %} · shared with {{ row.shared_with }}{% endif %}</span>
+              </span>
+              {% if row.views %}
+                {{ row.spark }}
+                <span class="n">{{ row.views|num }}</span>
+                <span class="n visits">{{ row.visits|num }}</span>
+                <span class="d">{% delta row.change row.views %}</span>
+              {% else %}
+                <span class="none">No visits in the last {{ range.days }} days</span>
+              {% endif %}
+              <span class="end"><svg class="i sm" aria-hidden="true"><use href="#i-chevron"/></svg></span>
+            </a>
+          {% endfor %}
+        </div>
+      {% else %}
+        <p class="empty">Nothing published yet.</p>
+      {% endif %}
+    </section>
+
+    {% if found.totals.views %}
+      <div class="split">
+        {% include "web/stats/_ranked.html" with title="Top pages" unit="Views" rows=pages count=page_count more_url=pages_url more_label="All pages" site=True %}
+        {% include "web/stats/_ranked.html" with title="Where visits came from" unit="Visits" rows=referrers count=referrer_count refs=True more_url=referrers_url more_label="All referrers" %}
+      </div>
+    {% endif %}
+    {% include "web/stats/_about.html" %}
+  </div>
+{% endblock %}

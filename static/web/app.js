@@ -262,3 +262,18 @@ document.querySelectorAll("svg.chart[data-days]").forEach((svg) => {
   });
   svg.addEventListener("pointerleave", clear);
 });
+
+/* --- Stats list filter: submit as you type ---------------------------------- */
+
+document.querySelectorAll("input[data-autosubmit]").forEach((input) => {
+  let timer = null;
+  input.addEventListener("input", () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => input.form.requestSubmit(), 350);
+  });
+  // Back in the box after the page reloads, with the cursor at the end.
+  if (input.value && document.activeElement === document.body && new URLSearchParams(location.search).has("q")) {
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  }
+});
