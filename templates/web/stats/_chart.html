@@ -1,0 +1,20 @@
+<section class="card chart-card">
+  <div class="chart-head">
+    <h2 class="label">Per day · UTC</h2>
+    <div class="legend"><span><i></i>Views</span><span><i class="v"></i>Visits</span></div>
+  </div>
+  {% if found.totals.views %}
+    <div class="chart-body">
+      <div class="y-axis" aria-hidden="true">{% for t in y_ticks %}<span>{{ t }}</span>{% endfor %}</div>
+      <div class="plot">
+        {{ chart }}
+        <div class="tip" hidden></div>
+      </div>
+      <div class="x-axis{% if range.days <= 7 %} slots{% endif %}" aria-hidden="true">{% for label in x_labels %}<span>{{ label }}</span>{% endfor %}</div>
+    </div>
+  {% else %}
+    <div class="empty-chart">
+      <p><b>No visits yet</b>{{ empty_text }}</p>
+    </div>
+  {% endif %}
+</section>

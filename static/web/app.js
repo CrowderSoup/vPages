@@ -215,3 +215,50 @@ document.querySelectorAll("[data-copy]").forEach((button) => {
     }, 1600);
   });
 });
+
+/* --- Stats chart tooltip -------------------------------------------------- */
+/* The SVG is drawn on the server; data-days is "date,views,visits;…". */
+
+document.querySelectorAll("svg.chart[data-days]").forEach((svg) => {
+  const plot = svg.parentElement;
+  const tip = plot.querySelector(".tip");
+  if (!tip) return;
+  const today = svg.dataset.today;
+  const days = svg.dataset.days.split(";").map((row) => {
+    const [date, views, visits] = row.split(",");
+    return { date, views: Number(views), visits: Number(visits) };
+  });
+  const fmt = new Intl.NumberFormat();
+  const label = (iso) =>
+    iso === today
+      ? "Today, so far"
+      : new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" }).format(new Date(`${iso}T00:00:00Z`));
+  const plural = (n, word) => `${fmt.format(n)} ${word}${n === 1 ? "" : "s"}`;
+  let hot = null;
+  const clear = () => {
+    tip.hidden = true;
+    if (hot) hot.classList.remove("hot");
+    hot = null;
+  };
+  svg.addEventListener("pointermove", (event) => {
+    const box = svg.getBoundingClientRect();
+    const i = Math.min(days.length - 1, Math.max(0, Math.floor(((event.clientX - box.left) / box.width) * days.length)));
+    const day = days[i];
+    if (hot) hot.classList.remove("hot");
+    hot = svg.querySelector(`.col[data-i="${i}"]`);
+    if (hot) hot.classList.add("hot");
+    tip.replaceChildren();
+    const when = document.createElement("div");
+    when.textContent = label(day.date);
+    const what = document.createElement("div");
+    what.textContent = `${plural(day.views, "view")} · ${plural(day.visits, "visit")}`;
+    tip.append(when, what);
+    tip.hidden = false;
+    const x = ((i + 0.5) / days.length) * box.width;
+    const half = tip.offsetWidth / 2;
+    tip.style.left = `${Math.min(Math.max(x, half), box.width - half)}px`;
+    const peak = hot ? hot.getBoundingClientRect().top - box.top : box.height;
+    tip.style.top = `${Math.max(peak, 0)}px`;
+  });
+  svg.addEventListener("pointerleave", clear);
+});

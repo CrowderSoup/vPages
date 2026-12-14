@@ -30,7 +30,9 @@ from apps.pages.names import is_label
 from apps.accounts.operators import is_operator
 from apps.accounts.redirects import safe_redirect
 from apps.pages.storage import get_store
+from apps.stats import charts as stats_charts
 from apps.stats import counting as stats
+from apps.stats import queries as stats_queries
 from apps.users.models import User
 from apps.users.profile import (
     PICTURE_MAX_BYTES,
@@ -58,13 +60,19 @@ def home(request):
 
 def _dashboard(request):
     projects = []
+    month = stats_queries.parse_range("30d")
+    stats_queries.catch_up(month.today)
+    numbers = {row["project"].id: row for row in stats_queries.projects(request.user, month)}
     for project in Project.objects.filter(owner=request.user).prefetch_related("files", "grants", "aliases"):
+        found = numbers.get(project.id)
         projects.append(
             {
                 "project": project,
                 "url": services.project_url(request.user.handle, project.slug),
                 "bytes": sum(f.size for f in project.files.all()),
                 "allowlist": [g.email for g in project.grants.all()],
+                "stats": found,
+                "spark": stats_charts.spark(found["daily"]) if found and found["views"] else None,
             }
         )
     shared_projects = services.list_shared_projects(request.user)

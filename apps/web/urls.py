@@ -1,6 +1,6 @@
 from django.urls import path
 
-from . import views
+from . import stats_views, views
 
 urlpatterns = [
     path("", views.home, name="home"),
@@ -24,4 +24,5 @@ urlpatterns = [
     path("projects/<slug:slug>/share/", views.share, name="project-share"),
     path("projects/<slug:slug>/unshare/", views.unshare, name="project-unshare"),
     path("projects/<slug:slug>/delete/", views.delete_project, name="project-delete"),
+    path("projects/<slug:slug>/stats/", stats_views.project_stats, name="project-stats"),
 ]

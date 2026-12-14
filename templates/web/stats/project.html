@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% load ui %}
+{% block title %}{{ project.title|default:project.slug }} · Stats · vPages{% endblock %}
+{% block body %}dash stats-page{% endblock %}
+{% block content %}
+  <a class="crumb" href="{% url 'home' %}"><svg class="i sm" aria-hidden="true"><use href="#i-chevron"/></svg>Your pages</a>
+  <header class="frame-head page-header">
+    <div>
+      <h1 class="frame-title">{{ project.title|default:project.slug }}</h1>
+      <p class="frame-kicker"><span class="stats-url">{{ url|cut:"https://"|cut:"http://" }}</span></p>
+    </div>
+    <div class="frame-actions">
+      {% include "web/stats/_range.html" %}
+      <a class="btn quiet" href="{{ url }}" target="_blank" rel="noopener"><svg class="i sm" aria-hidden="true"><use href="#i-external"/></svg>Open</a>
+    </div>
+  </header>
+
+  <div class="stack stats">
+    {% if project.visibility == "private" %}
+      <div class="notice">
+        <svg class="i sm" aria-hidden="true"><use href="#i-lock"/></svg>
+        <p><b>Private project.</b> These visits are from you{% if shared_with %} and the {{ shared_with }} {{ shared_with|pluralize:"person,people" }} it's shared with{% endif %}, so expect small numbers. Most will show as direct: the sign-in step hides where a visit came from.</p>
+      </div>
+    {% endif %}
+    {% include "web/stats/_tiles.html" %}
+    {% with empty_text="Share the link and views will show up here as soon as someone opens it." %}
+      {% include "web/stats/_chart.html" %}
+    {% endwith %}
+    {% if found.totals.views %}
+      <div class="split">
+        {% include "web/stats/_ranked.html" with title="Top pages" unit="Views" rows=pages count=page_count more_url=pages_url more_label="All pages" %}
+        {% include "web/stats/_ranked.html" with title="Where visits came from" unit="Visits" rows=referrers count=referrer_count refs=True more_url=referrers_url more_label="All referrers" %}
+      </div>
+    {% endif %}
+    {% include "web/stats/_about.html" %}
+  </div>
+{% endblock %}

@@ -1,0 +1,23 @@
+{% load ui %}
+<div class="tiles">
+  <div class="card tile">
+    <p class="label">Views</p>
+    <div class="big">{{ found.totals.views|num }}</div>
+    <div class="sub">{% delta found.change found.totals.views %} vs. prior {{ range.days }} days</div>
+  </div>
+  <div class="card tile">
+    <p class="label">Visits</p>
+    <div class="big">{{ found.totals.visits|num }}</div>
+    <div class="sub">{% delta found.visits_change found.totals.visits %} vs. prior {{ range.days }} days</div>
+  </div>
+  <div class="card tile">
+    <p class="label">Busiest day</p>
+    {% if found.busiest %}
+      <div class="big small-big">{% if found.busiest.date == range.today %}Today{% else %}{{ found.busiest.date|date:"D, M j" }}{% endif %}</div>
+      <div class="sub">{{ found.busiest.views|num }} view{{ found.busiest.views|pluralize }} · {% if busiest_project %}mostly {{ busiest_project }}{% else %}{{ found.busiest.visits|num }} visit{{ found.busiest.visits|pluralize }}{% endif %}</div>
+    {% else %}
+      <div class="big small-big">–</div>
+      <div class="sub">No views yet</div>
+    {% endif %}
+  </div>
+</div>

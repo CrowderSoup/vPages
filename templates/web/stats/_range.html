@@ -1,0 +1,3 @@
+<nav class="range" aria-label="Range">
+  {% for item in ranges %}<a href="?range={{ item.key }}"{% if item.current %} aria-current="true"{% endif %}>{{ item.label }}</a>{% endfor %}
+</nav>

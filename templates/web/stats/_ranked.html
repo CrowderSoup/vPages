@@ -1,0 +1,21 @@
+{% load ui %}
+<section class="card">
+  <div class="ranked-head"><h2 class="label">{{ title }}</h2><span class="label">{{ unit }}</span></div>
+  <ul class="ranked{% if refs %} refs{% endif %}">
+    {% for row in rows %}
+      <li{% if refs and not row.host %} class="muted-row"{% endif %}>
+        {{ row.bar }}
+        {% if refs %}
+          <span class="what">{% if row.host %}<span class="fav" aria-hidden="true">{{ row.host|first|upper }}</span><span>{{ row.host }}</span>{% else %}<span>Direct or unknown</span>{% endif %}</span>
+          <span class="n">{{ row.visits|num }}</span>
+        {% else %}
+          <span class="what"><code>{% if site %}<span class="proj">{{ row.slug }}</span>{% endif %}{{ row.path }}</code></span>
+          <span class="n">{{ row.views|num }}</span>
+        {% endif %}
+      </li>
+    {% empty %}
+      <li class="none-row">Nothing yet.</li>
+    {% endfor %}
+  </ul>
+  {% if more_url and count > rows|length %}<p class="ranked-more"><a href="{{ more_url }}">{{ more_label }} ({{ count|num }})</a></p>{% endif %}
+</section>

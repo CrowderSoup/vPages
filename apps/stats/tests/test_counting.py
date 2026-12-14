@@ -329,3 +329,10 @@ def test_a_late_hit_adds_to_a_folded_day_instead_of_replacing_it(alice):
     assert (total.views, total.visits) == (3, 3)
     assert DayPage.objects.get(project=hello, day=d).views == 3
     assert DayReferrer.objects.get(project=hello, day=d).views == 3
+
+
+@pytest.mark.parametrize("peak, top", [(0, 4), (3, 4), (5, 6), (9, 10), (11, 20), (23, 40), (67, 80), (101, 200), (672, 800), (1500, 2000)])
+def test_chart_tops_are_round_and_halve_cleanly(peak, top):
+    from apps.stats.charts import nice_top
+
+    assert nice_top(peak) == top

@@ -312,6 +312,7 @@ def stats(
             "busiest_day": _day(found["busiest"]),
             "top_pages": [{"path": p["path"], "views": p["views"], "visits": p["visits"]} for p in top_pages],
             "top_referrers": [{"host": h["host"] or None, "visits": h["visits"], "views": h["views"]} for h in top_refs],
+            "stats_url": f"{settings.PUBLIC_URL}/projects/{owned.slug}/stats/",
         }
     else:
         found = stats_queries.summary(user, None, r)
