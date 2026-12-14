@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>All pages · vPages (mockup)</title>
+  <link rel="icon" href="static/web/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/fonts.css">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/tokens.css">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/components.css">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/frame.css">
+  <link rel="stylesheet" href="static/web/app.css">
+  <link rel="stylesheet" href="mock.css">
+  <script src="static/web/scheme.js"></script>
+</head>
+<body class="dash">
+  <div class="app frame">
+    <nav class="frame-sidebar" id="sidebar" aria-label="vPages"></nav>
+    <div class="frame-scrim" data-browse-close></div>
+    <main class="main frame-main" id="main">
+      <a class="crumb" id="crumb" href="site.html"><svg class="i sm" aria-hidden="true"><use href="#i-chevron"/></svg><span></span></a>
+      <header class="frame-head page-header">
+        <div>
+          <h1 class="frame-title" id="title"></h1>
+          <p class="frame-kicker" id="kicker"></p>
+        </div>
+        <div class="frame-actions">
+          <div class="range" role="group" aria-label="Range">
+            <button type="button" data-days="7" aria-pressed="false">7 days</button>
+            <button type="button" data-days="30" aria-pressed="true">30 days</button>
+            <button type="button" data-days="90" aria-pressed="false">90 days</button>
+          </div>
+        </div>
+      </header>
+
+      <div class="stack">
+        <div class="list-tools">
+          <label class="searchbox compact">
+            <span class="visually-hidden">Filter</span>
+            <input type="search" id="q" placeholder="Filter" autocomplete="off">
+          </label>
+          <p class="hint" id="count" role="status"></p>
+        </div>
+        <section class="card full-list">
+          <div class="tablewrap">
+            <table>
+              <thead>
+                <tr>
+                  <th class="rank">#</th>
+                  <th id="what-head"></th>
+                  <th class="num"><button type="button" class="sort" data-sort="views">Views</button></th>
+                  <th class="num"><button type="button" class="sort" data-sort="visits">Visits</button></th>
+                  <th class="share-col">Share</th>
+                </tr>
+              </thead>
+              <tbody id="rows"></tbody>
+            </table>
+          </div>
+          <div class="list-foot" id="foot"></div>
+        </section>
+      </div>
+    </main>
+    <nav class="bottombar" aria-label="vPages"></nav>
+  </div>
+
+  <script src="mock.js"></script>
+  <script>
+    const { P, fmt, window_, sum, frame } = mock;
+    frame("stats");
+    const qs = new URLSearchParams(location.search);
+    const kind = qs.get("kind") === "referrers" ? "referrers" : "pages";
+    const slug = qs.get("p");                 // a project, or the whole site
+    const PAGE = 50;
+    let days = 30, sort = kind === "pages" ? "views" : "visits", shown = PAGE, filter = "";
+
+    // crumb, title
+    const scopeName = slug ? P[slug].title : "Stats";
+    document.querySelector("#crumb span").textContent = scopeName;
+    document.getElementById("crumb").href = slug ? `stats.html?p=${slug}` : "site.html";
+    document.getElementById("title").textContent = kind === "pages" ? "All pages" : "All referrers";
+    document.getElementById("kicker").innerHTML = slug
+      ? `<span class="stats-url">aaron.vpages.site/${slug}/</span>`
+      : "Every project on <span class=\"stats-url\">aaron.vpages.site</span>.";
+    document.getElementById("what-head").textContent = kind === "pages" ? "Page" : "Referrer";
+    document.title = `${document.getElementById("title").textContent} · ${scopeName} · vPages (mockup)`;
+
+    // A long tail behind the top few, so the list is worth paging through.
+    function rng(seed) { return () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646; }
+    const words = ["silverton", "leadville", "ouray", "gear", "shoes", "nutrition", "training", "taper", "pacing", "crew", "maps", "weather", "sleep", "blisters", "poles", "vest", "headlamp", "altitude", "heat", "snow", "creek", "pass", "ridge", "camp", "log"];
+    const hosts = ["reddit.com", "duckduckgo.com", "bing.com", "lobste.rs", "feedly.com", "t.co", "facebook.com", "linkedin.com", "kagi.com", "irunfar.com", "trailrunnermag.com", "ecosia.org", "news.google.com", "inoreader.com", "github.com", "fosstodon.org", "hachyderm.io", "threads.net", "substack.com", "discord.com"];
+    function rowsFor(s, w) {
+      const p = P[s], v = sum(w.cur, "views"), u = sum(w.cur, "visits"), r = rng(s.length * 97 + days);
+      if (!v) return [];
+      if (kind === "pages") {
+        const out = p.pages.map(([path, share]) => ({ project: s, what: path, views: Math.round(v * share), visits: Math.round(u * share * (0.8 + r() * 0.3)) }));
+        const tail = s === "trail-notes" ? 90 : s === "year-in-review" ? 6 : 0;
+        for (let i = 0; i < tail; i++) {
+          const n = Math.max(1, Math.round(Math.min(80, v * 0.035) * Math.pow(0.95, i) * (0.6 + r() * 0.6)));
+          out.push({ project: s, what: `/${2019 + (i % 7)}/${words[i % words.length]}${i >= words.length ? "-" + Math.floor(i / words.length + 1) : ""}.html`, views: n, visits: Math.max(1, Math.round(n * (0.5 + r() * 0.3))) });
+        }
+        return out;
+      }
+      const out = p.refs.map(([host, share]) => ({ what: host, visits: Math.round(u * share), views: Math.round(u * share * (1.6 + r())) }));
+      if (s === "trail-notes") hosts.forEach((h, i) => { const n = Math.max(1, Math.round(40 * Math.pow(0.82, i))); out.push({ what: h, visits: n, views: Math.round(n * (1.3 + r())) }); });
+      return out;
+    }
+
+    function data() {
+      const scope = slug ? [slug] : Object.keys(P);
+      let all = [];
+      for (const s of scope) all = all.concat(rowsFor(s, window_(s, days)));
+      if (kind === "referrers") {         // same host from several projects: one row
+        const m = new Map();
+        for (const r of all) { const k = r.what || ""; const t = m.get(k) || { what: r.what, views: 0, visits: 0 }; t.views += r.views; t.visits += r.visits; m.set(k, t); }
+        all = [...m.values()];
+      }
+      return all.sort((a, b) => b[sort] - a[sort] || b.views - a.views);
+    }
+
+    function render() {
+      const all = data(), total = all.reduce((a, r) => a + r[sort], 0);
+      const hit = all.map((r, i) => ({ ...r, rank: i + 1 })).filter((r) => !filter || `${r.project || ""}${r.what || "direct"}`.toLowerCase().includes(filter));
+      const page = hit.slice(0, shown), max = Math.max(1, ...all.map((r) => r[sort]));
+      document.getElementById("rows").innerHTML = page.map((r) => {
+        const what = kind === "pages"
+          ? `<code>${slug ? "" : `<span class="proj">${r.project}</span>`}${r.what}</code>`
+          : r.what ? `<span>${r.what}</span>` : `<span class="direct">Direct or unknown</span>`;
+        const href = kind === "pages" ? `https://aaron.vpages.site/${r.project}${r.what}` : null;
+        return `<tr>
+          <td class="rank">${r.rank}</td>
+          <td class="what">${href ? `<a href="${href}" target="_blank" rel="noopener" title="Open">${what}</a>` : what}</td>
+          <td class="num${sort === "views" ? " on" : ""}">${fmt(r.views)}</td>
+          <td class="num${sort === "visits" ? " on" : ""}">${fmt(r.visits)}</td>
+          <td class="share-col"><span class="share-cell"><span class="share-bar${kind === "referrers" ? " refs" : ""}"><i style="width:${(r[sort] / max) * 100}%"></i></span><span class="pct">${((r[sort] / total) * 100).toFixed(r[sort] / total < 0.01 ? 1 : 0)}%</span></span></td>
+        </tr>`;
+      }).join("") || `<tr><td colspan="5" class="none-row">Nothing matches “${filter}”.</td></tr>`;
+      const noun = kind === "pages" ? "pages" : "referrers";
+      document.getElementById("count").textContent = filter
+        ? `${hit.length} of ${all.length} ${noun} match`
+        : `${all.length} ${noun} with a visit in the last ${days} days`;
+      document.getElementById("foot").innerHTML = hit.length > shown
+        ? `<span class="hint">Showing ${shown} of ${hit.length}</span><button class="btn-sm quiet" type="button" id="more">Show ${Math.min(PAGE, hit.length - shown)} more</button>`
+        : hit.length > PAGE ? `<span class="hint">All ${hit.length} shown</span>` : "";
+      const more = document.getElementById("more");
+      if (more) more.onclick = () => { shown += PAGE; render(); };
+      document.querySelectorAll(".sort").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.sort === sort)));
+    }
+
+    document.querySelectorAll(".sort").forEach((b) => b.addEventListener("click", () => { sort = b.dataset.sort; shown = PAGE; render(); }));
+    document.querySelectorAll("[data-days]").forEach((b) => b.addEventListener("click", () => {
+      document.querySelectorAll("[data-days]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+      days = +b.dataset.days; shown = PAGE; render();
+    }));
+    document.getElementById("q").addEventListener("input", (e) => { filter = e.target.value.trim().toLowerCase(); shown = PAGE; render(); });
+    render();
+  </script>
+  <script src="static/web/app.js" defer></script>
+</body>
+</html>

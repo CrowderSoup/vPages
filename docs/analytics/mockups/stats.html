@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Stats · vPages (mockup)</title>
+  <link rel="icon" href="static/web/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/fonts.css">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/tokens.css">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/components.css">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/frame.css">
+  <link rel="stylesheet" href="static/web/app.css">
+  <link rel="stylesheet" href="mock.css">
+  <script src="static/web/scheme.js"></script>
+</head>
+<body class="dash">
+  <div class="app frame">
+    <nav class="frame-sidebar" id="sidebar" aria-label="vPages"></nav>
+    <div class="frame-scrim" data-browse-close></div>
+    <main class="main frame-main" id="main">
+      <a class="crumb" href="dashboard.html"><svg class="i sm" aria-hidden="true"><use href="#i-chevron"/></svg>Your pages</a>
+      <header class="frame-head page-header">
+        <div>
+          <h1 class="frame-title" id="title"></h1>
+          <p class="frame-kicker"><span class="stats-url" id="url"></span></p>
+        </div>
+        <div class="frame-actions">
+          <div class="range" role="group" aria-label="Range">
+            <button type="button" data-days="7" aria-pressed="false">7 days</button>
+            <button type="button" data-days="30" aria-pressed="true">30 days</button>
+            <button type="button" data-days="90" aria-pressed="false">90 days</button>
+          </div>
+          <a class="btn quiet" href="#"><svg class="i sm" aria-hidden="true"><use href="#i-external"/></svg>Open</a>
+        </div>
+      </header>
+
+      <div class="stack" id="body"></div>
+    </main>
+    <nav class="bottombar" aria-label="vPages"></nav>
+  </div>
+
+  <script src="mock.js"></script>
+  <script>
+    const { P, fmt, fmtDay, window_, sum, delta, chart, frame } = mock;
+    frame("pages");
+    const slug = new URLSearchParams(location.search).get("p") || "trail-notes";
+    const p = P[slug];
+    document.getElementById("title").textContent = p.title;
+    document.getElementById("url").textContent = `aaron.vpages.site/${slug}/`;
+    document.title = `${p.title} · Stats · vPages (mockup)`;
+
+    function ranked(rows, total, cls, label, unit, isRef) {
+      if (!rows.length) return "";
+      const max = rows[0][1];
+      return `<section class="card">
+        <div class="ranked-head"><h2 class="label">${label}</h2><span class="label">${unit}</span></div>
+        <ul class="ranked ${cls}">
+          ${rows.map(([what, share, letter]) => {
+            const n = Math.round(total * share);
+            const name = isRef ? (what ? `<span class="fav" aria-hidden="true">${letter}</span><span>${what}</span>` : `<span>Direct or unknown</span>`) : `<code>${what}</code>`;
+            return `<li class="${what ? "" : "muted-row"}" style="--w:${(share / max) * 100}%"><span class="what">${name}</span><span class="n">${fmt(n)}</span></li>`;
+          }).join("")}
+        </ul>
+        ${rows.length > 1 ? `<p class="ranked-more"><a href="list.html?kind=${isRef ? "referrers" : "pages"}&p=${slug}">All ${isRef ? "referrers" : "pages"}</a></p>` : ""}
+      </section>`;
+    }
+
+    function render(days) {
+      const { cur, prev } = window_(slug, days);
+      const views = sum(cur, "views"), visits = sum(cur, "visits");
+      const dv = delta(views, sum(prev, "views")), du = delta(visits, sum(prev, "visits"));
+      const peak = cur.slice(0, -1).reduce((a, r) => (r.views > a.views ? r : a), cur[0]);
+      const body = document.getElementById("body");
+      const label = `last ${days} days`;
+
+      const notice = p.visibility === "private"
+        ? `<div class="notice"><svg class="i sm" aria-hidden="true"><use href="#i-lock"/></svg><p><b>Private project.</b> These visits are from you and the ${p.shared} people it’s shared with, so expect small numbers.</p></div>`
+        : "";
+
+      if (p.fresh) {
+        body.innerHTML = `
+          <div class="tiles">
+            <div class="card tile"><p class="label">Views</p><div class="big">0</div><div class="sub">${label}</div></div>
+            <div class="card tile"><p class="label">Visits</p><div class="big">0</div><div class="sub">${label}</div></div>
+            <div class="card tile"><p class="label">Busiest day</p><div class="big small-big">—</div><div class="sub">&nbsp;</div></div>
+          </div>
+          <section class="card chart-card"><div class="empty-chart"><p><b>No visits yet</b>Published today at 9:31 AM. Share the link and views will show up here within a minute.</p></div></section>
+          ${about()}`;
+        return;
+      }
+
+      body.innerHTML = `
+        ${notice}
+        <div class="tiles">
+          <div class="card tile"><p class="label">Views</p><div class="big">${fmt(views)}</div><div class="sub"><span class="delta ${dv.cls}">${dv.text}</span> vs. prior ${days} days</div></div>
+          <div class="card tile"><p class="label">Visits</p><div class="big">${fmt(visits)}</div><div class="sub"><span class="delta ${du.cls}">${du.text}</span> vs. prior ${days} days</div></div>
+          <div class="card tile"><p class="label">Busiest day</p><div class="big small-big">${fmtDay(peak.d, { weekday: "short", month: "short", day: "numeric" })}</div><div class="sub">${fmt(peak.views)} views · ${fmt(peak.visits)} visits</div></div>
+        </div>
+        <section class="card chart-card">
+          <div class="chart-head">
+            <h2 class="label" style="margin:0">Per day · UTC</h2>
+            <div class="legend"><span><i></i>Views</span><span><i class="v"></i>Visits</span></div>
+          </div>
+          <svg class="chart" id="chart" role="img" aria-label="Views and visits per day, ${label}"></svg>
+          <div class="tip" id="tip" hidden></div>
+        </section>
+        <div class="split">
+          ${ranked(p.pages, views, "", "Top pages", "Views")}
+          ${ranked(p.refs, visits, "refs", "Where visits came from", "Visits", true)}
+        </div>
+        ${about()}`;
+      chart(document.getElementById("chart"), cur, document.getElementById("tip"));
+      window.onresize = () => chart(document.getElementById("chart"), cur, document.getElementById("tip"));
+    }
+
+    function about() {
+      return `<aside class="about-numbers">
+        <svg class="i sm" aria-hidden="true"><use href="#i-shield"/></svg>
+        <div>
+          <p><b>How these are counted.</b> vPages counts each HTML page it serves. Nothing is added to your pages: no script and no cookies. A visit is one browser on one day, recognised by a code that changes every midnight, so nobody is followed from one day to the next. Someone who reads five pages today is one visit. If they come back tomorrow, that is a second visit. IP addresses are never stored. Known bots and link previews are left out. Your own visits count too.</p>
+        </div>
+      </aside>`;
+    }
+
+    document.querySelectorAll("[data-days]").forEach((b) => b.addEventListener("click", () => {
+      document.querySelectorAll("[data-days]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+      render(+b.dataset.days);
+    }));
+    render(30);
+  </script>
+  <script src="static/web/app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Stats · vPages (mockup)</title>
+  <link rel="icon" href="static/web/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/fonts.css">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/tokens.css">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/components.css">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/frame.css">
+  <link rel="stylesheet" href="static/web/app.css">
+  <link rel="stylesheet" href="mock.css">
+  <script src="static/web/scheme.js"></script>
+</head>
+<body class="dash">
+  <div class="app frame">
+    <nav class="frame-sidebar" id="sidebar" aria-label="vPages"></nav>
+    <div class="frame-scrim" data-browse-close></div>
+    <main class="main frame-main" id="main">
+      <header class="frame-head page-header">
+        <div>
+          <h1 class="frame-title">Stats</h1>
+          <p class="frame-kicker">Every project on <span class="stats-url">aaron.vpages.site</span>, public and private.</p>
+        </div>
+        <div class="frame-actions">
+          <div class="range" role="group" aria-label="Range">
+            <button type="button" data-days="7" aria-pressed="false">7 days</button>
+            <button type="button" data-days="30" aria-pressed="true">30 days</button>
+            <button type="button" data-days="90" aria-pressed="false">90 days</button>
+          </div>
+        </div>
+      </header>
+      <div class="stack" id="body"></div>
+    </main>
+    <nav class="bottombar" aria-label="vPages"></nav>
+  </div>
+
+  <script src="mock.js"></script>
+  <script>
+    const { P, fmt, fmtDay, window_, sum, delta, spark, chart, frame } = mock;
+    frame("stats");
+    const slugs = Object.keys(P);
+
+    // The whole site: every project's days added together.
+    function site(days) {
+      const per = slugs.map((s) => window_(s, days));
+      const add = (k) => per[0][k].map((r, i) => ({ d: r.d, views: per.reduce((a, w) => a + w[k][i].views, 0), visits: per.reduce((a, w) => a + w[k][i].visits, 0) }));
+      return { cur: add("cur"), prev: add("prev") };
+    }
+
+    function ranked(rows, label, unit, cls, isRef, more) {
+      const max = rows[0][1];
+      return `<section class="card">
+        <div class="ranked-head"><h2 class="label">${label}</h2><span class="label">${unit}</span></div>
+        <ul class="ranked ${cls}">
+          ${rows.map(([what, n, letter, proj]) => {
+            const name = isRef
+              ? (what ? `<span class="fav" aria-hidden="true">${letter}</span><span>${what}</span>` : `<span>Direct or unknown</span>`)
+              : `<code><span class="proj">${proj}</span>${what}</code>`;
+            return `<li class="${what ? "" : "muted-row"}" style="--w:${(n / max) * 100}%"><span class="what">${name}</span><span class="n">${fmt(n)}</span></li>`;
+          }).join("")}
+        </ul>
+        <p class="ranked-more"><a href="list.html?kind=${isRef ? "referrers" : "pages"}">${more}</a></p>
+      </section>`;
+    }
+
+    function render(days) {
+      const { cur, prev } = site(days);
+      const views = sum(cur, "views"), visits = sum(cur, "visits");
+      const dv = delta(views, sum(prev, "views")), du = delta(visits, sum(prev, "visits"));
+      const peakI = cur.slice(0, -1).reduce((a, r, i) => (r.views > cur[a].views ? i : a), 0), peak = cur[peakI];
+      const peakProj = slugs.map((s) => [s, window_(s, days).cur[peakI].views]).sort((a, b) => b[1] - a[1])[0][0];
+
+      // per-project rows, busiest first
+      const rows = slugs.map((s) => {
+        const w = window_(s, days), v = sum(w.cur, "views");
+        return { s, p: P[s], v, u: sum(w.cur, "visits"), d: delta(v, sum(w.prev, "views")) };
+      }).sort((a, b) => b.v - a.v);
+
+      // top pages and referrers across the site
+      const pages = [], refs = new Map();
+      for (const r of rows) {
+        for (const [path, share] of r.p.pages) pages.push([path, Math.round(r.v * share), null, r.s]);
+        for (const [host, share, letter] of r.p.refs) {
+          const k = host || "";
+          refs.set(k, [host, (refs.get(k)?.[1] || 0) + Math.round(r.u * share), letter]);
+        }
+      }
+      pages.sort((a, b) => b[1] - a[1]);
+      const refRows = [...refs.values()].sort((a, b) => b[1] - a[1]);
+
+      document.getElementById("body").innerHTML = `
+        <div class="tiles">
+          <div class="card tile"><p class="label">Views</p><div class="big">${fmt(views)}</div><div class="sub"><span class="delta ${dv.cls}">${dv.text}</span> vs. prior ${days} days</div></div>
+          <div class="card tile"><p class="label">Visits</p><div class="big">${fmt(visits)}</div><div class="sub"><span class="delta ${du.cls}">${du.text}</span> vs. prior ${days} days</div></div>
+          <div class="card tile"><p class="label">Busiest day</p><div class="big small-big">${fmtDay(peak.d, { weekday: "short", month: "short", day: "numeric" })}</div><div class="sub">${fmt(peak.views)} views · mostly ${P[peakProj].title}</div></div>
+        </div>
+
+        <section class="card chart-card">
+          <div class="chart-head">
+            <h2 class="label" style="margin:0">Per day · UTC</h2>
+            <div class="legend"><span><i></i>Views</span><span><i class="v"></i>Visits</span></div>
+          </div>
+          <svg class="chart" id="chart" role="img" aria-label="Views and visits per day across every project"></svg>
+          <div class="tip" id="tip" hidden></div>
+        </section>
+
+        <section class="dash-section" style="margin-top:4px">
+          <div class="section-head"><h2 class="label">Projects</h2><span class="chip plain">${rows.length}</span></div>
+          <div class="card proj-rows">
+            <div class="row-link cols" aria-hidden="true"><span style="width:36px"></span><span class="label">Project</span><span class="label">Last ${days} days</span><span class="label n">Views</span><span class="label n">Visits</span><span class="label d">Change</span><span style="width:18px"></span></div>
+            ${rows.map((r) => `
+              <a class="row-link" href="stats.html?p=${r.s}">
+                <span class="badge${r.p.visibility === "private" ? " folder" : ""}"><svg class="i sm" aria-hidden="true"><use href="#i-${r.p.visibility === "private" ? "lock" : "globe"}"/></svg></span>
+                <span class="text"><span class="title">${r.p.title}</span><span class="meta">${r.s}${r.p.visibility === "private" ? ` · shared with ${r.p.shared}` : ""}</span></span>
+                ${r.v
+                  ? `<svg class="spark" aria-hidden="true" data-slug="${r.s}"></svg><span class="n">${fmt(r.v)}</span><span class="n visits">${fmt(r.u)}</span><span class="d"><span class="delta ${r.d.cls}">${r.d.text}</span></span>`
+                  : `<span class="none">No visits yet · published today</span>`}
+                <span class="end"><svg class="i sm" aria-hidden="true"><use href="#i-chevron"/></svg></span>
+              </a>`).join("")}
+          </div>
+        </section>
+
+        <div class="split">
+          ${ranked(pages.slice(0, 6), "Top pages", "Views", "", false, "All pages")}
+          ${ranked(refRows.slice(0, 6), "Where visits came from", "Visits", "refs", true, "All referrers")}
+        </div>
+
+        <aside class="about-numbers">
+          <svg class="i sm" aria-hidden="true"><use href="#i-shield"/></svg>
+          <p><b>How these are counted.</b> vPages counts each HTML page it serves. Nothing is added to your pages: no script and no cookies. A visit is one browser on one day, recognised by a code that changes every midnight, so nobody is followed from one day to the next. IP addresses are never stored. Known bots and link previews are left out. Your own visits count too.</p>
+        </aside>`;
+
+      document.querySelectorAll(".proj-rows .spark").forEach((el) => spark(el, window_(el.dataset.slug, days).cur));
+      const draw = () => chart(document.getElementById("chart"), cur, document.getElementById("tip"));
+      draw(); window.onresize = draw;
+    }
+
+    document.querySelectorAll("[data-days]").forEach((b) => b.addEventListener("click", () => {
+      document.querySelectorAll("[data-days]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+      render(+b.dataset.days);
+    }));
+    render(30);
+  </script>
+  <script src="static/web/app.js" defer></script>
+</body>
+</html>

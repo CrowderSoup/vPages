@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Your pages · vPages (mockup)</title>
+  <link rel="icon" href="static/web/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/fonts.css">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/tokens.css">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/components.css">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/frame.css">
+  <link rel="stylesheet" href="static/web/app.css">
+  <link rel="stylesheet" href="mock.css">
+  <script src="static/web/scheme.js"></script>
+</head>
+<body class="dash">
+  <div class="app frame">
+    <nav class="frame-sidebar" id="sidebar" aria-label="vPages"></nav>
+    <div class="frame-scrim" data-browse-close></div>
+    <main class="main frame-main" id="main">
+      <header class="frame-head page-header">
+        <div>
+          <h1 class="frame-title">Your pages</h1>
+          <p class="frame-kicker">Publish, read, and open pages from any MCP-connected agent. Manage links and sharing here.</p>
+        </div>
+        <div class="frame-actions">
+          <a class="btn quiet" href="#"><svg class="i sm" aria-hidden="true"><use href="#i-external"/></svg>Public site</a>
+        </div>
+      </header>
+
+      <section class="dash-section">
+        <div class="section-head">
+          <h2 class="label">Projects</h2>
+          <span class="chip plain">4</span>
+        </div>
+        <div id="cards" class="stack"></div>
+      </section>
+    </main>
+    <nav class="bottombar" aria-label="vPages"></nav>
+  </div>
+
+  <script src="mock.js"></script>
+  <script>
+    const { P, fmt, window_, sum, delta, spark, frame } = mock;
+    frame("pages");
+    const host = "https://aaron.vpages.site/";
+    function card(slug) {
+      const p = P[slug];
+      const { cur, prev } = window_(slug, 30);
+      const views = sum(cur, "views"), visits = sum(cur, "visits"), d = delta(views, sum(prev, "views"));
+      const statsUrl = `stats.html?p=${slug}`;
+      const stats = p.fresh
+          ? `<a class="stat-strip empty-strip" href="${statsUrl}"><span style="flex:1">No visits yet. Views show up here within a minute.</span><svg class="i sm" aria-hidden="true"><use href="#i-chevron"/></svg></a>`
+          : `<a class="stat-strip" href="${statsUrl}" aria-label="Stats for ${p.title}">
+              <span class="nums">
+                <span class="num"><b>${fmt(views)}</b><span>views</span></span>
+                <span class="num"><b>${fmt(visits)}</b><span>visits</span></span>
+                <span class="num"><span class="delta ${d.cls}">${d.text}</span><span class="period">last 30 days</span></span>
+              </span>
+              <svg class="spark" aria-hidden="true" data-slug="${slug}"></svg>
+              <svg class="i sm" aria-hidden="true"><use href="#i-chevron"/></svg>
+            </a>`;
+      const share = p.visibility === "private" ? `
+        <div class="share">
+          <p class="label">Shared with</p>
+          <ul class="chips">
+            ${["mom@example.com", "sis@example.com", "uncle.ray@example.com"].map((e) => `<li><span class="chip plain">${e}</span><button class="btn-inline danger" type="button">Remove</button></li>`).join("")}
+          </ul>
+          <form class="inline"><label>Email <input name="email" type="email" placeholder="person@example.com"></label><button class="btn-sm quiet" type="button">Share</button></form>
+        </div>` : "";
+      return `
+      <article class="card project">
+        <header class="project-head">
+          <form class="names">
+            <input class="title" name="title" value="${p.title}" aria-label="Title">
+            <input class="slug" name="slug" value="${slug}" aria-label="Slug">
+          </form>
+          <div class="project-actions">
+            <button class="switch ${p.visibility}" type="button"><span class="knob" aria-hidden="true"></span>${p.visibility === "public" ? "Public" : "Private"}</button>
+            <a class="icon danger" href="#" aria-label="Delete"><svg class="i sm" aria-hidden="true"><use href="#i-trash"/></svg></a>
+          </div>
+        </header>
+        <p class="facts"><time>Updated ${p.updated}${p.fresh ? "" : " UTC"}</time><span aria-hidden="true">·</span><span>${p.size}</span></p>
+        ${stats}
+        <div class="linkrow">
+          <code>${host}${slug}/</code>
+          <button class="btn-sm quiet" type="button">Copy</button>
+          <a class="btn-sm quiet" href="#">Open</a>
+        </div>
+        ${share}
+      </article>`;
+    }
+    function render() {
+      document.getElementById("cards").innerHTML = ["speaker-docs", "trail-notes", "year-in-review", "family-recipes"].map(card).join("");
+      document.querySelectorAll(".spark").forEach((el) => spark(el, window_(el.dataset.slug, 30).cur));
+    }
+    render();
+  </script>
+  <script src="static/web/app.js" defer></script>
+</body>
+</html>
