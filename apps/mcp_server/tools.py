@@ -22,6 +22,7 @@ from mcp.types import ToolAnnotations
 
 import observability
 from apps.pages import services
+from apps.stats import queries as stats_queries
 from observability import profiling
 
 from .auth import SCOPE, DjangoTokenVerifier
@@ -71,6 +72,11 @@ Pass slug only to change the address. The old address redirects to the new \
 one. Pass title for the name people see. An empty title clears it. Omit a \
 field to leave it. publish can set a title on the way by. Leave title and \
 slug off a file update unless you mean to change them.
+
+stats returns views and visits for your own projects, counted on the \
+server as pages are served (no script, no cookies). A view is one HTML page \
+served. A visit is one browser on one UTC day. Pass a project for its daily \
+numbers, top pages and referrers, or leave it out for every project you own.
 
 delete is two steps. Call it with the project id or slug and no confirm_token. \
 Read the summary, then call it again with the confirm_token you were given \
@@ -265,6 +271,78 @@ def read_file(
         max_bytes=max_bytes,
         include_base64=include_base64,
     )
+
+
+@tool(READ_ONLY)
+def stats(
+    user,
+    project: str | None = None,
+    range: str = "30d",
+    from_date: str | None = None,
+    to_date: str | None = None,
+    daily: bool = True,
+) -> dict:
+    """Views and visits for one of your projects, or for all of them.
+
+    Counted on the server as pages are served, by UTC day: a view is one HTML
+    page served (bots, link previews and prefetches left out), and a visit is
+    one browser on one day. Someone who comes back tomorrow is a second visit.
+
+    `project` is the stable id, the current slug, or a former slug. Only your
+    own projects have stats. Leave it out for every project you own, busiest
+    first. `range` is "7d", "30d" (default) or "90d", ending today, which is
+    still going (`today_partial`). Or pass `from_date` and `to_date`
+    (YYYY-MM-DD) within the last 400 days instead. `previous` and `change` compare
+    with the same number of days just before. `daily` false leaves out the
+    per-day rows.
+    """
+    r = stats_queries.parse_range(range, from_date, to_date)
+    stats_queries.catch_up(r.today)
+    if project:
+        owned = services.get_owned(user, project)
+        found = stats_queries.summary(user, owned, r)
+        top_pages, _ = stats_queries.pages(user, owned, r, limit=10)
+        top_refs, _ = stats_queries.referrers(user, owned, r, limit=10)
+        result = {
+            "project": {"id": str(owned.id), "slug": owned.slug, "title": owned.title, "visibility": owned.visibility},
+            "range": r.as_dict(),
+            "totals": found["totals"],
+            "previous": found["previous"],
+            "change": found["change"],
+            "busiest_day": _day(found["busiest"]),
+            "top_pages": [{"path": p["path"], "views": p["views"], "visits": p["visits"]} for p in top_pages],
+            "top_referrers": [{"host": h["host"] or None, "visits": h["visits"], "views": h["views"]} for h in top_refs],
+        }
+    else:
+        found = stats_queries.summary(user, None, r)
+        result = {
+            "range": r.as_dict(),
+            "totals": found["totals"],
+            "previous": found["previous"],
+            "change": found["change"],
+            "busiest_day": _day(found["busiest"]),
+            "projects": [
+                {
+                    "id": str(row["project"].id),
+                    "slug": row["project"].slug,
+                    "title": row["project"].title,
+                    "visibility": row["project"].visibility,
+                    "views": row["views"],
+                    "visits": row["visits"],
+                    "change": row["change"],
+                }
+                for row in stats_queries.projects(user, r)
+            ],
+        }
+    if daily:
+        result["daily"] = [_day(d) for d in found["daily"]]
+    return result
+
+
+def _day(row: dict | None) -> dict | None:
+    if row is None:
+        return None
+    return {"date": row["date"].isoformat(), "views": row["views"], "visits": row["visits"]}
 
 
 @tool(EDIT)

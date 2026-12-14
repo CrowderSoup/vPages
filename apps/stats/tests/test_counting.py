@@ -312,3 +312,20 @@ def test_deleting_a_project_deletes_its_stats(alice):
     token = services.make_delete_token(alice, "hello")
     services.delete_project(alice, "hello", token)
     assert Hit.objects.count() == 0
+
+
+def test_a_late_hit_adds_to_a_folded_day_instead_of_replacing_it(alice):
+    _publish(alice)
+    from apps.pages.models import Project
+
+    hello = Project.objects.get(slug="hello")
+    d = date(2026, 12, 13)
+    _hit(alice, hello, d, "/", "a")
+    _hit(alice, hello, d, "/", "b")
+    rollup(d + timedelta(days=1))
+    _hit(alice, hello, d, "/", "c")  # a worker whose clock was a moment behind
+    rollup(d + timedelta(days=1))
+    total = DayTotal.objects.get(project=hello, day=d)
+    assert (total.views, total.visits) == (3, 3)
+    assert DayPage.objects.get(project=hello, day=d).views == 3
+    assert DayReferrer.objects.get(project=hello, day=d).views == 3
