@@ -52,6 +52,22 @@
           <span aria-hidden="true">·</span>
           <span>{{ row.bytes|filesize }}</span>
         </p>
+        {% if row.stats.views %}
+          <a class="stat-strip" href="{% url 'project-stats' row.project.slug %}" aria-label="Stats for {{ row.project.title|default:row.project.slug }}">
+            <span class="nums">
+              <span class="num"><b>{{ row.stats.views|num }}</b><span>view{{ row.stats.views|pluralize }}</span></span>
+              <span class="num"><b>{{ row.stats.visits|num }}</b><span>visit{{ row.stats.visits|pluralize }}</span></span>
+              <span class="num">{% delta row.stats.change row.stats.views %}<span class="period">last 30 days</span></span>
+            </span>
+            {{ row.spark }}
+            <svg class="i sm" aria-hidden="true"><use href="#i-chevron"/></svg>
+          </a>
+        {% else %}
+          <a class="stat-strip empty-strip" href="{% url 'project-stats' row.project.slug %}">
+            <span class="grow">No visits in the last 30 days. Views show up here as soon as someone opens it.</span>
+            <svg class="i sm" aria-hidden="true"><use href="#i-chevron"/></svg>
+          </a>
+        {% endif %}
         <p class="hint" data-former {% if not row.project.aliases.all %}hidden{% endif %}>{% if row.project.aliases.all %}Old addresses: {% for alias in row.project.aliases.all %}{{ alias.slug }}{% if not forloop.last %}, {% endif %}{% endfor %}.{% endif %}</p>
         <div class="linkrow">
           <code data-project-url>{{ row.url }}</code>

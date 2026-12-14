@@ -131,8 +131,11 @@ def summary(owner, project: Project | None, r: Range) -> dict:
     days = daily(owner, project, r)
     before = totals(daily(owner, project, r.previous))
     now = totals(days)
-    closed = [d for d in days if d["date"] != r.today] or days
-    busiest = max(closed, key=lambda d: (d["views"], d["date"]))
+    # The busiest finished day; today only if nothing before it had a view.
+    closed = [d for d in days if d["date"] != r.today]
+    busiest = max(closed, key=lambda d: (d["views"], d["date"]), default=None)
+    if busiest is None or not busiest["views"]:
+        busiest = max(days, key=lambda d: (d["views"], d["date"]))
     return {
         "totals": now,
         "previous": before,
