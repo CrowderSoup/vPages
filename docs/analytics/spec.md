@@ -116,7 +116,7 @@ Visits are counted separately at each level: one browser reading three pages of 
 
 The app has no cron. It handles expired uploads lazily (`services._purge_expired`), and the rollup works the same way:
 
-- `stats.rollup()` rolls up every closed UTC day that still has `Hit` rows. In one transaction for each day: `INSERT … SELECT` with `COUNT(*)` and `COUNT(DISTINCT visitor)` into the four tables, then delete that day's `Hit` rows and its `StatsSalt`.
+- `stats.rollup()` rolls up every closed UTC day that still has `Hit` rows. In one transaction for each day: group the hits with `COUNT(*)` and `COUNT(DISTINCT visitor)`, add them onto that day's rollup rows (normally there are none; a hit that lands after its day was folded, from a worker whose clock is a moment behind, adds on rather than replacing), then delete that day's `Hit` rows and its `StatsSalt`.
 - It's called at the start of every stats read: the stats pages, the dashboard and the `stats` tool. A `pg_try_advisory_xact_lock` stops two workers doing it at once. A worker that doesn't get the lock reads anyway: yesterday's numbers are still in `Hit` and get merged in (below).
 - Reads take closed days from the rollup tables, and add today (plus any day not rolled up yet) live from `Hit` with the same `GROUP BY`.
 - On SQLite in dev and tests, skip the advisory lock.
@@ -164,11 +164,11 @@ Arguments:
 ```
 project  id, slug, or former slug. Omit for every project you own.
 range    "7d" | "30d" | "90d", default "30d"
-from,to  YYYY-MM-DD, instead of range, within the last 400 days
+from_date, to_date  YYYY-MM-DD, instead of range, within the last 400 days
 daily    bool, default true: per-day rows
 ```
 
-With a project: `project`, `range` (`from`, `to`, `timezone: "UTC"`, `today_partial`), `totals`, `previous`, `daily`, `top_pages` (10), `top_referrers` (10, `host: null` for direct), `stats_url`.
+With a project: `project`, `range` (`from`, `to`, `timezone: "UTC"`, `today_partial`), `totals`, `previous`, `change`, `busiest_day`, `daily`, `top_pages` (10), `top_referrers` (10, `host: null` for direct), `stats_url`.
 
 Without one: `range`, `totals`, `previous`, and `projects`, a list of `{id, slug, title, views, visits, change}`, busiest first.
 
