@@ -14,6 +14,7 @@ _USER_HOST_BLOCKED = (
     "/o",
     "/_profile",
     "/_admin",
+    "/_stats",
     "/_upload",
     "/_download",
     "/auth",

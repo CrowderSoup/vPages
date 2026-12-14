@@ -1,6 +1,7 @@
 {% with here=request.path %}
 <nav class="bottombar" aria-label="vPages">
   <a href="{% url 'home' %}"{% if here == '/' %} aria-current="page"{% endif %}><svg class="i" aria-hidden="true"><use href="#i-globe"/></svg><span>Pages</span></a>
+  <a href="{% url 'stats-site' %}"{% if here == '/_stats' or '/stats/' in here or here|slice:':8' == '/_stats/' %} aria-current="page"{% endif %}><svg class="i" aria-hidden="true"><use href="#i-chart"/></svg><span>Stats</span></a>
   <a href="{{ shell.profile_url }}" target="_blank" rel="noopener"><svg class="i" aria-hidden="true"><use href="#i-external"/></svg><span>Site</span></a>
   <button type="button" data-browse-open aria-controls="sidebar"><svg class="i" aria-hidden="true"><use href="#i-grid"/></svg><span>Browse</span></button>
 </nav>

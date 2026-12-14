@@ -25,4 +25,9 @@ urlpatterns = [
     path("projects/<slug:slug>/unshare/", views.unshare, name="project-unshare"),
     path("projects/<slug:slug>/delete/", views.delete_project, name="project-delete"),
     path("projects/<slug:slug>/stats/", stats_views.project_stats, name="project-stats"),
+    path("projects/<slug:slug>/stats/pages/", stats_views.project_pages, name="project-stats-pages"),
+    path("projects/<slug:slug>/stats/referrers/", stats_views.project_referrers, name="project-stats-referrers"),
+    path("_stats", stats_views.site_stats, name="stats-site"),
+    path("_stats/pages", stats_views.site_pages, name="stats-pages"),
+    path("_stats/referrers", stats_views.site_referrers, name="stats-referrers"),
 ]

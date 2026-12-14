@@ -114,3 +114,78 @@ def test_only_the_owner_sees_stats(alice, sam):
     assert Client().get("/projects/hello/stats/").status_code == 302  # to log in
     user_host = _client(alice).get("/projects/hello/stats/", HTTP_HOST="alice.testserver")
     assert user_host.status_code == 404
+
+
+# --- site-wide stats and the full lists ----------------------------------------
+
+
+def _many_pages(alice, project, n=60):
+    day = counting.today() - timedelta(days=1)
+    for i in range(n):
+        DayPage.objects.create(project=project, day=day, path=f"/post-{i:02d}.html", views=n - i, visits=1)
+
+
+def test_site_stats_page(alice):
+    _seed(alice)
+    services.publish(alice, "fresh", [{"path": "index.html", "text": "hi"}], "private")
+    response = _client(alice).get("/_stats")
+    assert response.status_code == 200
+    body = response.content.decode()
+    assert "Every project on" in body and "alice.testserver" in body
+    assert '<div class="big">41</div>' in body
+    assert "mostly Trail notes" in body
+    assert body.index("/projects/hello/stats/") < body.index("/projects/fresh/stats/")  # busiest first
+    assert "No visits in the last 30 days" in body
+    assert '<span class="proj">hello</span>/hardrock.html' in body
+    assert 'aria-current="page"' in body and "#i-chart" in body  # Stats in the sidebar
+    _no_inline_styles(body)
+
+
+def test_all_pages_sorts_filters_and_pages_through(alice):
+    project = _seed(alice)
+    _many_pages(alice, project)
+    client = _client(alice)
+    body = client.get("/_stats/pages").content.decode()
+    assert "62 pages with a visit in the last 30 days" in body
+    assert body.count('<td class="rank">') == 50
+    assert "Show 12 more" in body
+    assert 'href="?limit=100"' in body
+    everything = client.get("/_stats/pages?limit=100").content.decode()
+    assert everything.count('<td class="rank">') == 62
+    assert "Show" not in everything.split("list-foot")[-1].split("</div>")[0] or "All 62 shown" in everything
+    by_visits = client.get("/_stats/pages?sort=visits").content.decode()
+    first = re.search(r'<td class="what">\s*<a href="([^"]+)"', by_visits).group(1)
+    assert first.endswith("/hardrock.html")  # 20 visits beats 1
+    filtered = client.get("/_stats/pages?q=post-0").content.decode()
+    assert "10 of 62 pages match" in filtered
+    assert filtered.count('<td class="rank">') == 10
+    assert 'href="http://alice.testserver/hello/post-00.html"' in filtered
+    _no_inline_styles(body)
+
+
+def test_all_referrers_for_one_project(alice):
+    _seed(alice)
+    body = _client(alice).get("/projects/hello/stats/referrers/?range=7d").content.decode()
+    assert "All referrers" in body
+    assert 'href="/projects/hello/stats/?range=7d"' in body  # back, keeping the range
+    assert "news.ycombinator.com" in body
+    assert "Direct or unknown" in body
+    assert "Visits</a>" in body and 'aria-current="true">Visits' in body
+
+
+def test_list_links_from_the_stats_pages(alice):
+    project = _seed(alice)
+    _many_pages(alice, project, n=8)
+    client = _client(alice)
+    assert 'href="/projects/hello/stats/pages/"' in client.get("/projects/hello/stats/").content.decode()
+    assert 'href="/_stats/pages?range=7d"' in client.get("/_stats?range=7d").content.decode()
+
+
+def test_list_pages_are_owner_only_and_follow_renames(alice, sam):
+    _seed(alice)
+    assert _client(sam).get("/projects/hello/stats/pages/").status_code == 404
+    assert _client(sam).get("/_stats/pages").content.decode().count('<td class="rank">') == 0
+    assert _client(alice).get("/_stats", HTTP_HOST="alice.testserver").status_code == 404
+    services.set_project(alice, "hello", slug="notes")
+    moved = _client(alice).get("/projects/hello/stats/pages/?q=x")
+    assert moved["Location"] == "/projects/notes/stats/pages/?q=x"

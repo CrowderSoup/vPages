@@ -47,6 +47,7 @@ class Shell:
         path = self.request.path
         return [
             NavItem("Pages", reverse("home"), icon="globe", current=path == "/"),
+            NavItem("Stats", reverse("stats-site"), icon="chart", current=path == "/_stats" or path.startswith("/_stats/") or "/stats/" in path),
         ]
 
     @cached_property
