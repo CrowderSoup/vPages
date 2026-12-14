@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Analytics mockups · vPages</title>
+  <link rel="icon" href="static/web/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/fonts.css">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/tokens.css">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/components.css">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/frame.css">
+  <link rel="stylesheet" href="static/web/app.css">
+  <link rel="stylesheet" href="mock.css">
+  <script src="static/web/scheme.js"></script>
+</head>
+<body>
+  <div class="app">
+    <main class="main standalone-main" style="padding-top:40px">
+      <header class="frame-head page-header">
+        <div>
+          <h1 class="frame-title">Analytics for vPages</h1>
+          <p class="frame-kicker">Mockups built with vPages' own stylesheets and vSuite tokens, with no new colours. The bar in the bottom corner switches screens and themes.</p>
+        </div>
+      </header>
+
+      <section class="dash-section">
+        <div class="section-head"><h2 class="label">Screens</h2></div>
+        <div class="screens">
+          <a class="card" href="dashboard.html"><b>Dashboard</b><span>Each project card gets a strip with its last 30 days and a sparkline. It links to the project's stats.</span></a>
+          <a class="card" href="site.html"><b>Site stats</b><span>/_stats, linked as Stats in the sidebar: every project together, with a row per project, plus top pages and referrers across the site.</span></a>
+          <a class="card" href="list.html?kind=pages"><b>All pages / all referrers</b><span>The full list behind "All pages" and "All referrers", site-wide or for one project: filter, sort by views or visits, 50 at a time.</span></a>
+          <a class="card" href="stats.html?p=trail-notes"><b>Project stats</b><span>/projects/&lt;slug&gt;/stats/ with 7, 30 or 90 days: totals, a daily chart, top pages and referrers.</span></a>
+          <a class="card" href="stats.html?p=family-recipes"><b>Private project</b><span>The same page with a note that the numbers are small because only shared viewers can visit.</span></a>
+          <a class="card" href="stats.html?p=speaker-docs"><b>Just published</b><span>Empty state: no visits yet.</span></a>
+          <a class="card" href="agent.html"><b>Agent / MCP</b><span>The <code>stats</code> tool: its arguments, what it returns, and a sample conversation.</span></a>
+        </div>
+      </section>
+
+      <section class="dash-section">
+        <div class="section-head"><h2 class="label">Already decided</h2></div>
+        <ol class="card decisions">
+          <li><b>Counted on the server, with no script and no cookies.</b><span>One view per HTML page served, 304s included. Assets aren't counted. Visits come from a daily-rotating salted hash, and IPs are never stored.</span></li>
+          <li><b>The owner's own visits count.</b><span>The dashboard cookie stays host-only. The stats page says so.</span></li>
+          <li><b>Private projects are counted and shown.</b><span>A note explains why the numbers are small.</span></li>
+          <li><b>A CDN later means adding a beacon.</b><span>Not in this design.</span></li>
+          <li><b>Cards use option A, the strip.</b><span>Option B (one quiet fact) is dropped.</span></li>
+          <li><b>“Visits,” not “visitors.”</b><span>A visit is one browser on one UTC day. That's what the daily hash can honestly count.</span></li>
+          <li><b>There's a site-wide stats page.</b><span>Stats sits in the sidebar and bottom bar next to Pages.</span></li>
+          <li><b>"All pages" and "All referrers" open the full list.</b><span>Site-wide and per project.</span></li>
+          <li><b>Ranges are 7, 30 and 90 days.</b><span>Comparing 90 days with the 90 before needs 180 days of daily totals.</span></li>
+          <li><b>Countries, devices and browsers are left out of v1.</b><span></span></li>
+        </ol>
+      </section>
+    </main>
+  </div>
+  <script src="mock.js"></script>
+  <script>mock.frame("");</script>
+</body>
+</html>

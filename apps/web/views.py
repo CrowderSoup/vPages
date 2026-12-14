@@ -30,6 +30,7 @@ from apps.pages.names import is_label
 from apps.accounts.operators import is_operator
 from apps.accounts.redirects import safe_redirect
 from apps.pages.storage import get_store
+from apps.stats import counting as stats
 from apps.users.models import User
 from apps.users.profile import (
     PICTURE_MAX_BYTES,
@@ -580,6 +581,10 @@ def serve(request, path):
             return redirect(parent_view_url(handle, slug, f"/{slug}/{relative}" if relative else f"/{slug}/"))
         if not can_view(viewer, project):
             raise Http404()
+    # A view of an HTML page, a 304 included. Before the DB connection is released below.
+    stats.record(
+        request, project, handle=handle, relative=relative, ended_slash=ended_slash, content_type=stored.content_type
+    )
 
     etag = f'"{stored.sha256}"' if stored.sha256 else None
     if etag and _etag_matches(request.headers.get("If-None-Match", ""), etag):

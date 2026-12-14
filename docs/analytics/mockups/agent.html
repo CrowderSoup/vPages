@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>stats tool · vPages (mockup)</title>
+  <link rel="icon" href="static/web/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/fonts.css">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/tokens.css">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/components.css">
+  <link rel="stylesheet" href="static/vendor/vsuite-theme/frame.css">
+  <link rel="stylesheet" href="static/web/app.css">
+  <link rel="stylesheet" href="mock.css">
+  <script src="static/web/scheme.js"></script>
+</head>
+<body>
+  <div class="app frame">
+    <nav class="frame-sidebar" id="sidebar" aria-label="vPages"></nav>
+    <div class="frame-scrim" data-browse-close></div>
+    <main class="main frame-main" id="main">
+      <header class="frame-head page-header">
+        <div>
+          <h1 class="frame-title">The <code style="font-size:.85em">stats</code> tool</h1>
+          <p class="frame-kicker">What an agent sees on <code>/mcp</code>, and how a conversation would use it. This isn't a page in vPages.</p>
+        </div>
+      </header>
+
+      <div class="stack">
+        <section class="dash-section" style="margin-top:0">
+          <div class="section-head"><h2 class="label">In a conversation</h2></div>
+          <div class="convo">
+            <div class="msg user"><p>How did my trail notes do this month? Did the Hardrock post get any traction?</p></div>
+            <details class="toolcall" open>
+              <summary><svg class="i sm" aria-hidden="true"><use href="#i-chart"/></svg>vPages · <code>stats</code> <span style="font-weight:500">{"project": "trail-notes", "range": "30d"}</span></summary>
+<pre>{
+  <span class="k">"project"</span>: {<span class="k">"id"</span>: <span class="s">"prj_7Hq2…"</span>, <span class="k">"slug"</span>: <span class="s">"trail-notes"</span>, <span class="k">"title"</span>: <span class="s">"Trail notes"</span>, <span class="k">"visibility"</span>: <span class="s">"public"</span>},
+  <span class="k">"range"</span>: {<span class="k">"from"</span>: <span class="s">"2026-11-15"</span>, <span class="k">"to"</span>: <span class="s">"2026-12-14"</span>, <span class="k">"timezone"</span>: <span class="s">"UTC"</span>, <span class="k">"today_partial"</span>: true},
+  <span class="k">"totals"</span>:   {<span class="k">"views"</span>: <span id="tv"></span>, <span class="k">"visits"</span>: <span id="tu"></span>},
+  <span class="k">"previous"</span>: {<span class="k">"views"</span>: <span id="pv"></span>, <span class="k">"visits"</span>: <span id="pu"></span>},
+  <span class="k">"daily"</span>: [{<span class="k">"date"</span>: <span class="s">"2026-11-15"</span>, <span class="k">"views"</span>: 31, <span class="k">"visits"</span>: 15}, <span class="c">… 30 rows</span>],
+  <span class="k">"top_pages"</span>: [
+    {<span class="k">"path"</span>: <span class="s">"/"</span>, <span class="k">"views"</span>: <span id="p0"></span>},
+    {<span class="k">"path"</span>: <span class="s">"/hardrock-recap.html"</span>, <span class="k">"views"</span>: <span id="p1"></span>},
+    <span class="c">… up to 10</span>
+  ],
+  <span class="k">"top_referrers"</span>: [
+    {<span class="k">"host"</span>: <span class="s">"news.ycombinator.com"</span>, <span class="k">"visits"</span>: <span id="r0"></span>},
+    {<span class="k">"host"</span>: null, <span class="k">"visits"</span>: <span id="r1"></span>},
+    <span class="c">… up to 10</span>
+  ],
+  <span class="k">"stats_url"</span>: <span class="s">"https://vpages.site/projects/trail-notes/stats/"</span>
+}</pre>
+            </details>
+            <div class="msg agent">
+              <p>Good month. <b id="a-views"></b> views across <b id="a-visits"></b> visits in the last 30 days, <span id="a-delta"></span> on the 30 days before.</p>
+              <p>The Hardrock post did get traction. It's your second most-viewed page after the home page, and most of that came from a Hacker News link around Dec 3: Hacker News sent more visits than any other site.</p>
+              <p><a href="stats.html?p=trail-notes">See the chart in vPages →</a></p>
+            </div>
+          </div>
+        </section>
+
+        <section class="dash-section">
+          <div class="section-head"><h2 class="label">Tool definition</h2></div>
+          <article class="card schema">
+            <header>
+              <h2><code>stats</code></h2>
+              <p>Read-only. Views and visits for one of your projects, or for all of them when <code>project</code> is left out. Counted on the server, one view per HTML page served, by UTC day. A visit is one browser on one UTC day.</p>
+            </header>
+<pre>{
+  <span class="k">"project"</span>: <span class="s">"id, slug, or former slug. Omit for every project you own."</span>,
+  <span class="k">"range"</span>:   <span class="s">"7d" | "30d" | "90d"</span>          <span class="c">// default "30d"</span>,
+  <span class="k">"from"</span>, <span class="k">"to"</span>: <span class="s">"YYYY-MM-DD"</span>              <span class="c">// instead of range, within the last 400 days</span>,
+  <span class="k">"daily"</span>:   true                        <span class="c">// include per-day rows; false for totals only</span>
+}</pre>
+          </article>
+          <article class="card schema">
+            <header>
+              <h2>Without a project: every project</h2>
+              <p>For “which of my pages are getting read?”</p>
+            </header>
+<pre>{
+  <span class="k">"range"</span>: {<span class="s">…</span>},
+  <span class="k">"totals"</span>: {<span class="k">"views"</span>: 3312, <span class="k">"visits"</span>: 1460},
+  <span class="k">"projects"</span>: [
+    {<span class="k">"slug"</span>: <span class="s">"trail-notes"</span>,    <span class="k">"views"</span>: 2140, <span class="k">"visits"</span>: 951, <span class="k">"change"</span>: 0.18},
+    {<span class="k">"slug"</span>: <span class="s">"year-in-review"</span>, <span class="k">"views"</span>: 371,  <span class="k">"visits"</span>: 177, <span class="k">"change"</span>: 0.04},
+    <span class="c">…</span>
+  ]
+}</pre>
+          </article>
+        </section>
+      </div>
+    </main>
+    <nav class="bottombar" aria-label="vPages"></nav>
+  </div>
+  <script src="mock.js"></script>
+  <script>
+    const { P, fmt, window_, sum, delta, frame } = mock;
+    frame("");
+    const p = P["trail-notes"], { cur, prev } = window_("trail-notes", 30);
+    const v = sum(cur, "views"), u = sum(cur, "visits");
+    const set = (id, x) => (document.getElementById(id).textContent = x);
+    set("tv", v); set("tu", u); set("pv", sum(prev, "views")); set("pu", sum(prev, "visits"));
+    set("p0", Math.round(v * p.pages[0][1])); set("p1", Math.round(v * p.pages[1][1]));
+    set("r0", Math.round(u * p.refs[0][1])); set("r1", Math.round(u * p.refs[1][1]));
+    set("a-views", fmt(v)); set("a-visits", fmt(u));
+    const d = delta(v, sum(prev, "views"));
+    set("a-delta", d.cls === "up" ? "up " + d.text.slice(2) : d.cls === "down" ? "down " + d.text.slice(2) : "about even");
+  </script>
+  <script src="static/web/app.js" defer></script>
+</body>
+</html>
