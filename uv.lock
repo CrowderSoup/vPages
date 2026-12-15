@@ -1210,7 +1210,7 @@ requires-dist = [
     { name = "django-environ", specifier = ">=0.11" },
     { name = "django-oauth-toolkit", specifier = ">=3.0" },
     { name = "gunicorn", specifier = ">=23.0" },
-    { name = "mcp", specifier = ">=1.20" },
+    { name = "mcp", specifier = ">=2.3.0" },
     { name = "psycopg", extras = ["binary", "pool"], specifier = ">=3.2" },
     { name = "pyroscope-io", specifier = "==1.4.0" },
     { name = "sentry-sdk", extras = ["django"], specifier = ">=2.75,<3" },
