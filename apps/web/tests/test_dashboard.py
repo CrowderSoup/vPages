@@ -16,13 +16,14 @@ def test_logged_out_landing_has_login_and_waitlist(db):
     response = Client().get("/")
     body = response.content.decode()
     assert response.status_code == 200
-    assert "Put the page your agent made on the web." in body
-    assert "Log in with Pocket ID" in body
-    assert 'action="/accounts/oidc/pocketid/login/"' in body
-    assert "Join the waitlist" in body
-    assert "that name is held for you" in body
-    assert 'name="company"' in body
+    assert "Like Artifacts, without the vendor lock-in." in body
+    assert body.count('href="/login/"') == 1
+    assert "Log in" in body
+    assert 'action="/accounts/oidc/pocketid/login/"' not in body
     assert 'action="/accounts/google/login/"' not in body
+    assert 'action="/waitlist/"' in body
+    assert "Hold my name" in body
+    assert 'name="company"' in body
 
 
 def test_dashboard_lists_only_your_projects_and_deletes_in_two_steps(alice):

@@ -1,93 +1,247 @@
 {% extends "base.html" %}
-{% block title %}vPages · Put the page your agent made on the web{% endblock %}
+{% block title %}vPages · Like Artifacts, without the vendor lock-in{% endblock %}
 {% block head %}
-  <meta name="description" content="Tell any MCP-connected agent to publish the page it built. It lives under your name, public or private. Confirm your email and that username is held for you.">
-  <meta property="og:title" content="Put the page your agent made on the web">
-  <meta property="og:description" content="Tell your agent to publish it. It shows up under your name, public or private.">
+  <meta name="description" content="A drop-in home for everything your AI builds — without vendor lock-in. Connect vPages to Claude, ChatGPT, Cursor, or any MCP-ready AI and publish under your own subdomain in seconds.">
+  <meta property="og:title" content="vPages · Like Artifacts, without the vendor lock-in">
+  <meta property="og:description" content="Connect vPages once, ask any MCP-ready AI to publish, and your page goes live at you.vpages.site — public or private, zero coding required.">
   <meta property="og:url" content="{{ public_url }}/">
   <meta property="og:type" content="website">
 {% endblock %}
 {% block body %}home scene{% endblock %}
 {% block bar_end %}
+  <a class="nav-login" href="{% url 'login' %}">Log in</a>
   <a class="nav-pill" href="#waitlist">Hold your name</a>
 {% endblock %}
 {% block content %}
   {% include "web/_hills.html" %}
+
   <section class="landing-hero">
-    <span class="chip">Part of vSuite · MCP native</span>
-    <h1>Put the page your agent made on the web.</h1>
-    <p class="lede">Connect vPages to Claude, Cursor, Grok, Claude Code, or any MCP client. Publish static pages, dashboards, and reports under your own subdomain — public for the world or private for you, your team, and your agents.</p>
-    <p class="example"><span>you</span>.vpages.site/<span>training-log</span>/</p>
-    <p class="origin">It started as a training log that already existed in a chat. The missing piece was an address — and a way for other agents to read it too.</p>
-    <div class="hero-actions">
-      <a class="btn" href="#waitlist">Hold your name</a>
-      {% if pocket_id_configured %}
-        <form method="post" action="{% url 'openid_connect_login' provider_id='pocketid' %}">
-          {% csrf_token %}
-          <button class="btn quiet" type="submit">Log in with Pocket ID</button>
-        </form>
-      {% endif %}
+    <div class="hero-copy">
+      <span class="chip">Works with any AI · No code required</span>
+      <h1>Like Artifacts, without the vendor lock-in.</h1>
+      <p class="lede">Claude Artifacts are great — until the games, trackers, and dashboards you made are trapped inside one AI app. Connect vPages once, tell Claude, ChatGPT, or any MCP-ready AI to publish, and your page goes live at your own address in seconds.</p>
+      <div class="hero-actions">
+        <a class="btn" href="#waitlist">Hold your name</a>
+        <a class="btn quiet" href="#examples">See what people publish</a>
+      </div>
+      <p class="hero-note">Zero coding or hosting setup · Confirm your email to lock in <code>you.vpages.site</code></p>
+    </div>
+
+    <div class="showcase-card card" aria-label="Interactive examples of publishing to vPages from different AI apps">
+      <div class="showcase-switcher" role="tablist" aria-label="Example projects">
+        <button type="button" class="switcher-pill" role="tab" aria-selected="true" data-hero-tab="strava">Training Log</button>
+        <button type="button" class="switcher-pill" role="tab" aria-selected="false" data-hero-tab="bingo">Nature Bingo</button>
+        <button type="button" class="switcher-pill" role="tab" aria-selected="false" data-hero-tab="finance">Weekly Finance</button>
+      </div>
+
+      <div class="showcase-prompt">
+        <div class="showcase-bar">
+          <span class="showcase-badge" data-hero-app>Claude · Connected via MCP</span>
+          <span class="showcase-tool" data-hero-tool>Published</span>
+        </div>
+        <p class="prompt-line"><span class="prompt-who">You</span> <span data-hero-prompt>“Update my Strava training log with this morning's 10K and publish it to vPages.”</span></p>
+        <div class="tool-reply">
+          <svg class="i sm teal" aria-hidden="true"><use href="#i-check"/></svg>
+          <span data-hero-reply>Live at <strong>you.vpages.site/strava/</strong></span>
+        </div>
+      </div>
+
+      <div class="showcase-browser">
+        <div class="browser-chrome">
+          <span class="browser-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="browser-url">
+            <svg class="i sm" aria-hidden="true" data-hero-lock hidden><use href="#i-lock"/></svg>
+            <svg class="i sm" aria-hidden="true" data-hero-globe><use href="#i-globe"/></svg>
+            <span class="url-text"><b>you</b>.vpages.site/<b data-hero-slug>strava</b>/</span>
+          </span>
+          <span class="chip" data-hero-badge>Public</span>
+        </div>
+        <div class="browser-body">
+          <div class="mock-head">
+            <div>
+              <p class="mock-kicker" data-hero-kicker>Week 12 · Marathon Block</p>
+              <p class="mock-title" data-hero-title>Strava Training Log</p>
+            </div>
+            <span class="mock-stat" data-hero-stat>48.2 mi</span>
+          </div>
+          <div class="mock-bars" aria-hidden="true" data-hero-visual="bars">
+            <span class="b1"></span><span class="b2"></span><span class="b3"></span>
+            <span class="b4"></span><span class="b5"></span><span class="b6"></span><span class="b7"></span>
+          </div>
+          <div class="mock-bingo" aria-hidden="true" data-hero-visual="bingo" hidden>
+            <span class="found">Pinecone</span>
+            <span class="found">Hawk</span>
+            <span>Mossy rock</span>
+            <span class="found">Trail sign</span>
+            <span class="found">Wildflower</span>
+            <span>Creek</span>
+          </div>
+          <div class="mock-ledger" aria-hidden="true" data-hero-visual="ledger" hidden>
+            <div class="ledger-row"><span>Groceries</span><b>$184</b></div>
+            <div class="ledger-row"><span>Dining</span><b>$62</b></div>
+            <div class="ledger-row"><span>Savings rate</span><b class="teal-num">31%</b></div>
+          </div>
+          <div class="mock-foot">
+            <span data-hero-foot-left>Listed on you.vpages.site</span>
+            <span data-hero-foot-right>Built-in privacy-first stats</span>
+          </div>
+        </div>
+      </div>
     </div>
   </section>
 
-  <ol class="steps">
-    <li class="card step-card">
-      <span class="step-num">01</span>
-      <div>
-        <h2>Tell any agent</h2>
-        <p>Connect vPages over MCP, then say publish. One agent can write and refresh data; other connected agents can read files or open private pages directly.</p>
-      </div>
-    </li>
-    <li class="card step-card">
-      <span class="step-num">02</span>
-      <div>
-        <h2>Your name, on the door</h2>
-        <p><span class="url">you.vpages.site</span> is yours. Every public page is listed on your profile, and each person gets an isolated subdomain.</p>
-      </div>
-    </li>
-    <li class="card step-card">
-      <span class="step-num">03</span>
-      <div>
-        <h2>Public, or private with agents</h2>
-        <p>Public pages open to anyone. Private pages stay gated to you, the people you share with, and short-lived links minted for your MCP agents.</p>
-      </div>
-    </li>
-  </ol>
+  <section class="landing-section" id="examples">
+    <div class="section-intro">
+      <p class="label">What actually lives on vPages</p>
+      <h2>Anything your AI can build, one sentence away.</h2>
+      <p class="muted">When publishing takes zero setup, you stop leaving your best creations buried in old chats — and start opening them on your phone or sharing real links with friends and family.</p>
+    </div>
+    <div class="example-grid">
+      <article class="card example-card">
+        <div class="example-top">
+          <code class="example-url">you.vpages.site/<b>nature-bingo</b>/</code>
+          <span class="chip">Public</span>
+        </div>
+        <h3>Playable games &amp; family toys</h3>
+        <p>Road-trip trivia, backyard bingo for the kids, an Etch-a-Sketch, or a weekend arcade game — live on a real link anyone can play on their phone.</p>
+      </article>
+
+      <article class="card example-card">
+        <div class="example-top">
+          <code class="example-url">you.vpages.site/<b>strava</b>/</code>
+          <span class="chip">Public</span>
+        </div>
+        <h3>Personal trackers &amp; wrap-ups</h3>
+        <p>Training logs, race-day planners, and year-in-review pages that your AI updates whenever you drop in new numbers.</p>
+      </article>
+
+      <article class="card example-card">
+        <div class="example-top">
+          <code class="example-url">you.vpages.site/<b>weekly-finance</b>/</code>
+          <span class="chip copper">Private</span>
+        </div>
+        <h3>Private family &amp; money dashboards</h3>
+        <p>Weekly budget reports, shared trip costs, and personal notes locked down to just you and the specific emails you invite.</p>
+      </article>
+
+      <article class="card example-card">
+        <div class="example-top">
+          <code class="example-url">you.vpages.site/<b>app-designs</b>/</code>
+          <span class="chip">Public</span>
+        </div>
+        <h3>Clickable mockups &amp; ideas</h3>
+        <p>Share an interactive first-pass design or product idea as a clean link instead of pasting static screenshots into chat.</p>
+      </article>
+
+      <article class="card example-card">
+        <div class="example-top">
+          <code class="example-url">you.vpages.site/<b>local-wire</b>/</code>
+          <span class="chip">Public</span>
+        </div>
+        <h3>Full multi-page sites &amp; guides</h3>
+        <p>Local community pages, interactive guides, or full multi-page sites — updated just by asking your AI to make a change.</p>
+      </article>
+
+      <article class="card example-card">
+        <div class="example-top">
+          <code class="example-url">you.vpages.site/<b>what-shipped</b>/</code>
+          <span class="chip copper">Private</span>
+        </div>
+        <h3>Portable across every AI you use</h3>
+        <p>Start a page in Claude today, then have another AI read it, review it, or update it next week — your pages never get stuck in one app.</p>
+      </article>
+    </div>
+  </section>
+
+  <section class="landing-section" id="how-it-works">
+    <div class="section-intro">
+      <p class="label">How it works</p>
+      <h2>No GitHub. No deploy buttons. Just ask.</h2>
+      <p class="muted">You don't need to be a developer to put something on the web. If you can chat with an AI, you can publish to vPages.</p>
+    </div>
+    <ol class="steps">
+      <li class="card step-card">
+        <span class="step-num">01</span>
+        <h3>Connect vPages once</h3>
+        <p>Add vPages in your AI app's connectors — works with Claude, ChatGPT, Cursor, or any app that supports MCP. Sign in once and you're set.</p>
+      </li>
+      <li class="card step-card">
+        <span class="step-num">02</span>
+        <h3>Say “publish this to vPages”</h3>
+        <p>Create a game, tracker, or report like you already do, then ask your AI to put it online. It goes live at <span class="url">you.vpages.site/slug/</span> in seconds.</p>
+      </li>
+      <li class="card step-card">
+        <span class="step-num">03</span>
+        <h3>Switch AIs anytime</h3>
+        <p>Your pages belong to your address, not a single AI company. Public pages appear on your profile; private ones stay between you and whoever you invite.</p>
+      </li>
+    </ol>
+  </section>
+
+  <section class="landing-section" aria-label="Why vPages">
+    <div class="section-intro">
+      <p class="label">Why vPages</p>
+      <h2>Everything you love about Artifacts — owned by you.</h2>
+    </div>
+    <div class="feature-grid">
+      <article class="card feature-card">
+        <span class="feature-icon"><svg class="i" aria-hidden="true"><use href="#i-code"/></svg></span>
+        <h3>Never locked into one AI vendor</h3>
+        <p>Build a page in Claude, refine it in ChatGPT, or let another assistant read and update it later. Your pages stay live at your own address no matter which AI you switch to.</p>
+      </article>
+      <article class="card feature-card">
+        <span class="feature-icon copper"><svg class="i" aria-hidden="true"><use href="#i-shield"/></svg></span>
+        <h3>Private for the people you choose</h3>
+        <p>Publish to the world or keep a page private for yourself and invited emails. Even private pages can be safely opened and updated by your connected AIs.</p>
+      </article>
+      <article class="card feature-card">
+        <span class="feature-icon"><svg class="i" aria-hidden="true"><use href="#i-chart"/></svg></span>
+        <h3>Simple, privacy-first stats</h3>
+        <p>See views, visits, top pages, and referrers right in your dashboard — or ask your AI how a page is doing. No cookie banners, no tracking scripts, no IP storage.</p>
+      </article>
+      <article class="card feature-card">
+        <span class="feature-icon copper"><svg class="i" aria-hidden="true"><use href="#i-globe"/></svg></span>
+        <h3>Your own corner of the web</h3>
+        <p><span class="url">you.vpages.site</span> doubles as a clean profile with your name, bio, and public pages. Rename a page anytime and old links keep redirecting automatically.</p>
+      </article>
+    </div>
+  </section>
 
   <section class="offer card" id="waitlist">
     <div class="offer-copy">
-      <p class="label">The waitlist</p>
-      <h2>Hold your name.</h2>
-      <p class="muted">Pick the username you want. Confirm the email, and that name is held for you. Joining does not create the site. The name is waiting when you are invited in.</p>
-      <div class="already">
-        {% if pocket_id_configured %}
-          <p class="muted">Already publishing?</p>
-          <form method="post" action="{% url 'openid_connect_login' provider_id='pocketid' %}">
-            {% csrf_token %}
-            <button class="btn quiet" type="submit">Log in with Pocket ID</button>
-          </form>
-        {% else %}
-          <p class="muted">Pocket ID is not configured on this server yet.</p>
-        {% endif %}
-        {% if google_configured %}
-          <p class="muted">Invited?</p>
-          <form method="post" action="{% url 'google_login' %}">
-            {% csrf_token %}
-            <button class="btn quiet" type="submit">Sign in with Google</button>
-          </form>
-        {% endif %}
-      </div>
+      <p class="label">Early access waitlist</p>
+      <h2>Hold your name before it's taken.</h2>
+      <p class="muted">We're opening invites in waves. Pick the handle you want now, confirm your email, and we'll hold that address exclusively for you until your invite lands.</p>
+      <ul class="offer-points">
+        <li><svg class="i sm teal" aria-hidden="true"><use href="#i-check"/></svg><span>Reserve <strong>you.vpages.site</strong> the moment you confirm your email</span></li>
+        <li><svg class="i sm teal" aria-hidden="true"><use href="#i-check"/></svg><span>Drop-in publishing for Claude, ChatGPT, Cursor &amp; any MCP-ready AI</span></li>
+        <li><svg class="i sm teal" aria-hidden="true"><use href="#i-check"/></svg><span>Zero coding required — and no spam, ever</span></li>
+      </ul>
     </div>
     <form class="hold stack" method="post" action="{% url 'waitlist-join' %}">
       {% csrf_token %}
-      <label class="field"><span>Username</span><input name="username" autocomplete="off" required value="{{ username|default:'' }}" placeholder="your-handle"></label>
-      <label class="field"><span>Email</span><input name="email" type="email" autocomplete="email" required value="{{ email|default:'' }}" placeholder="you@example.com"></label>
+      <div class="handle-preview" aria-live="polite">
+        <span class="handle-preview-label">Your future address</span>
+        <code class="handle-preview-url">https://<span data-handle-preview>{{ username|default:'your-handle' }}</span>.vpages.site/</code>
+      </div>
+      <label class="field">
+        <span>Desired username</span>
+        <input name="username" autocomplete="off" required value="{{ username|default:'' }}" placeholder="your-handle" data-handle-input>
+      </label>
+      <label class="field">
+        <span>Email</span>
+        <input name="email" type="email" autocomplete="email" required value="{{ email|default:'' }}" placeholder="you@example.com">
+      </label>
       <div class="hp" aria-hidden="true">
         <label>Company <input name="company" tabindex="-1" autocomplete="off"></label>
       </div>
       {% if error %}<p class="error">{{ error }}</p>{% endif %}
-      <button class="btn wide" type="submit">Join the waitlist</button>
-      <p class="hint">The confirmation link expires in two days.</p>
+      <button class="btn wide" type="submit">Hold my name</button>
+      <p class="hint">We'll send a confirmation link that expires in two days.</p>
     </form>
   </section>
+
+  <footer class="landing-footer">
+    <p class="muted">vPages · Part of the vSuite family alongside vTodo and vJournal.</p>
+  </footer>
 {% endblock %}
