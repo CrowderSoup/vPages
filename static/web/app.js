@@ -55,12 +55,124 @@ document.addEventListener("click", (event) => {
   });
 });
 
-/* --- Waitlist validation scroll ------------------------------------------ */
+/* --- Waitlist validation scroll & live handle preview -------------------- */
 
 const waitlist = document.getElementById("waitlist");
 if (waitlist && waitlist.querySelector(".error")) {
   waitlist.scrollIntoView();
 }
+
+document.querySelectorAll("[data-handle-input]").forEach((input) => {
+  const form = input.closest("form") || document;
+  const targets = form.querySelectorAll("[data-handle-preview]");
+  const update = () => {
+    const clean = input.value.trim().toLowerCase().replace(/[^a-z0-9-]/g, "");
+    const display = clean || "your-handle";
+    targets.forEach((el) => {
+      el.textContent = display;
+    });
+  };
+  input.addEventListener("input", update);
+  update();
+});
+
+/* --- Landing hero showcase switcher -------------------------------------- */
+
+const heroExamples = {
+  strava: {
+    app: "Claude · Connected via MCP",
+    tool: "Published",
+    prompt: "“Update my Strava training log with this morning's 10K and publish it to vPages.”",
+    replyPrefix: "Live at ",
+    replyUrl: "you.vpages.site/strava/",
+    slug: "strava",
+    isPrivate: false,
+    badge: "Public",
+    badgeClass: "chip",
+    kicker: "Week 12 · Marathon Block",
+    title: "Strava Training Log",
+    stat: "48.2 mi",
+    visual: "bars",
+    footLeft: "Listed on you.vpages.site",
+    footRight: "Built-in privacy-first stats",
+  },
+  bingo: {
+    app: "ChatGPT · Connected via MCP",
+    tool: "Published",
+    prompt: "“Turn this Nature Bingo card into a phone-friendly web game and put it on vPages.”",
+    replyPrefix: "Live at ",
+    replyUrl: "you.vpages.site/nature-bingo/",
+    slug: "nature-bingo",
+    isPrivate: false,
+    badge: "Public",
+    badgeClass: "chip",
+    kicker: "Family Hike · Tap to mark",
+    title: "Nature Bingo",
+    stat: "4 / 6",
+    visual: "bingo",
+    footLeft: "Playable on any phone",
+    footRight: "Zero setup",
+  },
+  finance: {
+    app: "Cursor · Connected via MCP",
+    tool: "Published",
+    prompt: "“Publish this week's budget dashboard to vPages and keep it private for me and Alex.”",
+    replyPrefix: "Live at ",
+    replyUrl: "you.vpages.site/weekly-finance/",
+    slug: "weekly-finance",
+    isPrivate: true,
+    badge: "Private",
+    badgeClass: "chip copper",
+    kicker: "Private · Shared with Alex",
+    title: "Weekly Finance Report",
+    stat: "On track",
+    visual: "ledger",
+    footLeft: "Only you & alex@example.com",
+    footRight: "Private link",
+  },
+};
+
+document.querySelectorAll("[data-hero-tab]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const data = heroExamples[btn.dataset.heroTab];
+    if (!data) return;
+    document.querySelectorAll("[data-hero-tab]").forEach((b) => {
+      b.setAttribute("aria-selected", b === btn ? "true" : "false");
+    });
+    const set = (sel, val) => {
+      const el = document.querySelector(sel);
+      if (el) el.textContent = val;
+    };
+    set("[data-hero-app]", data.app);
+    set("[data-hero-tool]", data.tool);
+    set("[data-hero-prompt]", data.prompt);
+    set("[data-hero-slug]", data.slug);
+    set("[data-hero-kicker]", data.kicker);
+    set("[data-hero-title]", data.title);
+    set("[data-hero-stat]", data.stat);
+    set("[data-hero-foot-left]", data.footLeft);
+    set("[data-hero-foot-right]", data.footRight);
+    const reply = document.querySelector("[data-hero-reply]");
+    if (reply) {
+      reply.replaceChildren(document.createTextNode(data.replyPrefix));
+      const strong = document.createElement("strong");
+      strong.textContent = data.replyUrl;
+      reply.append(strong);
+    }
+    const badge = document.querySelector("[data-hero-badge]");
+    if (badge) {
+      badge.textContent = data.badge;
+      badge.className = data.badgeClass;
+    }
+    const lock = document.querySelector("[data-hero-lock]");
+    const globe = document.querySelector("[data-hero-globe]");
+    if (lock) lock.hidden = !data.isPrivate;
+    if (globe) globe.hidden = data.isPrivate;
+    document.querySelectorAll("[data-hero-visual]").forEach((el) => {
+      el.hidden = el.dataset.heroVisual !== data.visual;
+    });
+  });
+});
 
 /* --- Inline project title & slug auto-save ------------------------------- */
 

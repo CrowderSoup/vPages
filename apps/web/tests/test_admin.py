@@ -89,7 +89,7 @@ def test_revoke_and_invite_again_are_operator_actions(db):
     assert "bea@outlook.com" in mail.outbox[-1].body
 
 
-def test_google_button_is_on_the_landing_page_and_in_the_policy(db):
+def test_login_page_has_provider_buttons_and_landing_links_to_login(db):
     from django.conf import settings
 
     providers = {
@@ -99,10 +99,15 @@ def test_google_button_is_on_the_landing_page_and_in_the_policy(db):
     with override_settings(SOCIALACCOUNT_PROVIDERS=providers):
         page = Client().get("/")
         body = page.content.decode()
-        assert 'action="/accounts/google/login/"' in body
-        assert "Sign in with Google" in body
-        assert "Log in with Pocket ID" in body
+        assert body.count('href="/login/"') == 1
+        assert 'action="/accounts/google/login/"' not in body
+        assert "Sign in with Google" not in body
+        assert "Log in with Pocket ID" not in body
         assert "https://accounts.google.com" in page["Content-Security-Policy"]
+
         login = Client().get("/login/", {"next": "/_profile"})
+        login_body = login.content.decode()
+        assert "Sign in with Google" in login_body
+        assert "Continue with Pocket ID" in login_body
         assert b'action="/accounts/google/login/?next=%2F_profile"' in login.content
         assert b'action="/accounts/oidc/pocketid/login/?next=%2F_profile"' in login.content
