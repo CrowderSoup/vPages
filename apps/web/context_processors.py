@@ -51,11 +51,10 @@ class Shell:
             NavItem("Stats", reverse("stats-site"), icon="chart", current=path == "/_stats" or path.startswith("/_stats/") or "/stats/" in path),
         ]
 
-    @cached_property
-    def projects(self) -> list[NavItem]:
+    def _project_items(self, visibility: str) -> list[NavItem]:
         path = self.request.path
         rows = (
-            Project.objects.filter(owner=self.user)
+            Project.objects.filter(owner=self.user, visibility=visibility)
             .only("slug", "title", "visibility", "updated_at")
             .order_by("-updated_at", "slug")[:SIDEBAR_CAP]
         )
@@ -75,6 +74,14 @@ class Shell:
             )
             for p in rows
         ]
+
+    @cached_property
+    def public_projects(self) -> list[NavItem]:
+        return self._project_items(Project.PUBLIC)
+
+    @cached_property
+    def private_projects(self) -> list[NavItem]:
+        return self._project_items(Project.PRIVATE)
 
     @cached_property
     def shared(self) -> list[NavItem]:

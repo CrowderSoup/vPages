@@ -251,3 +251,39 @@ def test_share_requires_private(alice):
     client.post("/projects/hello/visibility/", {"visibility": "private"})
     client.post("/projects/hello/share/", {"email": "avery@example.com"})
     assert list(alice.projects.get(slug="hello").grants.values_list("email", flat=True)) == ["avery@example.com"]
+
+
+def test_sidebar_splits_public_private_and_shared_sections(alice):
+    client = Client()
+    client.force_login(alice)
+
+    # Empty account shows a Public section with the empty state and no Private/Shared sections
+    # (not tied to saved collapse state, so the hint can't be hidden).
+    empty_body = client.get("/").content.decode()
+    assert "<summary>Public</summary>" in empty_body
+    assert 'data-sidebar-section="public"' not in empty_body
+    assert "Nothing published yet." in empty_body
+    assert 'data-sidebar-section="private"' not in empty_body
+    assert 'data-sidebar-section="shared"' not in empty_body
+
+    # Publish one public, one private, and receive one shared project
+    services.publish(alice, "blog", [{"path": "index.html", "text": "hi"}], "public", title="My Blog")
+    services.publish(alice, "notes", [{"path": "index.html", "text": "shh"}], "private", title="Secret Notes")
+    other = User.objects.create_user("sam", email="sam@example.com", handle="sam")
+    services.publish(other, "roadmap", [{"path": "index.html", "text": "plan"}], "private", title="Roadmap")
+    services.add_grant(other, "roadmap", "alice@example.com")
+
+    for path in ("/", "/_stats"):
+        response = client.get(path)
+        assert response.status_code == 200
+        body = response.content.decode()
+        pub_idx = body.index('data-sidebar-section="public"')
+        priv_idx = body.index('data-sidebar-section="private"')
+        shared_idx = body.index('data-sidebar-section="shared"')
+        assert pub_idx < priv_idx < shared_idx
+        assert "My Blog" in body[pub_idx:priv_idx]
+        assert "Secret Notes" not in body[pub_idx:priv_idx]
+        assert "Secret Notes" in body[priv_idx:shared_idx]
+        assert "My Blog" not in body[priv_idx:shared_idx]
+        assert "Roadmap" in body[shared_idx:]
+        assert "<summary>Your pages</summary>" not in body

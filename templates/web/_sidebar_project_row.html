@@ -1,0 +1,11 @@
+      <div class="frame-project-row">
+        <a class="frame-link" href="{{ item.url }}"{% if item.current %} aria-current="page"{% endif %}>
+          <svg class="i sm {% if item.private %}copper{% else %}teal{% endif %}" aria-hidden="true"><use href="#i-{{ item.icon }}"/></svg>
+          <span class="name">{{ item.name }}</span>
+        </a>
+        {% if item.external_url %}
+        <a class="frame-project-ext" href="{{ item.external_url }}" target="_blank" rel="noopener" title="Open live page" aria-label="Open {{ item.name }} live">
+          <svg class="i xs" aria-hidden="true"><use href="#i-external"/></svg>
+        </a>
+        {% endif %}
+      </div>
