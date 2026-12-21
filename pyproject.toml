@@ -15,6 +15,7 @@ dependencies = [
     "uvicorn>=0.32",
     "sentry-sdk[django]>=2.75,<3",
     "pyroscope-io==1.4.0",
+    "playwright>=1.66.1",
 ]
 
 [dependency-groups]

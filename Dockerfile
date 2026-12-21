@@ -14,11 +14,14 @@ FROM python:3.13.16-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PATH="/app/.venv/bin:$PATH"
+    PATH="/app/.venv/bin:$PATH" \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 WORKDIR /app
 COPY --from=build /app /app
 
-RUN useradd --system --no-create-home app
+RUN playwright install --with-deps chromium-headless-shell \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --no-create-home app
 USER app
 
 EXPOSE 8000

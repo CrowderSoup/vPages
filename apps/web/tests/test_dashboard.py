@@ -80,7 +80,7 @@ def test_dashboard_saves_a_name_without_reloading(alice):
     assert body["url"] == "http://alice.testserver/notes/"
     assert body["former_slugs"] == ["hello"]
     assert body["updated_at"] == project.updated_at.isoformat()
-    page = client.get("/").content.decode()
+    page = client.get("/projects/notes/?tab=settings").content.decode()
     assert "Name saved." not in page
     assert 'class="save-note"' in page
     assert 'data-slug="notes"' in page
@@ -106,7 +106,7 @@ def test_dashboard_saves_a_title_and_a_new_slug(alice):
     project = alice.projects.get()
     assert project.title == "Field notes"
     assert project.slug == "notes"
-    body = client.get("/").content.decode()
+    body = client.get("/projects/notes/?tab=settings").content.decode()
     assert "Name saved." in body
     assert "Field notes" in body
     assert "http://alice.testserver/notes/" in body
@@ -114,13 +114,13 @@ def test_dashboard_saves_a_title_and_a_new_slug(alice):
     assert "Old addresses: hello" in body
     assert 'aria-label="Title"' in body
     assert 'aria-label="Slug"' in body
-    assert 'name="visibility" value="private"' in body
-    assert "<select" not in body
     assert 'aria-label="Delete notes"' in body
+    access_body = client.get("/projects/notes/?tab=access").content.decode()
+    assert 'name="visibility" value="private"' in access_body
     services.publish(alice, "other", [{"path": "index.html", "text": "x"}], "public")
     client.post("/projects/notes/details/", {"title": "Field notes", "slug": "other"})
     assert alice.projects.get(pk=project.pk).slug == "notes"
-    assert "already a project" in client.get("/").content.decode()
+    assert "already a project" in client.get("/projects/notes/?tab=settings").content.decode()
 
 
 def test_visibility_toggle_keeps_the_allowlist(alice):
@@ -133,7 +133,7 @@ def test_visibility_toggle_keeps_the_allowlist(alice):
     project = alice.projects.get(slug="hello")
     assert project.visibility == "public"
     assert list(project.grants.values_list("email", flat=True)) == ["avery@example.com"]
-    body = client.get("/").content.decode()
+    body = client.get("/projects/hello/?tab=access").content.decode()
     assert 'name="visibility" value="private"' in body
     assert 'aria-label="Make private"' in body
     client.post("/projects/hello/visibility/", {"visibility": "private"})

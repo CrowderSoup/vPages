@@ -5,6 +5,7 @@ from .settings import *  # noqa: F403
 
 SECRET_KEY = "test"
 DEBUG = True
+PREVIEW_ENABLED = False
 FILE_STORE = "local"
 FILE_STORE_DIR = Path(tempfile.mkdtemp(prefix="vpages-files-"))
 STATIC_ROOT = Path(tempfile.mkdtemp(prefix="vpages-static-"))

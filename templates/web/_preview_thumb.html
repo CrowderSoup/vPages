@@ -1,0 +1,10 @@
+{# Hero preview thumbnail: real server screenshot when available, or a clean vSuite fallback card. #}
+{% if preview_url %}
+  <img class="preview-img" src="{{ preview_url }}" alt="Preview of {{ project.title|default:project.slug }}" loading="lazy" decoding="async">
+{% else %}
+  <div class="preview-fallback {{ project.visibility }}" aria-hidden="true">
+    <span class="preview-fallback-fold"></span>
+    <span class="preview-fallback-monogram">{{ project.title|default:project.slug|slice:":2"|upper }}</span>
+    <span class="preview-fallback-slug">/{{ project.slug }}</span>
+  </div>
+{% endif %}

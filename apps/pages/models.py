@@ -16,8 +16,18 @@ class Project(models.Model):
     slug = models.CharField(max_length=63)
     title = models.CharField(max_length=80, blank=True, default="")
     visibility = models.CharField(max_length=16, choices=VISIBILITY, default=PUBLIC)
+    preview_key = models.CharField(max_length=255, blank=True, default="")
+    preview_content_type = models.CharField(max_length=64, blank=True, default="")
+    preview_updated_at = models.DateTimeField(null=True, blank=True)
+    preview_due_at = models.DateTimeField(null=True, blank=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    @property
+    def preview_version(self) -> str:
+        if not self.preview_updated_at:
+            return ""
+        return str(int(self.preview_updated_at.timestamp()))
 
     class Meta:
         constraints = [

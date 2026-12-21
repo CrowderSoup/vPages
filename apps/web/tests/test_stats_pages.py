@@ -50,10 +50,14 @@ def test_dashboard_cards_show_the_last_30_days(alice):
     services.publish(alice, "fresh", [{"path": "index.html", "text": "hi"}], "public")
     body = _client(alice).get("/").content.decode()
     assert 'href="/projects/hello/stats/"' in body
-    assert "<b>41</b>" in body and "<b>21</b>" in body
+    assert "41" in body and "21 visits" in body
     assert 'class="spark"' in body
-    assert "No visits in the last 30 days" in body  # fresh
+    assert "0 views" in body  # fresh
     _no_inline_styles(body)
+
+    detail_body = _client(alice).get("/projects/fresh/").content.decode()
+    assert "No visits in the last 30 days" in detail_body
+    _no_inline_styles(detail_body)
 
 
 def test_project_stats_page(alice):

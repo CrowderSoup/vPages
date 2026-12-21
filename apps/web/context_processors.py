@@ -25,6 +25,7 @@ class NavItem:
     meta: str = ""
     private: bool = False
     external: bool = False
+    external_url: str = ""
 
 
 class Shell:
@@ -52,6 +53,7 @@ class Shell:
 
     @cached_property
     def projects(self) -> list[NavItem]:
+        path = self.request.path
         rows = (
             Project.objects.filter(owner=self.user)
             .only("slug", "title", "visibility", "updated_at")
@@ -60,10 +62,12 @@ class Shell:
         return [
             NavItem(
                 name=p.title or p.slug,
-                url=services.project_url(self.user.handle, p.slug),
+                url=reverse("project-detail", args=[p.slug]),
+                external_url=services.project_url(self.user.handle, p.slug),
                 icon="lock" if p.visibility == Project.PRIVATE else "globe",
+                current=path == f"/projects/{p.slug}/" or path.startswith(f"/projects/{p.slug}/"),
                 private=p.visibility == Project.PRIVATE,
-                external=True,
+                external=False,
             )
             for p in rows
         ]

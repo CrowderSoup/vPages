@@ -1,0 +1,270 @@
+{% extends "base.html" %}
+{% load ui %}
+{% block title %}{{ project.title|default:project.slug }} · vPages{% endblock %}
+{% block body %}dash detail-page{% endblock %}
+{% block content %}
+  <a class="crumb" href="{% url 'home' %}"><svg class="i sm" aria-hidden="true"><use href="#i-chevron"/></svg>Your pages</a>
+
+  <div class="detail-shell" data-slug="{{ project.slug }}">
+    <header class="detail-head">
+      <div class="detail-thumb">
+        {% include "web/_preview_thumb.html" with project=project preview_url=preview_url %}
+      </div>
+      <div class="detail-head-copy">
+        <div class="detail-title-row">
+          <h1 class="frame-title" data-project-title>{{ project.title|default:project.slug }}</h1>
+          <span class="chip{% if project.visibility == 'private' %} copper{% endif %}">
+            <span class="vis-dot {{ project.visibility }}" aria-hidden="true"></span>
+            {{ project.get_visibility_display }}
+          </span>
+        </div>
+        <p class="detail-sub">
+          <code data-project-url>{{ url|cut:"https://"|cut:"http://" }}</code>
+          <span aria-hidden="true">·</span>
+          <time class="updated" datetime="{{ project.updated_at|date:'c' }}">Updated {{ project.updated_at|date:"M j, Y, g:i A" }} UTC</time>
+        </p>
+      </div>
+      <div class="frame-actions">
+        <button class="btn quiet" type="button" data-copy="{{ url }}" data-project-url>
+          <svg class="i sm" aria-hidden="true"><use href="#i-copy"/></svg>
+          Copy
+        </button>
+        <a class="btn" data-project-url href="{{ url }}" target="_blank" rel="noopener">
+          <svg class="i sm" aria-hidden="true"><use href="#i-external"/></svg>
+          Open live
+        </a>
+      </div>
+    </header>
+
+    <nav class="detail-tabs" aria-label="Page sections">
+      <a class="detail-tab" href="{% url 'project-detail' project.slug %}"{% if tab == 'overview' %} aria-current="page"{% endif %}>
+        <svg class="i xs" aria-hidden="true"><use href="#i-globe"/></svg>
+        <span>Overview</span>
+      </a>
+      <a class="detail-tab" href="{% url 'project-detail' project.slug %}?tab=access"{% if tab == 'access' %} aria-current="page"{% endif %}>
+        <svg class="i xs" aria-hidden="true"><use href="#i-people"/></svg>
+        <span>Access &amp; Sharing</span>
+        {% if project.visibility == 'private' and allowlist %}<span class="detail-tab-count">{{ allowlist|length }}</span>{% endif %}
+      </a>
+      <a class="detail-tab" href="{% url 'project-detail' project.slug %}?tab=files"{% if tab == 'files' %} aria-current="page"{% endif %}>
+        <svg class="i xs" aria-hidden="true"><use href="#i-file"/></svg>
+        <span>Files</span>
+        <span class="detail-tab-count">{{ files|length }}</span>
+      </a>
+      <a class="detail-tab" href="{% url 'project-detail' project.slug %}?tab=settings"{% if tab == 'settings' %} aria-current="page"{% endif %}>
+        <svg class="i xs" aria-hidden="true"><use href="#i-settings"/></svg>
+        <span>Settings</span>
+      </a>
+    </nav>
+
+    {% if tab == 'overview' %}
+      <section class="detail-metrics" aria-label="Page metrics">
+        <div class="detail-metric">
+          <div class="detail-metric-label">30-day views</div>
+          <div class="detail-metric-val">
+            {% if stats %}{{ stats.views|num }}{% else %}0{% endif %}
+            {% if stats and stats.views %}{% delta stats.change stats.views %}{% endif %}
+          </div>
+        </div>
+        <div class="detail-metric">
+          <div class="detail-metric-label">30-day visits</div>
+          <div class="detail-metric-val">{% if stats %}{{ stats.visits|num }}{% else %}0{% endif %}</div>
+          <div class="detail-metric-sub">unique browsers / day</div>
+        </div>
+        <div class="detail-metric">
+          <div class="detail-metric-label">Published bundle</div>
+          <div class="detail-metric-val">{{ total_bytes|filesize }}</div>
+          <div class="detail-metric-sub">{{ files|length }} file{{ files|length|pluralize }}</div>
+        </div>
+      </section>
+
+      <div class="detail-overview-grid">
+        <div class="browser-frame">
+          <div class="browser-chrome">
+            <div class="browser-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+            <code class="browser-url">{{ url|cut:"https://"|cut:"http://" }}</code>
+            <form method="post" action="{% url 'project-preview-refresh' project.slug %}" class="inline-form">
+              {% csrf_token %}
+              <button class="btn-sm quiet" type="submit" title="Queue a fresh screenshot">
+                <svg class="i xs" aria-hidden="true"><use href="#i-refresh"/></svg>
+                {% if preview_pending %}Queued{% else %}Refresh{% endif %}
+              </button>
+            </form>
+          </div>
+          <div class="browser-stage">
+            {% include "web/_preview_thumb.html" with project=project preview_url=preview_url %}
+          </div>
+          {% if preview_pending %}
+            <div class="browser-foot">Preview capture queued — updates automatically once recent edits settle.</div>
+          {% elif not preview_url %}
+            <div class="browser-foot">No screenshot captured yet. Click <strong>Refresh</strong> to queue one.</div>
+          {% endif %}
+        </div>
+
+        <div class="detail-side">
+          <section class="card panel">
+            <div class="panel-head">
+              <h2>30-day trend</h2>
+              <a class="btn-sm quiet" href="{% url 'project-stats' project.slug %}">Full stats</a>
+            </div>
+            {% if spark %}
+              <div class="detail-spark">{{ spark }}</div>
+            {% else %}
+              <p class="muted">No visits in the last 30 days. Views show up here as soon as someone opens it.</p>
+            {% endif %}
+            <div class="detail-access-note">
+              {% if project.visibility == 'private' %}
+                <strong>Private:</strong>
+                {% if allowlist %}
+                  Shared with {{ allowlist|length }} {{ allowlist|length|pluralize:"person,people" }}.
+                {% else %}
+                  Only you (and your MCP agents).
+                {% endif %}
+              {% else %}
+                <strong>Public:</strong> Listed on your public profile and open to anyone with the link.
+              {% endif %}
+              <a href="{% url 'project-detail' project.slug %}?tab=access">Manage access</a>
+            </div>
+            <div class="linkrow">
+              <code data-project-url>{{ url }}</code>
+              <button class="btn-sm quiet" type="button" data-copy="{{ url }}" data-project-url>Copy</button>
+            </div>
+          </section>
+        </div>
+      </div>
+
+    {% elif tab == 'access' %}
+      <div class="detail-narrow stack">
+        <section class="card panel">
+          <h2>Visibility</h2>
+          <p class="muted">Control who can open this page. Switching to public keeps your saved allowlist intact if you make it private again.</p>
+          <form method="post" action="{% url 'project-visibility' project.slug %}" class="vis-form">
+            {% csrf_token %}
+            <input type="hidden" name="next" value="{% url 'project-detail' project.slug %}?tab=access">
+            <input type="hidden" name="visibility" value="{% if project.visibility == 'public' %}private{% else %}public{% endif %}">
+            <button class="switch {{ project.visibility }}" type="submit" aria-pressed="{% if project.visibility == 'public' %}true{% else %}false{% endif %}" aria-label="{% if project.visibility == 'public' %}Make private{% else %}Make public{% endif %}">
+              <span class="knob" aria-hidden="true"></span>
+              {{ project.get_visibility_display }}
+            </button>
+            <span class="hint">Click to switch to {% if project.visibility == 'public' %}Private{% else %}Public{% endif %}.</span>
+          </form>
+        </section>
+
+        {% if project.visibility == 'private' %}
+          <section class="card panel">
+            <h2>Shared with</h2>
+            {% if not allowlist %}
+              <p class="muted share-only-you">Only you (and your MCP agents) can open this page.</p>
+            {% else %}
+              <ul class="chips">
+                {% for email in allowlist %}
+                  <li>
+                    <span class="chip plain">{{ email }}</span>
+                    <form method="post" action="{% url 'project-unshare' project.slug %}">
+                      {% csrf_token %}
+                      <input type="hidden" name="next" value="{% url 'project-detail' project.slug %}?tab=access">
+                      <input type="hidden" name="email" value="{{ email }}">
+                      <button class="btn-inline danger" type="submit">Remove</button>
+                    </form>
+                  </li>
+                {% endfor %}
+              </ul>
+            {% endif %}
+            <form class="inline" method="post" action="{% url 'project-share' project.slug %}">
+              {% csrf_token %}
+              <input type="hidden" name="next" value="{% url 'project-detail' project.slug %}?tab=access">
+              <label>Email <input name="email" type="email" placeholder="person@example.com" required></label>
+              <button class="btn-sm" type="submit">Share</button>
+            </form>
+          </section>
+
+          <section class="card panel">
+            <h2>Temporary view link</h2>
+            <p class="muted">Mint a 2-minute signed link to open this private page in another browser without signing in.</p>
+            {% if temp_view_link %}
+              <div class="linkrow">
+                <code>{{ temp_view_link.url }}</code>
+                <button class="btn-sm quiet" type="button" data-copy="{{ temp_view_link.url }}">Copy</button>
+                <a class="btn-sm quiet" href="{{ temp_view_link.url }}" target="_blank" rel="noopener">Open</a>
+              </div>
+            {% endif %}
+            <form method="post" action="{% url 'project-view-link' project.slug %}">
+              {% csrf_token %}
+              <button class="btn-sm quiet" type="submit">
+                <svg class="i xs" aria-hidden="true"><use href="#i-link"/></svg>
+                Create temporary link
+              </button>
+            </form>
+          </section>
+        {% endif %}
+      </div>
+
+    {% elif tab == 'files' %}
+      <section class="card panel detail-wide">
+        <div class="panel-head">
+          <h2>Published files</h2>
+          <span class="chip plain">{{ files|length }} file{{ files|length|pluralize }} · {{ total_bytes|filesize }}</span>
+        </div>
+        <ul class="file-manifest">
+          {% for item in files %}
+            <li>
+              <span class="file-path">
+                <svg class="i xs" aria-hidden="true"><use href="#i-file"/></svg>
+                <code>{{ item.path }}</code>
+              </span>
+              <span class="file-meta">
+                <span>{{ item.content_type }}</span>
+                <span aria-hidden="true">·</span>
+                <span>{{ item.size|filesize }}</span>
+                {% if item.sha256 %}
+                  <span aria-hidden="true">·</span>
+                  <code class="file-sha">{{ item.sha256|slice:":8" }}</code>
+                {% endif %}
+              </span>
+            </li>
+          {% endfor %}
+        </ul>
+      </section>
+
+    {% elif tab == 'settings' %}
+      <div class="detail-narrow stack">
+        <section class="card panel">
+          <h2>Title &amp; Address</h2>
+          <p class="muted">Changing the slug keeps this project and redirects the old address automatically.</p>
+          <form class="names settings-names" method="post" action="{% url 'project-details' project.slug %}">
+            {% csrf_token %}
+            <input type="hidden" name="next" value="{% url 'project-detail' project.slug %}?tab=settings">
+            <label class="field">
+              <span>Title</span>
+              <input class="title" name="title" maxlength="80" autocomplete="off" aria-label="Title" placeholder="{{ project.slug }}" value="{{ project.title }}">
+            </label>
+            <label class="field">
+              <span>Slug</span>
+              <input class="slug" name="slug" maxlength="63" required autocapitalize="none" spellcheck="false" autocomplete="off" aria-label="Slug" title="The address. Changing it keeps this project, and the old address redirects." value="{{ project.slug }}">
+            </label>
+            <p class="hint" data-former {% if not aliases %}hidden{% endif %}>{% if aliases %}Old addresses: {% for alias in aliases %}{{ alias }}{% if not forloop.last %}, {% endif %}{% endfor %}.{% endif %}</p>
+            <div class="actions">
+              <button class="btn-sm" type="submit">Save changes</button>
+              <p class="save-note" role="status"></p>
+            </div>
+          </form>
+        </section>
+
+        <section class="frame-settings-card-danger">
+          <div class="frame-settings-row">
+            <div class="frame-settings-row-copy">
+              <div class="frame-settings-row-label danger-label">Delete this page</div>
+              <p class="frame-settings-row-desc">Permanently removes <code>/{{ project.slug }}</code>, its {{ files|length }} file{{ files|length|pluralize }}, and all stats.</p>
+            </div>
+            <div class="frame-settings-row-control">
+              <a class="btn-sm danger" href="{% url 'project-delete' project.slug %}" aria-label="Delete {{ project.slug }}">
+                <svg class="i xs" aria-hidden="true"><use href="#i-trash"/></svg>
+                Delete {{ project.slug }}
+              </a>
+            </div>
+          </div>
+        </section>
+      </div>
+    {% endif %}
+  </div>
+{% endblock %}

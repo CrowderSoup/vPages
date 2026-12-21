@@ -3,7 +3,12 @@ function showUpdated(node, iso) {
   const when = new Date(node.dateTime);
   if (Number.isNaN(when.getTime())) return;
   const date = { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" };
-  node.textContent = `Updated ${new Intl.DateTimeFormat(undefined, { ...date, timeZoneName: "short" }).format(when)}`;
+  if (node.hasAttribute("data-compact")) {
+    const short = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(when);
+    node.textContent = short;
+  } else {
+    node.textContent = `Updated ${new Intl.DateTimeFormat(undefined, { ...date, timeZoneName: "short" }).format(when)}`;
+  }
   node.title = `Updated ${new Intl.DateTimeFormat(undefined, { ...date, timeZone: "UTC", timeZoneName: "short" }).format(when)}`;
 }
 
@@ -176,40 +181,47 @@ document.querySelectorAll("[data-hero-tab]").forEach((btn) => {
 
 /* --- Inline project title & slug auto-save ------------------------------- */
 
-function applyProject(article, data) {
-  const from = article.dataset.slug;
+function applyProject(scope, data) {
+  if (!scope) return;
+  const from = scope.dataset.slug;
   const to = data.slug;
   if (from && to && from !== to) {
     const prefix = `/projects/${from}/`;
     const next = `/projects/${to}/`;
-    article.querySelectorAll("[href], [action]").forEach((node) => {
+    scope.querySelectorAll("[href], [action]").forEach((node) => {
       const attr = node.hasAttribute("action") ? "action" : "href";
       const value = node.getAttribute(attr);
       if (value && value.startsWith(prefix)) node.setAttribute(attr, next + value.slice(prefix.length));
     });
-    const remove = article.querySelector("a.icon.danger");
+    const remove = scope.querySelector("a.danger, a.icon.danger");
     if (remove) remove.setAttribute("aria-label", `Delete ${to}`);
+    if (window.location.pathname.startsWith(prefix)) {
+      const updatedUrl = next + window.location.pathname.slice(prefix.length) + window.location.search;
+      window.history.replaceState(null, "", updatedUrl);
+    }
   }
-  if (to) article.dataset.slug = to;
-  const title = article.querySelector("input.title");
+  if (to) scope.dataset.slug = to;
+  const heading = scope.querySelector("[data-project-title]");
+  if (heading) heading.textContent = data.title || data.slug;
+  const title = scope.querySelector("input.title");
   if (title && to) title.placeholder = to;
-  article.querySelectorAll("[data-project-url]").forEach((node) => {
+  scope.querySelectorAll("[data-project-url]").forEach((node) => {
     if (node.hasAttribute("href")) node.setAttribute("href", data.url);
     if (node.hasAttribute("data-copy")) node.setAttribute("data-copy", data.url);
-    if (node.tagName === "CODE") node.textContent = data.url;
+    if (node.tagName === "CODE") node.textContent = data.url.replace(/^https?:\/\//, "");
   });
-  const former = article.querySelector("[data-former]");
+  const former = scope.querySelector("[data-former]");
   if (former) {
     const names = data.former_slugs || [];
     former.hidden = names.length === 0;
     former.textContent = names.length ? `Old addresses: ${names.join(", ")}.` : "";
   }
-  const time = article.querySelector("time.updated");
+  const time = scope.querySelector("time.updated");
   if (time && data.updated_at) showUpdated(time, data.updated_at);
 }
 
 document.querySelectorAll("form.names").forEach((form) => {
-  const article = form.closest("article");
+  const scope = form.closest("[data-slug]");
   const note = form.querySelector(".save-note");
   let savedTitle = form.elements.title.value;
   let savedSlug = form.elements.slug.value;
@@ -265,7 +277,7 @@ document.querySelectorAll("form.names").forEach((form) => {
         }
         return;
       }
-      applyProject(article, data);
+      applyProject(scope, data);
       if (form.elements.title.value === sentTitle) form.elements.title.value = data.title;
       if (form.elements.slug.value === sentSlug) form.elements.slug.value = data.slug;
       savedTitle = data.title;
@@ -310,23 +322,80 @@ document.querySelectorAll("form.names").forEach((form) => {
 document.querySelectorAll("[data-copy]").forEach((button) => {
   button.addEventListener("click", async () => {
     const url = button.getAttribute("data-copy");
+    const isIconOnly = button.classList.contains("btn-icon");
     const original = button.textContent;
+    const originalTitle = button.getAttribute("title") || "";
     try {
       await navigator.clipboard.writeText(url);
-      button.textContent = "Copied";
+      if (isIconOnly) {
+        button.classList.add("copied");
+        button.setAttribute("title", "Copied!");
+      } else {
+        button.textContent = "Copied";
+      }
     } catch {
       const field = button.parentElement.querySelector("input, code");
       if (field && field.select) {
         field.focus();
         field.select();
       }
-      button.textContent = "Select the URL";
+      if (!isIconOnly) button.textContent = "Select the URL";
     }
     window.setTimeout(() => {
-      button.textContent = original;
+      if (isIconOnly) {
+        button.classList.remove("copied");
+        if (originalTitle) button.setAttribute("title", originalTitle);
+      } else {
+        button.textContent = original;
+      }
     }, 1600);
   });
 });
+
+/* --- Workspace Shelf filter, search & sort ------------------------------- */
+
+const shelfGrid = document.querySelector("[data-shelf-grid]");
+if (shelfGrid) {
+  const cards = Array.from(shelfGrid.querySelectorAll(".shelf-card"));
+  const filterBtns = document.querySelectorAll("[data-shelf-toolbar] [data-filter]");
+  const searchInput = document.querySelector("[data-shelf-search]");
+  const sortSelect = document.querySelector("[data-shelf-sort]");
+  const emptyMsg = document.querySelector("[data-shelf-empty]");
+  let activeFilter = "all";
+
+  function updateShelf() {
+    const query = (searchInput ? searchInput.value : "").trim().toLowerCase();
+    const sortBy = sortSelect ? sortSelect.value : "updated";
+    const sorted = [...cards].sort((a, b) => {
+      if (sortBy === "views") return Number(b.dataset.views) - Number(a.dataset.views);
+      if (sortBy === "name") return (a.dataset.title || "").localeCompare(b.dataset.title || "");
+      return Number(b.dataset.updated) - Number(a.dataset.updated);
+    });
+    let visible = 0;
+    for (const card of sorted) {
+      const visOk = activeFilter === "all" || card.dataset.visibility === activeFilter;
+      const textOk =
+        !query ||
+        (card.dataset.title || "").includes(query) ||
+        (card.dataset.slug || "").includes(query);
+      const show = visOk && textOk;
+      card.hidden = !show;
+      if (show) visible += 1;
+      shelfGrid.appendChild(card);
+    }
+    if (emptyMsg) emptyMsg.hidden = visible > 0;
+  }
+
+  filterBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      activeFilter = btn.dataset.filter || "all";
+      filterBtns.forEach((b) => b.setAttribute("aria-pressed", b === btn ? "true" : "false"));
+      updateShelf();
+    });
+  });
+  if (searchInput) searchInput.addEventListener("input", updateShelf);
+  if (sortSelect) sortSelect.addEventListener("change", updateShelf);
+}
 
 /* --- Stats chart tooltip -------------------------------------------------- */
 /* The SVG is drawn on the server; data-days is "date,views,visits;…". */

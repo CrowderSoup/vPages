@@ -22,6 +22,7 @@ from django.db.models import Sum
 from django.http import Http404
 from django.utils import timezone
 
+from . import previews
 from .content import content_type_for, is_text_content_type, suffix_rejected
 from .models import Project, ProjectAlias, ProjectFile, ProjectGrant, Upload, UploadStage
 from .names import RESERVED, is_label, normalize_label
@@ -309,7 +310,8 @@ def publish(
         if staged.upload is None:
             continue
         staged.upload.consume(now)
-    project.save(update_fields=["updated_at"])
+    project.preview_due_at = now + timedelta(seconds=settings.PREVIEW_DEBOUNCE_SECONDS)
+    project.save(update_fields=["updated_at", "preview_due_at"])
 
     def _drop_old():
         for key in old_keys:
@@ -317,6 +319,7 @@ def publish(
                 store.delete(key)
 
     transaction.on_commit(_drop_old)
+    transaction.on_commit(previews.notify_worker)
     return project
 
 
@@ -853,6 +856,8 @@ def delete_project(user, slug: str, token: str) -> dict:
         )
     summary = _summary(project)
     keys = list(project.files.values_list("storage_key", flat=True))
+    if project.preview_key:
+        keys.append(project.preview_key)
     project.delete()
     store = get_store()
 

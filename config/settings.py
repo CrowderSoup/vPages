@@ -286,6 +286,16 @@ MAX_FILES_PER_PROJECT = env.int("MAX_FILES_PER_PROJECT", default=200)
 # A staged upload is one published file, sent as the raw request body.
 DATA_UPLOAD_MAX_MEMORY_SIZE = MAX_FILE_BYTES
 
+# Server-rendered hero preview thumbnails (Playwright Chromium).
+# Each publish pushes preview_due_at forward by PREVIEW_DEBOUNCE_SECONDS so rapid
+# edits coalesce into a single screenshot.
+PREVIEW_ENABLED = env.bool("PREVIEW_ENABLED", default=not DEBUG)
+PREVIEW_DEBOUNCE_SECONDS = env.int("PREVIEW_DEBOUNCE_SECONDS", default=30)
+PREVIEW_VIEWPORT_WIDTH = env.int("PREVIEW_VIEWPORT_WIDTH", default=1200)
+PREVIEW_VIEWPORT_HEIGHT = env.int("PREVIEW_VIEWPORT_HEIGHT", default=750)
+PREVIEW_CAPTURE_TIMEOUT_MS = env.int("PREVIEW_CAPTURE_TIMEOUT_MS", default=15_000)
+PREVIEW_SETTLE_MS = env.int("PREVIEW_SETTLE_MS", default=600)
+
 # Resend SMTP. Username is the literal "resend". The password is the API key.
 EMAIL_BACKEND = env("EMAIL_BACKEND", default="django.core.mail.backends.console.EmailBackend")
 EMAIL_HOST = env("EMAIL_HOST", default="")

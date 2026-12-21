@@ -14,7 +14,7 @@ from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.views.decorators.http import require_http_methods, require_POST, require_safe
 
-from apps.pages import services
+from apps.pages import previews, services
 from apps.pages.access import (
     accept_url,
     can_view,
@@ -58,20 +58,50 @@ def home(request):
     return render(request, "web/landing.html")
 
 
+def _preview_url(project: Project) -> str:
+    if not project.preview_key:
+        return ""
+    base = reverse("project-preview", args=[project.slug])
+    version = project.preview_version
+    return f"{base}?v={version}" if version else base
+
+
 def _dashboard(request):
     projects = []
     month = stats_queries.parse_range("30d")
     stats_queries.catch_up(month.today)
     numbers = {row["project"].id: row for row in stats_queries.projects(request.user, month)}
-    for project in Project.objects.filter(owner=request.user).prefetch_related("files", "grants", "aliases"):
+    public_count = 0
+    private_count = 0
+    total_views_30d = 0
+    total_visits_30d = 0
+    for project in (
+        Project.objects.filter(owner=request.user)
+        .prefetch_related("files", "grants", "aliases")
+        .order_by("-updated_at", "slug")
+    ):
         found = numbers.get(project.id)
+        if project.visibility == Project.PRIVATE:
+            private_count += 1
+        else:
+            public_count += 1
+        views_count = found["views"] if found else 0
+        visits_count = found["visits"] if found else 0
+        total_views_30d += views_count
+        total_visits_30d += visits_count
+        files = list(project.files.all())
         projects.append(
             {
                 "project": project,
                 "url": services.project_url(request.user.handle, project.slug),
-                "bytes": sum(f.size for f in project.files.all()),
+                "detail_url": reverse("project-detail", args=[project.slug]),
+                "preview_url": _preview_url(project),
+                "preview_pending": bool(project.preview_due_at),
+                "bytes": sum(f.size for f in files),
+                "file_count": len(files),
                 "allowlist": [g.email for g in project.grants.all()],
                 "stats": found,
+                "views": views_count,
                 "spark": stats_charts.spark(found["daily"]) if found and found["views"] else None,
             }
         )
@@ -82,6 +112,14 @@ def _dashboard(request):
         {
             "projects": projects,
             "shared_projects": shared_projects,
+            "summary": {
+                "total": len(projects),
+                "public": public_count,
+                "private": private_count,
+                "views_30d": total_views_30d,
+                "visits_30d": total_visits_30d,
+                "shared_count": len(shared_projects),
+            },
             "profile_url": profile_url(request.user.handle),
             "picture_version": picture_version(request.user),
             "mcp_url": settings.MCP_RESOURCE_URL,
@@ -90,6 +128,119 @@ def _dashboard(request):
             ).exists(),
         },
     )
+
+
+DETAIL_TABS = ("overview", "access", "files", "settings")
+
+
+@parent_only
+@login_required
+@require_safe
+def project_detail(request, slug):
+    try:
+        project = services.get_owned(request.user, slug)
+    except ValidationError:
+        raise Http404() from None
+    tab = request.GET.get("tab", "overview")
+    if tab not in DETAIL_TABS:
+        tab = "overview"
+    if project.slug != slug:
+        dest = reverse("project-detail", args=[project.slug])
+        return redirect(f"{dest}?tab={tab}" if tab != "overview" else dest)
+
+    month = stats_queries.parse_range("30d")
+    stats_queries.catch_up(month.today)
+    numbers = {row["project"].id: row for row in stats_queries.projects(request.user, month)}
+    found = numbers.get(project.id)
+    files = sorted(project.files.all(), key=lambda item: item.path)
+    allowlist = sorted(g.email for g in project.grants.all())
+    aliases = sorted(a.slug for a in project.aliases.all())
+    temp_view_link = request.session.pop(f"temp_view_link:{project.id}", None)
+    return render(
+        request,
+        "web/project_detail.html",
+        {
+            "project": project,
+            "tab": tab,
+            "url": services.project_url(request.user.handle, project.slug),
+            "preview_url": _preview_url(project),
+            "preview_pending": bool(project.preview_due_at),
+            "files": files,
+            "total_bytes": sum(f.size for f in files),
+            "allowlist": allowlist,
+            "aliases": aliases,
+            "stats": found,
+            "spark": stats_charts.spark(found["daily"]) if found and found["views"] else None,
+            "temp_view_link": temp_view_link,
+        },
+    )
+
+
+@parent_only
+@login_required
+@require_http_methods(["GET", "HEAD"])
+def project_preview(request, slug):
+    try:
+        project = services.get_owned(request.user, slug)
+    except ValidationError:
+        raise Http404() from None
+    if not project.preview_key:
+        raise Http404()
+    try:
+        body = get_store().get(project.preview_key)
+    except FileNotFoundError:
+        raise Http404() from None
+    response = HttpResponse(
+        b"" if request.method == "HEAD" else body,
+        content_type=project.preview_content_type or "image/jpeg",
+    )
+    response["Content-Length"] = str(len(body))
+    response["X-Content-Type-Options"] = "nosniff"
+    response["Content-Security-Policy"] = "default-src 'none'"
+    response["Cache-Control"] = "private, max-age=3600"
+    response["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+@parent_only
+@login_required
+@require_POST
+def project_preview_refresh(request, slug):
+    try:
+        project = services.get_owned(request.user, slug)
+    except ValidationError:
+        raise Http404() from None
+    previews.schedule_preview(project, delay_seconds=0)
+    messages.success(request, "Preview refresh queued.")
+    return redirect("project-detail", slug=project.slug)
+
+
+@parent_only
+@login_required
+@require_POST
+def project_view_link(request, slug):
+    wants_json = "application/json" in request.headers.get("Accept", "")
+    try:
+        project = services.get_owned(request.user, slug)
+        link = services.create_view_link(request.user, str(project.id))
+    except ValidationError as exc:
+        if wants_json:
+            return JsonResponse({"error": exc.messages[0]}, status=400)
+        messages.error(request, exc.messages[0])
+        return redirect("home")
+    if wants_json:
+        return JsonResponse(link)
+    request.session[f"temp_view_link:{project.id}"] = link
+    messages.success(request, "Temporary view link created (valid for 2 minutes).")
+    return redirect(f"{reverse('project-detail', args=[project.slug])}?tab=access")
+
+
+def _detail_next(request, slug: str, default_tab: str = "") -> str:
+    nxt = (request.POST.get("next") or "").strip()
+    if nxt and safe_redirect(nxt):
+        return nxt
+    base = reverse("project-detail", args=[slug])
+    return f"{base}?tab={default_tab}" if default_tab else base
 
 
 @require_safe
@@ -461,7 +612,7 @@ def project_details(request, slug):
         if wants_json:
             return JsonResponse({"error": exc.messages[0]}, status=400)
         messages.error(request, exc.messages[0])
-        return redirect("home")
+        return redirect(_detail_next(request, slug, "settings"))
     if wants_json:
         return JsonResponse(
             {
@@ -473,7 +624,7 @@ def project_details(request, slug):
             }
         )
     messages.success(request, "Name saved.")
-    return redirect("home")
+    return redirect(f"{reverse('project-detail', args=[summary['slug']])}?tab=settings")
 
 
 @parent_only
@@ -491,7 +642,7 @@ def visibility(request, slug):
         messages.error(request, exc.messages[0])
     else:
         messages.success(request, "Visibility updated.")
-    return redirect("home")
+    return redirect(_detail_next(request, slug, "access"))
 
 
 def _current_allowlist(user, slug: str) -> list[str]:
@@ -515,7 +666,7 @@ def share(request, slug):
         messages.error(request, exc.messages[0])
     else:
         messages.success(request, "Shared.")
-    return redirect("home")
+    return redirect(_detail_next(request, slug, "access"))
 
 
 @parent_only
@@ -528,7 +679,7 @@ def unshare(request, slug):
         messages.error(request, exc.messages[0])
     else:
         messages.success(request, "Removed.")
-    return redirect("home")
+    return redirect(_detail_next(request, slug, "access"))
 
 
 @parent_only

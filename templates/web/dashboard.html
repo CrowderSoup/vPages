@@ -6,7 +6,7 @@
   <header class="frame-head page-header">
     <div>
       <h1 class="frame-title">Your pages</h1>
-      <p class="frame-kicker">Publish, read, and open pages from any MCP-connected agent. Manage links and sharing here.</p>
+      <p class="frame-kicker">Manage links, visibility, files, and stats across your published pages.</p>
     </div>
     <div class="frame-actions">
       <a class="btn quiet" href="{{ profile_url }}" target="_blank" rel="noopener">
@@ -16,92 +16,92 @@
     </div>
   </header>
 
-  <section class="dash-section">
-    <div class="section-head">
-      <h2 class="label">Projects</h2>
-      {% if projects %}<span class="chip plain">{{ projects|length }}</span>{% endif %}
+  {% if projects %}
+    <section class="shelf-ribbon" aria-label="Overview">
+      <div class="ribbon-stat">
+        <div class="ribbon-label">Published</div>
+        <div class="ribbon-val">{{ summary.total }} <small>{{ summary.public }} public · {{ summary.private }} private</small></div>
+      </div>
+      <div class="ribbon-stat">
+        <div class="ribbon-label">30-day views</div>
+        <div class="ribbon-val">{{ summary.views_30d|num }} <small>{{ summary.visits_30d|num }} visit{{ summary.visits_30d|pluralize }}</small></div>
+      </div>
+      <div class="ribbon-stat">
+        <div class="ribbon-label">Shared with you</div>
+        <div class="ribbon-val">{{ summary.shared_count }} <small>private page{{ summary.shared_count|pluralize }}</small></div>
+      </div>
+    </section>
+
+    <div class="shelf-toolbar js-only" data-shelf-toolbar>
+      <div class="shelf-filters" role="group" aria-label="Filter pages">
+        <button class="filter-pill" type="button" data-filter="all" aria-pressed="true">All <span class="cnt">{{ summary.total }}</span></button>
+        <button class="filter-pill" type="button" data-filter="public" aria-pressed="false">Public <span class="cnt">{{ summary.public }}</span></button>
+        <button class="filter-pill" type="button" data-filter="private" aria-pressed="false">Private <span class="cnt">{{ summary.private }}</span></button>
+      </div>
+      <div class="shelf-controls">
+        <label class="shelf-search">
+          <svg class="i xs" aria-hidden="true"><use href="#i-search"/></svg>
+          <input type="search" placeholder="Filter pages…" aria-label="Filter pages" data-shelf-search>
+        </label>
+        <select class="shelf-sort" aria-label="Sort pages" data-shelf-sort>
+          <option value="updated">Recently updated</option>
+          <option value="views">Most viewed</option>
+          <option value="name">Name A–Z</option>
+        </select>
+      </div>
     </div>
-    {% if not projects %}
-      <p class="empty">Nothing published yet. Connect an agent in <a href="{% url 'settings-mcp' %}">Settings → MCP &amp; Agents</a>, then ask it to publish a project.</p>
-    {% endif %}
-    {% for row in projects %}
-      <article class="card project" data-slug="{{ row.project.slug }}">
-        <header class="project-head">
-          <form class="names" method="post" action="{% url 'project-details' row.project.slug %}">
-            {% csrf_token %}
-            <input class="title" name="title" maxlength="80" autocomplete="off" aria-label="Title" placeholder="{{ row.project.slug }}" value="{{ row.project.title }}">
-            <input class="slug" name="slug" maxlength="63" required autocapitalize="none" spellcheck="false" autocomplete="off" aria-label="Slug" title="The address. Changing it keeps this project, and the old address redirects." value="{{ row.project.slug }}">
-            <p class="save-note" role="status"></p>
-          </form>
-          <div class="project-actions">
-            <form method="post" action="{% url 'project-visibility' row.project.slug %}">
-              {% csrf_token %}
-              <input type="hidden" name="visibility" value="{% if row.project.visibility == 'public' %}private{% else %}public{% endif %}">
-              <button class="switch {{ row.project.visibility }}" type="submit" aria-pressed="{% if row.project.visibility == 'public' %}true{% else %}false{% endif %}" aria-label="{% if row.project.visibility == 'public' %}Make private{% else %}Make public{% endif %}">
-                <span class="knob" aria-hidden="true"></span>
-                {{ row.project.get_visibility_display }}
-              </button>
-            </form>
-            <a class="icon danger" href="{% url 'project-delete' row.project.slug %}" aria-label="Delete {{ row.project.slug }}">
-              <svg class="i sm" aria-hidden="true"><use href="#i-trash"/></svg>
+
+    <div class="shelf-grid" data-shelf-grid>
+      {% for row in projects %}
+        <article
+          class="shelf-card"
+          data-slug="{{ row.project.slug }}"
+          data-title="{{ row.project.title|default:row.project.slug|lower }}"
+          data-visibility="{{ row.project.visibility }}"
+          data-views="{{ row.views }}"
+          data-updated="{{ row.project.updated_at|date:'U' }}"
+        >
+          <a class="shelf-card-main" href="{{ row.detail_url }}">
+            <div class="shelf-thumb">
+              {% include "web/_preview_thumb.html" with project=row.project preview_url=row.preview_url %}
+            </div>
+            <div class="shelf-info">
+              <div class="shelf-title-row">
+                <span class="vis-dot {{ row.project.visibility }}" title="{{ row.project.get_visibility_display }}" aria-hidden="true"></span>
+                <span class="shelf-title">{{ row.project.title|default:row.project.slug }}</span>
+              </div>
+              <div class="shelf-meta">
+                <code>/{{ row.project.slug }}</code>
+                <span aria-hidden="true">·</span>
+                <time class="updated" data-compact datetime="{{ row.project.updated_at|date:'c' }}">Updated {{ row.project.updated_at|date:"M j, Y, g:i A" }} UTC</time>
+                <span aria-hidden="true">·</span>
+                <span>{{ row.bytes|filesize }}</span>
+              </div>
+            </div>
+          </a>
+          <div class="shelf-end">
+            <a class="shelf-views" href="{% url 'project-stats' row.project.slug %}" title="30-day stats for {{ row.project.title|default:row.project.slug }}">
+              {% if row.spark %}{{ row.spark }}{% endif %}
+              <span>{{ row.views|num }}{% if not row.spark %} views{% endif %}</span>
             </a>
+            <div class="shelf-actions">
+              <button class="btn-icon" type="button" data-copy="{{ row.url }}" title="Copy {{ row.url }}" aria-label="Copy link for {{ row.project.title|default:row.project.slug }}">
+                <svg class="i xs" aria-hidden="true"><use href="#i-copy"/></svg>
+              </button>
+              <a class="btn-icon" href="{{ row.url }}" target="_blank" rel="noopener" title="Open {{ row.url }}" aria-label="Open {{ row.project.title|default:row.project.slug }}">
+                <svg class="i xs" aria-hidden="true"><use href="#i-external"/></svg>
+              </a>
+            </div>
           </div>
-        </header>
-        <p class="facts">
-          <time class="updated" datetime="{{ row.project.updated_at|date:'c' }}">Updated {{ row.project.updated_at|date:"M j, Y, g:i A" }} UTC</time>
-          <span aria-hidden="true">·</span>
-          <span>{{ row.bytes|filesize }}</span>
-        </p>
-        {% if row.stats.views %}
-          <a class="stat-strip" href="{% url 'project-stats' row.project.slug %}" aria-label="Stats for {{ row.project.title|default:row.project.slug }}">
-            <span class="nums">
-              <span class="num"><b>{{ row.stats.views|num }}</b><span>view{{ row.stats.views|pluralize }}</span></span>
-              <span class="num"><b>{{ row.stats.visits|num }}</b><span>visit{{ row.stats.visits|pluralize }}</span></span>
-              <span class="num">{% delta row.stats.change row.stats.views %}<span class="period">last 30 days</span></span>
-            </span>
-            {{ row.spark }}
-            <svg class="i sm" aria-hidden="true"><use href="#i-chevron"/></svg>
-          </a>
-        {% else %}
-          <a class="stat-strip empty-strip" href="{% url 'project-stats' row.project.slug %}">
-            <span class="grow">No visits in the last 30 days. Views show up here as soon as someone opens it.</span>
-            <svg class="i sm" aria-hidden="true"><use href="#i-chevron"/></svg>
-          </a>
-        {% endif %}
-        <p class="hint" data-former {% if not row.project.aliases.all %}hidden{% endif %}>{% if row.project.aliases.all %}Old addresses: {% for alias in row.project.aliases.all %}{{ alias.slug }}{% if not forloop.last %}, {% endif %}{% endfor %}.{% endif %}</p>
-        <div class="linkrow">
-          <code data-project-url>{{ row.url }}</code>
-          <button class="btn-sm quiet" type="button" data-copy="{{ row.url }}" data-project-url>Copy</button>
-          <a class="btn-sm quiet" data-project-url href="{{ row.url }}" target="_blank" rel="noopener">Open</a>
-        </div>
-        {% if row.project.visibility == "private" %}
-          <div class="share">
-            <p class="label">Shared with</p>
-            {% if not row.allowlist %}<p class="muted share-only-you">Only you (and your MCP agents).</p>{% endif %}
-            {% if row.allowlist %}
-              <ul class="chips">
-                {% for email in row.allowlist %}
-                  <li>
-                    <span class="chip plain">{{ email }}</span>
-                    <form method="post" action="{% url 'project-unshare' row.project.slug %}">
-                      {% csrf_token %}
-                      <input type="hidden" name="email" value="{{ email }}">
-                      <button class="btn-inline danger" type="submit">Remove</button>
-                    </form>
-                  </li>
-                {% endfor %}
-              </ul>
-            {% endif %}
-            <form class="inline" method="post" action="{% url 'project-share' row.project.slug %}">
-              {% csrf_token %}
-              <label>Email <input name="email" type="email" placeholder="person@example.com" required></label>
-              <button class="btn-sm quiet" type="submit">Share</button>
-            </form>
-          </div>
-        {% endif %}
-      </article>
-    {% endfor %}
-  </section>
+        </article>
+      {% endfor %}
+    </div>
+    <p class="empty" data-shelf-empty hidden>No pages match that filter.</p>
+  {% else %}
+    <section class="dash-section">
+      <p class="empty">Nothing published yet. Connect an agent in <a href="{% url 'settings-mcp' %}">Settings → MCP &amp; Agents</a>, then ask it to publish a project.</p>
+    </section>
+  {% endif %}
 
   {% if shared_projects %}
     <section class="dash-section">
@@ -109,15 +109,15 @@
         <h2 class="label">Shared with you</h2>
         <span class="chip copper">{{ shared_projects|length }}</span>
       </div>
-      <div class="card">
+      <div class="shared-shelf-grid">
         {% for item in shared_projects %}
-          <a class="row-link" href="{{ item.url }}" target="_blank" rel="noopener">
+          <a class="shared-shelf-card" href="{{ item.url }}" target="_blank" rel="noopener">
             <span class="badge folder"><svg class="i sm" aria-hidden="true"><use href="#i-lock"/></svg></span>
             <span class="text">
               <span class="title">{{ item.title|default:item.slug }}</span>
               <span class="meta">{{ item.owner }}/{{ item.slug }} · {{ item.bytes|filesize }}</span>
             </span>
-            <span class="end">Open</span>
+            <svg class="i xs end-icon" aria-hidden="true"><use href="#i-external"/></svg>
           </a>
         {% endfor %}
       </div>
