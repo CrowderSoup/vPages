@@ -222,6 +222,19 @@ body.scene {
 }
 .empty-tab { margin: 2px 10px 6px; font-size: 0.86rem; }
 
+/* Pre-hydration sidebar collapse state set by scheme.js to prevent navigation flicker */
+html[data-sidebar-collapsed~="public"] .frame-section[data-sidebar-section="public"] > :not(summary),
+html[data-sidebar-collapsed~="private"] .frame-section[data-sidebar-section="private"] > :not(summary),
+html[data-sidebar-collapsed~="shared"] .frame-section[data-sidebar-section="shared"] > :not(summary) {
+  display: none;
+}
+html[data-sidebar-collapsed~="public"] .frame-section[data-sidebar-section="public"] > summary::before,
+html[data-sidebar-collapsed~="private"] .frame-section[data-sidebar-section="private"] > summary::before,
+html[data-sidebar-collapsed~="shared"] .frame-section[data-sidebar-section="shared"] > summary::before {
+  margin-bottom: 0;
+  transform: rotate(-45deg);
+}
+
 .app-switcher { position: static; }
 .app-switcher > summary {
   list-style: none;

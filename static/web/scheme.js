@@ -28,4 +28,18 @@
   };
   apply();
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", apply);
+
+  // Restore collapsed sidebar sections before first paint so navigation never flickers.
+  try {
+    const raw = localStorage.getItem("vpages-sidebar-sections");
+    if (raw) {
+      const saved = JSON.parse(raw);
+      if (saved && typeof saved === "object") {
+        const closed = Object.keys(saved).filter((k) => saved[k] === false);
+        if (closed.length) {
+          document.documentElement.dataset.sidebarCollapsed = closed.join(" ");
+        }
+      }
+    }
+  } catch (_) { /* ignore private mode or corrupt storage */ }
 })();

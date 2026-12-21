@@ -46,6 +46,56 @@ document.querySelectorAll("[data-browse-close]").forEach((btn) => {
   btn.addEventListener("click", () => setBrowse(false));
 });
 
+/* --- Sidebar collapsible section state ----------------------------------- */
+
+const SIDEBAR_SECTIONS_KEY = "vpages-sidebar-sections";
+const sidebarSections = document.querySelectorAll("details.frame-section[data-sidebar-section]");
+
+function readSidebarState() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(SIDEBAR_SECTIONS_KEY) || "{}");
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeSidebarState(state) {
+  try {
+    localStorage.setItem(SIDEBAR_SECTIONS_KEY, JSON.stringify(state));
+  } catch {
+    /* private mode */
+  }
+}
+
+function syncSidebarSections() {
+  const state = readSidebarState();
+  sidebarSections.forEach((section) => {
+    const key = section.dataset.sidebarSection;
+    if (key && Object.prototype.hasOwnProperty.call(state, key)) {
+      section.open = state[key] !== false;
+    }
+  });
+  delete root.dataset.sidebarCollapsed;
+}
+
+if (sidebarSections.length) {
+  syncSidebarSections();
+  sidebarSections.forEach((section) => {
+    section.addEventListener("toggle", () => {
+      const key = section.dataset.sidebarSection;
+      if (!key) return;
+      const state = readSidebarState();
+      if (state[key] === section.open) return;
+      state[key] = section.open;
+      writeSidebarState(state);
+    });
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) syncSidebarSections();
+  });
+}
+
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
   setBrowse(false);

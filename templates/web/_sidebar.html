@@ -23,12 +23,13 @@
       {% endfor %}
     </div>
 
-    <details class="frame-section" open>
-      <summary>Your pages</summary>
-      {% for item in shell.projects %}
+    {% if shell.public_projects %}
+    <details class="frame-section" data-sidebar-section="public" open>
+      <summary>Public</summary>
+      {% for item in shell.public_projects %}
       <div class="frame-project-row">
         <a class="frame-link" href="{{ item.url }}"{% if item.current %} aria-current="page"{% endif %}>
-          <svg class="i sm{% if item.private %} copper{% else %} teal{% endif %}" aria-hidden="true"><use href="#i-{{ item.icon }}"/></svg>
+          <svg class="i sm teal" aria-hidden="true"><use href="#i-{{ item.icon }}"/></svg>
           <span class="name">{{ item.name }}</span>
         </a>
         {% if item.external_url %}
@@ -37,13 +38,38 @@
         </a>
         {% endif %}
       </div>
-      {% empty %}
-      <p class="muted empty-tab">Nothing published yet.</p>
       {% endfor %}
     </details>
+    {% endif %}
+
+    {% if shell.private_projects %}
+    <details class="frame-section" data-sidebar-section="private" open>
+      <summary>Private</summary>
+      {% for item in shell.private_projects %}
+      <div class="frame-project-row">
+        <a class="frame-link" href="{{ item.url }}"{% if item.current %} aria-current="page"{% endif %}>
+          <svg class="i sm copper" aria-hidden="true"><use href="#i-{{ item.icon }}"/></svg>
+          <span class="name">{{ item.name }}</span>
+        </a>
+        {% if item.external_url %}
+        <a class="frame-project-ext" href="{{ item.external_url }}" target="_blank" rel="noopener" title="Open live page" aria-label="Open {{ item.name }} live">
+          <svg class="i xs" aria-hidden="true"><use href="#i-external"/></svg>
+        </a>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </details>
+    {% endif %}
+
+    {% if not shell.public_projects and not shell.private_projects %}
+    <details class="frame-section" data-sidebar-section="public" open>
+      <summary>Public</summary>
+      <p class="muted empty-tab">Nothing published yet.</p>
+    </details>
+    {% endif %}
 
     {% if shell.shared %}
-    <details class="frame-section" open>
+    <details class="frame-section" data-sidebar-section="shared" open>
       <summary>Shared with you</summary>
       {% for item in shell.shared %}
       <a class="frame-link" href="{{ item.url }}" target="_blank" rel="noopener">
