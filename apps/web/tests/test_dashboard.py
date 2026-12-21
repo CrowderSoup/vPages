@@ -257,10 +257,11 @@ def test_sidebar_splits_public_private_and_shared_sections(alice):
     client = Client()
     client.force_login(alice)
 
-    # Empty account shows Public section with empty state and no Private/Shared sections
+    # Empty account shows a Public section with the empty state and no Private/Shared sections
+    # (not tied to saved collapse state, so the hint can't be hidden).
     empty_body = client.get("/").content.decode()
-    assert 'data-sidebar-section="public"' in empty_body
     assert "<summary>Public</summary>" in empty_body
+    assert 'data-sidebar-section="public"' not in empty_body
     assert "Nothing published yet." in empty_body
     assert 'data-sidebar-section="private"' not in empty_body
     assert 'data-sidebar-section="shared"' not in empty_body

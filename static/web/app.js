@@ -79,8 +79,9 @@ function syncSidebarSections() {
   delete root.dataset.sidebarCollapsed;
 }
 
+// Always runs, so the pre-paint attribute from scheme.js never outlives app.js.
+syncSidebarSections();
 if (sidebarSections.length) {
-  syncSidebarSections();
   sidebarSections.forEach((section) => {
     section.addEventListener("toggle", () => {
       const key = section.dataset.sidebarSection;
