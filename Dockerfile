@@ -19,7 +19,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 COPY --from=build /app /app
 
-RUN playwright install --with-deps chromium-headless-shell \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
+    && playwright install --with-deps chromium-headless-shell \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --no-create-home app
 USER app
