@@ -446,3 +446,23 @@ def test_get_profile_and_set_profile_manage_fields_and_custom_root_project(alice
     default_root = Client().get("/", HTTP_HOST="alice.testserver")
     assert default_root.status_code == 200
     assert b"Alice Example" in default_root.content
+
+
+def test_publish_and_set_visibility_report_profile_page_effects(alice, connect):
+    client = connect(alice)
+    client.call(
+        "publish",
+        project="home",
+        files=[{"path": "index.html", "text": "h"}, {"path": "blog/index.html", "text": "b"}],
+        visibility="public",
+    )
+    client.call("set_profile", profile_project="home")
+
+    blog = client.call("publish", project="blog", files=[{"path": "index.html", "text": "x"}], visibility="public")
+    assert blog["warnings"] and "/blog/" in blog["warnings"][0]
+    plain = client.call("publish", project="notes", files=[{"path": "index.html", "text": "x"}], visibility="public")
+    assert "warnings" not in plain
+
+    hidden = client.call("set_visibility", project="home", visibility="private", allowlist=[])
+    assert hidden["profile_page_cleared"] is True
+    assert client.call("get_profile")["profile_project"] is None

@@ -13,9 +13,18 @@ from django.views.decorators.http import require_safe
 
 from apps.pages import services
 from apps.stats import charts, queries
+from apps.users.profile import active_profile_project, profile_url
 from apps.web.hosts import parent_only
 
 TOP = 6
+
+
+def _live_url(user, slug: str) -> str:
+    """Where a project opens live: the root address for the profile project."""
+    active = active_profile_project(user)
+    if active is not None and active.slug == slug:
+        return profile_url(user.handle)
+    return services.project_url(user.handle, slug)
 
 
 def _range(request) -> queries.Range:
@@ -78,7 +87,7 @@ def project_stats(request, slug):
         "web/stats/project.html",
         {
             "project": project,
-            "url": services.project_url(request.user.handle, project.slug),
+            "url": _live_url(request.user, project.slug),
             "range": r,
             "ranges": _ranges(r),
             "found": found,
@@ -159,7 +168,7 @@ def _full_list(request, kind: str, project=None):
     for row in shown:
         row["bar"] = charts.share_bar(row[sort], peak)
         if kind == "pages":
-            row["href"] = services.project_url(request.user.handle, row["slug"]).rstrip("/") + row["path"]
+            row["href"] = _live_url(request.user, row["slug"]).rstrip("/") + row["path"]
 
     def link(**changes):
         params = {"range": r.key, "sort": sort, "q": q, "limit": limit}
@@ -180,7 +189,7 @@ def _full_list(request, kind: str, project=None):
         {
             "kind": kind,
             "project": project,
-            "url": services.project_url(request.user.handle, project.slug) if project else "",
+            "url": _live_url(request.user, project.slug) if project else "",
             "site_host": services.project_url(request.user.handle, "").rstrip("/").split("://", 1)[-1],
             "range": r,
             "ranges": ranges,

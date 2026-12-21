@@ -5,6 +5,6 @@
   <div class="preview-fallback {{ project.visibility }}" aria-hidden="true">
     <span class="preview-fallback-fold"></span>
     <span class="preview-fallback-monogram">{{ project.title|default:project.slug|slice:":2"|upper }}</span>
-    <span class="preview-fallback-slug">/{{ project.slug }}</span>
+    <span class="preview-fallback-slug">{% if is_profile %}/{% else %}/{{ project.slug }}{% endif %}</span>
   </div>
 {% endif %}

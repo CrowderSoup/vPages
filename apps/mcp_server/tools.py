@@ -209,7 +209,14 @@ def publish(
     bytes and sha256.
     """
     saved = services.publish(user, project, files, visibility or None, mode, title=title, slug_to=slug)
-    return _one(user, saved)
+    return _with_profile_warnings(user, saved, _one(user, saved))
+
+
+def _with_profile_warnings(user, project, summary: dict) -> dict:
+    warnings = services.profile_conflicts(user, project)
+    if warnings:
+        summary["warnings"] = warnings
+    return summary
 
 
 def _one(user, project) -> dict:
@@ -367,7 +374,8 @@ def set_project(user, project: str, title: str | None = None, slug: str | None =
     `title` for the name people see on the profile and dashboard. An empty
     title clears it. Omit either field to leave it alone.
     """
-    return services.set_project(user, project, title=title, slug=slug)
+    summary = services.set_project(user, project, title=title, slug=slug)
+    return _with_profile_warnings(user, services.get_owned(user, summary["id"]), summary)
 
 
 @tool(EDIT)

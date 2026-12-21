@@ -10,7 +10,11 @@
   <section class="frame-settings-section">
     <div class="frame-settings-section-head">
       <h2>Public profile</h2>
-      <p>This is what people see at your public address. Private projects stay off it.</p>
+      {% if profile_project %}
+        <p>Your address is serving <a href="{% url 'project-detail' profile_project.slug %}">{{ profile_project.title|default:profile_project.slug }}</a>. Name, bio, and picture show up there only if the page reads <code>/_profile.json</code>.</p>
+      {% else %}
+        <p>This is what people see at your public address. Private projects stay off it.</p>
+      {% endif %}
     </div>
     <form class="frame-settings-card" method="post" action="{{ request.path }}" enctype="multipart/form-data">
       {% csrf_token %}
@@ -34,8 +38,24 @@
 
       <div class="frame-settings-row">
         <div class="frame-settings-row-copy">
+          <label class="frame-settings-row-label" for="id_profile_project">Profile page</label>
+          <p class="frame-settings-row-desc">What opens at your address: the default card below, or one of your public projects. A custom page can fetch <code>/_profile.json</code> for your name, bio, picture, and public projects.</p>
+        </div>
+        <div class="frame-settings-row-control">
+          <input type="hidden" name="profile_project_initial" value="{{ profile_project_slug }}">
+          <select id="id_profile_project" class="settings-control-input" name="profile_project">
+            <option value=""{% if not profile_project_slug %} selected{% endif %}>Default profile card</option>
+            {% for proj in public_projects %}
+              <option value="{{ proj.slug }}"{% if proj.slug == profile_project_slug %} selected{% endif %}>{{ proj.title|default:proj.slug }} (/{{ proj.slug }}/)</option>
+            {% endfor %}
+          </select>
+        </div>
+      </div>
+
+      <div class="frame-settings-row">
+        <div class="frame-settings-row-copy">
           <label class="frame-settings-row-label" for="id_display_name">Name</label>
-          <p class="frame-settings-row-desc">Shown on your public page. Leave blank to show your handle.</p>
+          <p class="frame-settings-row-desc">{% if profile_project %}Sent to your page in <code>/_profile.json</code>. Leave blank to use your handle.{% else %}Shown on your public page. Leave blank to show your handle.{% endif %}</p>
         </div>
         <div class="frame-settings-row-control">
           <input id="id_display_name" class="settings-control-input" name="display_name" maxlength="80" value="{{ request.user.display_name }}">
@@ -45,7 +65,7 @@
       <div class="frame-settings-row">
         <div class="frame-settings-row-copy">
           <label class="frame-settings-row-label" for="id_bio">Bio</label>
-          <p class="frame-settings-row-desc">Short intro rendered on your public profile.</p>
+          <p class="frame-settings-row-desc">{% if profile_project %}Sent to your page in <code>/_profile.json</code>.{% else %}Short intro rendered on your public profile.{% endif %}</p>
         </div>
         <div class="frame-settings-row-control">
           <textarea id="id_bio" class="settings-control-input" name="bio" maxlength="500" rows="3">{{ request.user.bio }}</textarea>
@@ -62,23 +82,6 @@
         </div>
         <div class="frame-settings-row-control">
           <input id="id_picture" class="settings-file-input" name="picture" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
-        </div>
-      </div>
-
-      <div class="frame-settings-row">
-        <div class="frame-settings-row-copy">
-          <label class="frame-settings-row-label" for="id_profile_project">Profile page</label>
-          <p class="frame-settings-row-desc">Serve a public project at your root address, or switch back to the default profile card anytime. Custom pages can fetch <code>/_profile.json</code> for your live profile and public projects.</p>
-        </div>
-        <div class="frame-settings-row-control">
-          <select id="id_profile_project" class="settings-control-input" name="profile_project">
-            <option value=""{% if not profile_project_slug %} selected{% endif %}>Default profile card</option>
-            {% for proj in public_projects %}
-              <option value="{{ proj.slug }}"{% if proj.slug == profile_project_slug %} selected{% endif %}>
-                {{ proj.title|default:proj.slug }} (/{{ proj.slug }}/)
-              </option>
-            {% endfor %}
-          </select>
         </div>
       </div>
 

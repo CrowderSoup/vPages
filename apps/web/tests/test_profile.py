@@ -354,3 +354,105 @@ def test_settings_form_sets_and_resets_profile_project_and_rejects_private(alice
     alice.refresh_from_db()
     assert alice.profile_project is None
     assert b"<h1>Alice</h1>" in client.get("/", HTTP_HOST="alice.testserver").content
+
+
+def test_untouched_profile_page_choice_does_not_block_a_name_change(alice):
+    _publish(alice, "home", "public")
+    alice.profile_project = alice.projects.get(slug="home")
+    alice.save(update_fields=["profile_project"])
+    client = Client()
+    client.force_login(alice)
+    # The project goes away (another tab, an agent) while this form is open.
+    services.delete_project(alice, "home", services.make_delete_token(alice, "home"))
+
+    client.post(
+        "/_profile",
+        {"display_name": "New Name", "bio": "", "profile_project": "home", "profile_project_initial": "home"},
+    )
+    alice.refresh_from_db()
+    assert alice.display_name == "New Name"
+    assert alice.profile_project is None
+
+    # A real change to a missing project is still an error and saves nothing.
+    response = client.post(
+        "/_profile",
+        {"display_name": "Other", "bio": "", "profile_project": "gone", "profile_project_initial": ""},
+        follow=True,
+    )
+    alice.refresh_from_db()
+    assert alice.display_name == "New Name"
+    assert "No project named 'gone'." in [m.message for m in response.context["messages"]]
+
+
+def test_inactive_owner_profile_project_serves_at_its_slug(alice):
+    services.publish(alice, "home", [{"path": "index.html", "text": "<h1>Home</h1>"}], "public")
+    alice.profile_project = alice.projects.get(slug="home")
+    alice.is_active = False
+    alice.save()
+    client = Client()
+    assert client.get("/", HTTP_HOST="alice.testserver").status_code == 404
+    page = client.get("/home/", HTTP_HOST="alice.testserver")
+    assert page.status_code == 200
+
+
+def test_settings_and_project_pages_explain_the_profile_page(alice):
+    _publish(alice, "home", "public")
+    client = Client()
+    client.force_login(alice)
+
+    before = client.get("/_profile").content.decode()
+    assert "This is what people see at your public address." in before
+
+    alice.profile_project = alice.projects.get(slug="home")
+    alice.save(update_fields=["profile_project"])
+    settings_page = client.get("/_profile").content.decode()
+    assert "Your address is serving" in settings_page
+    assert 'name="profile_project_initial" value="home"' in settings_page
+
+    overview = client.get("/projects/home/").content.decode()
+    assert "Profile page" in overview
+    assert "Listed on your public profile" not in overview
+    access = client.get("/projects/home/?tab=access").content.decode()
+    assert "This is your profile page." in access
+
+    dash = client.get("/").content.decode()
+    assert 'class="shelf-from"' in dash
+
+    response = client.post("/projects/home/visibility/", {"visibility": "private"}, follow=True)
+    assert any("default profile card" in m.message for m in response.context["messages"])
+
+
+def test_stats_links_for_the_profile_project_open_the_root(alice):
+    _publish(alice, "home", "public")
+    alice.profile_project = alice.projects.get(slug="home")
+    alice.save(update_fields=["profile_project"])
+    client = Client()
+    client.force_login(alice)
+    page = client.get("/projects/home/stats/").content.decode()
+    assert "alice.testserver/home/" not in page
+
+
+def test_conflicting_slugs_warn_on_rename(alice):
+    services.publish(
+        alice,
+        "home",
+        [{"path": "index.html", "text": "h"}, {"path": "blog/index.html", "text": "b"}],
+        "public",
+    )
+    services.publish(alice, "draft", [{"path": "index.html", "text": "d"}], "public")
+    alice.profile_project = alice.projects.get(slug="home")
+    alice.save(update_fields=["profile_project"])
+
+    assert services.profile_conflicts(alice, alice.projects.get(slug="draft")) == []
+    services.set_project(alice, "draft", slug="blog")
+    warnings = services.profile_conflicts(alice, alice.projects.get(slug="blog"))
+    assert warnings and "/blog/" in warnings[0]
+    # The same conflict shows up from the profile project's side.
+    assert services.profile_conflicts(alice, alice.projects.get(slug="home")) == warnings
+
+    client = Client()
+    client.force_login(alice)
+    response = client.post(
+        "/projects/blog/details/", {"title": "", "slug": "blog"}, HTTP_ACCEPT="application/json"
+    )
+    assert response.json()["warnings"] == warnings

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import fcntl
 import ipaddress
+import json
 import logging
 import os
 import socket
@@ -170,8 +171,23 @@ def _is_public_host(hostname: str | None) -> bool:
     return True
 
 
-def _resolve_bundle_file(files_by_path: dict, slug: str, url_path: str):
-    """Map a request path under `/<slug>/...` to a ProjectFile."""
+def _resolve_bundle_file(files_by_path: dict, slug: str, url_path: str, *, at_root: bool = False):
+    """Map a request path to a ProjectFile.
+
+    Normally the bundle lives under `/<slug>/...`. A profile project is served
+    at `/` on the live site, so with `at_root` both `/...` and `/<slug>/...`
+    resolve from the bundle, the way the live redirects do.
+    """
+    if at_root:
+        prefix = f"/{slug}/"
+        if url_path == f"/{slug}" or url_path.startswith(prefix):
+            url_path = "/" + url_path[len(prefix) :]
+        rel = url_path.strip("/")
+        if not rel:
+            return files_by_path.get("index.html")
+        if rel in files_by_path:
+            return files_by_path[rel]
+        return files_by_path.get(f"{rel}/index.html")
     prefix = f"/{slug}/"
     if url_path == f"/{slug}" or url_path == prefix:
         return files_by_path.get("index.html")
@@ -183,6 +199,38 @@ def _resolve_bundle_file(files_by_path: dict, slug: str, url_path: str):
     if rel in files_by_path:
         return files_by_path[rel]
     return files_by_path.get(f"{rel}/index.html")
+
+
+class PreviewBundle:
+    """Answers the preview browser's requests for one project, like its live subdomain would.
+
+    A profile project renders at `/`. Every page can read `/_profile.json` and
+    `/_picture`, which the live subdomain serves next to the files.
+    """
+
+    def __init__(self, project: Project, files_by_path: dict, store):
+        from apps.pages.services import is_profile_project
+        from apps.users.profile import profile_payload
+
+        self.project = project
+        self.files_by_path = files_by_path
+        self.store = store
+        self.owner = project.owner
+        self.at_root = is_profile_project(project)
+        self.entry_path = "/" if self.at_root else f"/{project.slug}/"
+        self.profile_json = json.dumps(profile_payload(self.owner)).encode()
+
+    def respond(self, path: str) -> tuple[int, bytes, str]:
+        if path == "/_profile.json":
+            return 200, self.profile_json, "application/json"
+        if path == "/_picture":
+            if not self.owner.picture_key:
+                return 404, b"Not Found", "text/plain"
+            return 200, self.store.get(self.owner.picture_key), self.owner.picture_type or "application/octet-stream"
+        stored = _resolve_bundle_file(self.files_by_path, self.project.slug, path, at_root=self.at_root)
+        if stored is None:
+            return 404, b"Not Found", "text/plain"
+        return 200, self.store.get(stored.storage_key), stored.content_type or "application/octet-stream"
 
 
 def render_with_playwright(project: Project) -> bytes:
@@ -202,7 +250,8 @@ def render_with_playwright(project: Project) -> bytes:
     # Use a fixed virtual hostname so Chromium never rejects numeric/IP PARENT_HOST
     # values (e.g. 127.0.0.1) before page.route() can intercept and serve ProjectFiles.
     origin_host = "preview.vpages.local"
-    entry_url = f"https://{origin_host}/{project.slug}/"
+    bundle = PreviewBundle(project, files_by_path, store)
+    entry_url = f"https://{origin_host}{bundle.entry_path}"
     width = getattr(settings, "PREVIEW_VIEWPORT_WIDTH", 1200)
     height = getattr(settings, "PREVIEW_VIEWPORT_HEIGHT", 750)
     timeout_ms = getattr(settings, "PREVIEW_CAPTURE_TIMEOUT_MS", 15_000)
@@ -240,15 +289,8 @@ def render_with_playwright(project: Project) -> bytes:
                     route.continue_()
                     return
                 if parsed.hostname == origin_host:
-                    stored = _resolve_bundle_file(files_by_path, project.slug, parsed.path)
-                    if stored is None:
-                        route.fulfill(status=404, body=b"Not Found", content_type="text/plain")
-                        return
-                    route.fulfill(
-                        status=200,
-                        body=store.get(stored.storage_key),
-                        content_type=stored.content_type or "application/octet-stream",
-                    )
+                    status, body, ctype = bundle.respond(parsed.path)
+                    route.fulfill(status=status, body=body, content_type=ctype)
                     return
                 if parsed.scheme in ("http", "https") and _is_public_host(parsed.hostname):
                     route.continue_()

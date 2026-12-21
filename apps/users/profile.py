@@ -43,7 +43,7 @@ def active_profile_project(user) -> Project | None:
     if not user.profile_project_id:
         return None
     project = user.profile_project
-    if project is None or project.owner_id != user.pk or project.visibility != Project.PUBLIC:
+    if project is None or not page_services.is_profile_project(project, user):
         return None
     return project
 
@@ -172,6 +172,7 @@ def update_profile(
     profile_project: str | None | object = _UNSET,
 ):
     fields: list[str] = []
+    old_profile_id = user.profile_project_id
     if display_name is not _UNSET:
         user.display_name = clean_display_name(display_name)
         fields.append("display_name")
@@ -205,4 +206,22 @@ def update_profile(
     drop = old_key if old_key and old_key != user.picture_key else ""
     if drop:
         transaction.on_commit(lambda key=drop: get_store().delete(key))
+    _refresh_profile_previews(user, old_profile_id, fields)
     return user
+
+
+def _refresh_profile_previews(user, old_profile_id, fields: list[str]) -> None:
+    """Re-capture thumbnails whose rendering depends on what just changed.
+
+    A profile project renders at `/` and usually reads `/_profile.json`, so a
+    new or dropped profile project, or new profile data, changes its picture.
+    """
+    from apps.pages.previews import schedule_preview
+
+    ids = set()
+    if user.profile_project_id != old_profile_id:
+        ids.update(pk for pk in (old_profile_id, user.profile_project_id) if pk)
+    elif user.profile_project_id and set(fields) - {"profile_project"}:
+        ids.add(user.profile_project_id)
+    for project in Project.objects.filter(pk__in=ids, owner=user):
+        schedule_preview(project)

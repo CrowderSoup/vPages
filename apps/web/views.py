@@ -92,9 +92,7 @@ def _dashboard(request):
         total_views_30d += views_count
         total_visits_30d += visits_count
         files = list(project.files.all())
-        is_profile = (
-            project.visibility == Project.PUBLIC and request.user.profile_project_id == project.pk
-        )
+        is_profile = services.is_profile_project(project, request.user)
         projects.append(
             {
                 "project": project,
@@ -162,9 +160,7 @@ def project_detail(request, slug):
     allowlist = sorted(g.email for g in project.grants.all())
     aliases = sorted(a.slug for a in project.aliases.all())
     temp_view_link = request.session.pop(f"temp_view_link:{project.id}", None)
-    is_profile = (
-        project.visibility == Project.PUBLIC and request.user.profile_project_id == project.pk
-    )
+    is_profile = services.is_profile_project(project, request.user)
     return render(
         request,
         "web/project_detail.html",
@@ -366,7 +362,11 @@ def profile_edit(request):
             "remove_picture": request.POST.get("remove_picture") == "on",
         }
         if "profile_project" in request.POST:
-            kwargs["profile_project"] = request.POST.get("profile_project", "")
+            chosen = request.POST.get("profile_project", "")
+            # Leave the profile page alone when the dropdown wasn't touched, so a
+            # project deleted elsewhere since this form loaded can't block a name or bio edit.
+            if chosen != request.POST.get("profile_project_initial"):
+                kwargs["profile_project"] = chosen
         try:
             update_profile(request.user, **kwargs)
         except ValidationError as exc:
@@ -386,6 +386,7 @@ def profile_edit(request):
             "profile_url": profile_url(request.user.handle),
             "picture_version": picture_version(request.user),
             "public_projects": available_projects,
+            "profile_project": active,
             "profile_project_slug": active.slug if active is not None else "",
         },
     )
@@ -664,6 +665,7 @@ def project_details(request, slug):
             return JsonResponse({"error": exc.messages[0]}, status=400)
         messages.error(request, exc.messages[0])
         return redirect(_detail_next(request, slug, "settings"))
+    warnings = services.profile_conflicts(request.user, services.get_owned(request.user, summary["id"]))
     if wants_json:
         return JsonResponse(
             {
@@ -672,9 +674,12 @@ def project_details(request, slug):
                 "url": summary["url"],
                 "former_slugs": summary["former_slugs"],
                 "updated_at": summary["updated_at"],
+                "warnings": warnings,
             }
         )
     messages.success(request, "Name saved.")
+    for warning in warnings:
+        messages.warning(request, warning)
     return redirect(f"{reverse('project-detail', args=[summary['slug']])}?tab=settings")
 
 
@@ -683,7 +688,7 @@ def project_details(request, slug):
 @require_POST
 def visibility(request, slug):
     try:
-        services.set_visibility(
+        result = services.set_visibility(
             request.user,
             slug,
             request.POST.get("visibility", ""),
@@ -692,7 +697,10 @@ def visibility(request, slug):
     except ValidationError as exc:
         messages.error(request, exc.messages[0])
     else:
-        messages.success(request, "Visibility updated.")
+        if result.get("profile_page_cleared"):
+            messages.success(request, "Visibility updated. Your address shows the default profile card again.")
+        else:
+            messages.success(request, "Visibility updated.")
     return redirect(_detail_next(request, slug, "access"))
 
 
@@ -831,7 +839,7 @@ def serve(request, path):
             .first()
         )
         if project is not None:
-            if project.owner.profile_project_id == project.pk and project.visibility == Project.PUBLIC:
+            if services.is_profile_project(project):
                 return redirect(_profile_redirect_location(rest, ended_slash, query_string))
             stored, redirect_to = _locate(project, first, rest, ended_slash)
             if redirect_to:
