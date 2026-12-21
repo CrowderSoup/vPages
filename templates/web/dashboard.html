@@ -69,9 +69,10 @@
               <div class="shelf-title-row">
                 <span class="vis-dot {{ row.project.visibility }}" title="{{ row.project.get_visibility_display }}" aria-hidden="true"></span>
                 <span class="shelf-title">{{ row.project.title|default:row.project.slug }}</span>
+                {% if row.is_profile %}<span class="chip teal">Profile</span>{% endif %}
               </div>
               <div class="shelf-meta">
-                <code>/{{ row.project.slug }}</code>
+                <code>{% if row.is_profile %}/{% else %}/{{ row.project.slug }}{% endif %}</code>
                 <span aria-hidden="true">·</span>
                 <time class="updated" data-compact datetime="{{ row.project.updated_at|date:'c' }}">Updated {{ row.project.updated_at|date:"M j, Y, g:i A" }} UTC</time>
                 <span aria-hidden="true">·</span>

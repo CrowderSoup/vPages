@@ -6,6 +6,7 @@ urlpatterns = [
     path("", views.home, name="home"),
     # Underscore paths are not project slugs, so these don't shadow a published site.
     path("_picture", views.profile_picture, name="profile-picture"),
+    path("_profile.json", views.profile_json, name="profile-json"),
     path("_upload/<str:token>", views.receive_upload, name="upload"),
     path("_download/<str:token>", views.download_file, name="download"),
     path("_profile", views.profile_edit, name="profile-edit"),

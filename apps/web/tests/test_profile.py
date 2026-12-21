@@ -148,3 +148,209 @@ def test_a_real_png_is_accepted(alice):
     assert page.status_code == 200
     assert b"Nothing public yet." in page.content
     assert b"<h1>alice</h1>" in page.content
+
+
+def test_custom_profile_project_serves_at_root_with_assets_and_subpages(alice):
+    from apps.stats.models import Hit
+
+    services.publish(
+        alice,
+        "home",
+        [
+            {"path": "index.html", "text": "<h1>Alice's MySpace</h1><link rel=stylesheet href=style.css>"},
+            {"path": "style.css", "text": "body{background:hotpink}"},
+            {"path": "_assets/app.js", "text": "console.log('hi')"},
+            {"path": "about/index.html", "text": "<h2>About Alice</h2>"},
+        ],
+        "public",
+        title="My Homepage",
+    )
+    alice.profile_project = alice.projects.get(slug="home")
+    alice.save(update_fields=["profile_project"])
+
+    client = Client()
+    root = client.get("/", HTTP_HOST="alice.testserver", HTTP_USER_AGENT="Mozilla/5.0")
+    assert root.status_code == 200
+    assert b"Alice's MySpace" in root.getvalue()
+    assert "default-src" not in root["Content-Security-Policy"]
+    assert "base-uri 'none'" in root["Content-Security-Policy"]
+    assert "ETag" in root
+    assert Hit.objects.filter(project__slug="home", path="/").count() == 1
+
+    # Conditional GET returns 304 without body.
+    not_modified = client.get("/", HTTP_HOST="alice.testserver", HTTP_IF_NONE_MATCH=root["ETag"])
+    assert not_modified.status_code == 304
+
+    # HEAD works on root.
+    head = client.head("/", HTTP_HOST="alice.testserver")
+    assert head.status_code == 200
+    assert head.content == b""
+
+    # Root-relative assets (including underscore directories like _assets/) resolve from the profile project.
+    css = client.get("/style.css", HTTP_HOST="alice.testserver")
+    assert css.status_code == 200
+    assert css["Content-Type"].startswith("text/css")
+    assert b"hotpink" in css.getvalue()
+
+    js = client.get("/_assets/app.js", HTTP_HOST="alice.testserver")
+    assert js.status_code == 200
+    assert b"console.log('hi')" in js.getvalue()
+
+    # Subdirectory redirects to trailing slash and serves its index.html.
+    about_bare = client.get("/about", HTTP_HOST="alice.testserver")
+    assert about_bare.status_code == 302
+    assert about_bare["Location"] == "/about/"
+    about = client.get("/about/", HTTP_HOST="alice.testserver")
+    assert about.status_code == 200
+    assert b"About Alice" in about.getvalue()
+
+    # Missing paths still 404, and parent routes stay blocked.
+    assert client.get("/nope.txt", HTTP_HOST="alice.testserver").status_code == 404
+    assert client.get("/login/", HTTP_HOST="alice.testserver").status_code == 404
+
+
+def test_profile_project_direct_slug_and_former_slug_redirect_to_root(alice):
+    services.publish(
+        alice,
+        "old-home",
+        [
+            {"path": "index.html", "text": "<h1>Home</h1>"},
+            {"path": "style.css", "text": "body{}"},
+            {"path": "about/index.html", "text": "<p>About</p>"},
+        ],
+        "public",
+    )
+    services.set_project(alice, "old-home", slug="home")
+    alice.profile_project = alice.projects.get(slug="home")
+    alice.save(update_fields=["profile_project"])
+
+    client = Client()
+    for src, dest in [
+        ("/home", "/"),
+        ("/home/", "/"),
+        ("/home/style.css", "/style.css"),
+        ("/home/about/", "/about/"),
+        ("/home/about/?tab=1", "/about/?tab=1"),
+        ("/old-home", "/"),
+        ("/old-home/", "/"),
+        ("/old-home/style.css", "/style.css"),
+        ("/old-home/about/?q=2", "/about/?q=2"),
+    ]:
+        resp = client.get(src, HTTP_HOST="alice.testserver")
+        assert resp.status_code == 302, f"{src} -> {resp.status_code}"
+        assert resp["Location"] == dest, f"{src} -> {resp['Location']} != {dest}"
+
+
+def test_other_projects_take_precedence_over_profile_project_subpaths(alice):
+    services.publish(
+        alice,
+        "home",
+        [
+            {"path": "index.html", "text": "<h1>Home</h1>"},
+            {"path": "blog/index.html", "text": "<h1>Profile Blog</h1>"},
+        ],
+        "public",
+    )
+    services.publish(alice, "blog", [{"path": "index.html", "text": "<h1>Real Blog Project</h1>"}], "public")
+    alice.profile_project = alice.projects.get(slug="home")
+    alice.save(update_fields=["profile_project"])
+
+    page = Client().get("/blog/", HTTP_HOST="alice.testserver")
+    assert page.status_code == 200
+    assert b"Real Blog Project" in page.getvalue()
+
+
+def test_profile_json_exposes_live_profile_and_flags_profile_project(alice):
+    alice.display_name = "Alice"
+    alice.bio = "Builder of tiny sites."
+    alice.save()
+    home = services.publish(alice, "home", [{"path": "index.html", "text": "<h1>Home</h1>"}], "public", title="Home")
+    services.publish(alice, "notes", [{"path": "index.html", "text": "<h1>Notes</h1>"}], "public", title="Notes")
+    services.publish(alice, "secret", [{"path": "index.html", "text": "<h1>Secret</h1>"}], "private", title="Secret")
+    alice.profile_project = home
+    alice.save(update_fields=["profile_project"])
+
+    client = Client()
+    resp = client.get("/_profile.json", HTTP_HOST="alice.testserver")
+    assert resp.status_code == 200
+    assert resp["Access-Control-Allow-Origin"] == "*"
+    assert resp["Cache-Control"] == "public, max-age=0, must-revalidate"
+    data = resp.json()
+    assert data["handle"] == "alice"
+    assert data["display_name"] == "Alice"
+    assert data["bio"] == "Builder of tiny sites."
+    assert data["profile_url"] == "http://alice.testserver/"
+    assert data["profile_project"] == "home"
+    by_slug = {p["slug"]: p for p in data["projects"]}
+    assert set(by_slug) == {"home", "notes"}
+    assert by_slug["home"]["is_profile"] is True
+    assert by_slug["home"]["url"] == "http://alice.testserver/"
+    assert by_slug["home"]["path"] == "/"
+    assert by_slug["notes"]["is_profile"] is False
+    assert by_slug["notes"]["url"] == "http://alice.testserver/notes/"
+    assert by_slug["notes"]["path"] == "/notes/"
+
+    # HEAD works, parent host is 404, unknown handle is 404.
+    head = client.head("/_profile.json", HTTP_HOST="alice.testserver")
+    assert head.status_code == 200
+    assert head.content == b""
+    assert client.get("/_profile.json").status_code == 404
+    assert client.get("/_profile.json", HTTP_HOST="nobody.testserver").status_code == 404
+
+
+def test_making_profile_project_private_or_deleting_it_reverts_to_default(alice):
+    from apps.web.headers import PROFILE_CSP
+
+    home = _publish(alice, "home", "public")
+    alice.profile_project = home
+    alice.save(update_fields=["profile_project"])
+
+    # Switching to private clears profile_project and reverts / to default profile card.
+    services.set_visibility(alice, "home", "private", [])
+    alice.refresh_from_db()
+    assert alice.profile_project is None
+    page = Client().get("/", HTTP_HOST="alice.testserver")
+    assert page.status_code == 200
+    assert page["Content-Security-Policy"] == PROFILE_CSP
+    assert b"Nothing public yet." in page.content
+
+    # Re-publish public, set as profile, then delete -> reverts to default.
+    services.set_visibility(alice, "home", "public", [])
+    alice.profile_project = home
+    alice.save(update_fields=["profile_project"])
+    token = services.make_delete_token(alice, "home")
+    services.delete_project(alice, "home", token)
+    alice.refresh_from_db()
+    assert alice.profile_project is None
+    page = Client().get("/", HTTP_HOST="alice.testserver")
+    assert page.status_code == 200
+    assert page["Content-Security-Policy"] == PROFILE_CSP
+
+
+def test_settings_form_sets_and_resets_profile_project_and_rejects_private(alice):
+    _publish(alice, "home", "public")
+    _publish(alice, "secret", "private")
+    client = Client()
+    client.force_login(alice)
+
+    # Rejects private project.
+    client.post("/_profile", {"display_name": "Alice", "bio": "", "profile_project": "secret"})
+    alice.refresh_from_db()
+    assert alice.profile_project is None
+
+    # Sets public project.
+    client.post("/_profile", {"display_name": "Alice", "bio": "", "profile_project": "home"})
+    alice.refresh_from_db()
+    assert alice.profile_project.slug == "home"
+    assert b"home" in client.get("/", HTTP_HOST="alice.testserver").getvalue()
+
+    # Dashboard shows Profile badge and root link.
+    dash = client.get("/").content.decode()
+    assert "Profile" in dash
+    assert 'href="http://alice.testserver/"' in dash
+
+    # Reset back to default profile card.
+    client.post("/_profile", {"display_name": "Alice", "bio": "", "profile_project": ""})
+    alice.refresh_from_db()
+    assert alice.profile_project is None
+    assert b"<h1>Alice</h1>" in client.get("/", HTTP_HOST="alice.testserver").content

@@ -408,7 +408,20 @@ def list_shared_projects(user) -> list[dict]:
     return [_summary(project, include_allowlist=False) for project in projects]
 
 
+def _is_profile_project(project: Project) -> bool:
+    return (
+        project.visibility == Project.PUBLIC
+        and project.owner.profile_project_id == project.pk
+    )
+
+
+def _root_url(handle: str) -> str:
+    scheme = urlparse(settings.PUBLIC_URL).scheme or "https"
+    return f"{scheme}://{handle}.{settings.PARENT_HOST}/"
+
+
 def _summary(project: Project, *, include_allowlist: bool = True) -> dict:
+    is_profile = _is_profile_project(project)
     data = {
         "id": str(project.id),
         "owner": project.owner.handle,
@@ -416,8 +429,9 @@ def _summary(project: Project, *, include_allowlist: bool = True) -> dict:
         "title": project.title,
         "slug": project.slug,
         "former_slugs": sorted(alias.slug for alias in project.aliases.all()),
-        "url": project_url(project.owner.handle, project.slug),
+        "url": _root_url(project.owner.handle) if is_profile else project_url(project.owner.handle, project.slug),
         "visibility": project.visibility,
+        "is_profile": is_profile,
         "bytes": sum(f.size for f in project.files.all()),
         "files": [
             {"path": item.path, "bytes": item.size, "sha256": item.sha256}
@@ -564,7 +578,17 @@ def create_view_link(
         raise ValidationError(f"expires_in must be between {AGENT_VIEW_MIN_TTL} and {AGENT_VIEW_MAX_TTL} seconds.")
     next_path = normalize_view_path(project.slug, path)
     scheme = urlparse(settings.PUBLIC_URL).scheme or "https"
-    target_url = f"{scheme}://{project.owner.handle}.{settings.PARENT_HOST}{next_path}"
+    if _is_profile_project(project):
+        cleaned = (path or "").strip()
+        if not cleaned or cleaned == "/":
+            root_path = "/"
+        else:
+            root_path = f"/{normalize_project_path(cleaned.strip('/'))}"
+            if cleaned.endswith("/"):
+                root_path += "/"
+        target_url = f"{scheme}://{project.owner.handle}.{settings.PARENT_HOST}{root_path}"
+    else:
+        target_url = f"{scheme}://{project.owner.handle}.{settings.PARENT_HOST}{next_path}"
 
     if project.visibility == Project.PRIVATE:
         token = make_handoff(
@@ -796,9 +820,17 @@ def former_location(handle: str, slug: str, relative: str, ended_slash: bool) ->
     """Where a former slug should send the visitor, or None when it is unknown."""
     if not is_label(handle) or not is_label(slug):
         return None
-    alias = ProjectAlias.objects.filter(owner__handle=handle, slug=slug).select_related("project").first()
+    alias = (
+        ProjectAlias.objects.filter(owner__handle=handle, slug=slug)
+        .select_related("project", "owner")
+        .first()
+    )
     if alias is None:
         return None
+    if alias.owner.profile_project_id == alias.project_id and alias.project.visibility == Project.PUBLIC:
+        if not relative:
+            return "/"
+        return f"/{relative}/" if ended_slash else f"/{relative}"
     current = alias.project.slug
     if not relative:
         return f"/{current}/"
@@ -814,10 +846,15 @@ def set_visibility(user, slug: str, visibility: str, allowlist: list[str] | None
     project.visibility = _check_visibility(visibility)
     emails = _normalize_allowlist(allowlist, user.email)
     project.save(update_fields=["visibility", "updated_at"])
+    if project.visibility == Project.PRIVATE and user.profile_project_id == project.pk:
+        user.profile_project = None
+        user.save(update_fields=["profile_project"])
     project.grants.all().delete()
     ProjectGrant.objects.bulk_create([ProjectGrant(project=project, email=email) for email in emails])
     project.refresh_from_db()
-    return _summary(Project.objects.prefetch_related("files", "grants", "aliases").get(pk=project.pk))
+    return _summary(
+        Project.objects.select_related("owner").prefetch_related("files", "grants", "aliases").get(pk=project.pk)
+    )
 
 
 def add_grant(user, slug: str, email: str) -> Project:

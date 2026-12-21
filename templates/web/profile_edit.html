@@ -65,6 +65,23 @@
         </div>
       </div>
 
+      <div class="frame-settings-row">
+        <div class="frame-settings-row-copy">
+          <label class="frame-settings-row-label" for="id_profile_project">Profile page</label>
+          <p class="frame-settings-row-desc">Serve a public project at your root address, or switch back to the default profile card anytime. Custom pages can fetch <code>/_profile.json</code> for your live profile and public projects.</p>
+        </div>
+        <div class="frame-settings-row-control">
+          <select id="id_profile_project" class="settings-control-input" name="profile_project">
+            <option value=""{% if not profile_project_slug %} selected{% endif %}>Default profile card</option>
+            {% for proj in public_projects %}
+              <option value="{{ proj.slug }}"{% if proj.slug == profile_project_slug %} selected{% endif %}>
+                {{ proj.title|default:proj.slug }} (/{{ proj.slug }}/)
+              </option>
+            {% endfor %}
+          </select>
+        </div>
+      </div>
+
       <div class="frame-settings-card-foot">
         <button class="btn settings-btn" type="submit">Save profile</button>
       </div>

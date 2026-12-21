@@ -23,6 +23,7 @@ from mcp.types import ToolAnnotations
 import observability
 from apps.pages import services
 from apps.stats import queries as stats_queries
+from apps.users import profile as profile_services
 from observability import profiling
 
 from .auth import SCOPE, DjangoTokenVerifier
@@ -77,6 +78,16 @@ stats returns views and visits for your own projects, counted on the \
 server as pages are served (no script, no cookies). A view is one HTML page \
 served. A visit is one browser on one UTC day. Pass a project for its daily \
 numbers, top pages and referrers, or leave it out for every project you own.
+
+get_profile and set_profile manage the signed-in person's public profile at \
+https://<their-handle>.vpages.site/. You can build a custom homepage as a \
+normal public project and assign it with set_profile(profile_project=...) so \
+it is served directly at `/` (its `/<slug>/` URL redirects to `/`, and root \
+asset paths like `/style.css` resolve from it unless shadowed by another \
+project slug). Pass `profile_project=""` to revert to the default profile \
+card. Custom profile pages can fetch `/_profile.json` at runtime for live \
+`display_name`, `bio`, `picture_url`, and public `projects` (each flagged \
+with `is_profile`).
 
 delete is two steps. Call it with the project id or slug and no confirm_token. \
 Read the summary, then call it again with the confirm_token you were given \
@@ -368,6 +379,47 @@ def set_visibility(user, project: str, visibility: str, allowlist: list[str]) ->
     Pass an empty list to keep it visible only to you.
     """
     return services.set_visibility(user, project, visibility, allowlist)
+
+
+@tool(READ_ONLY)
+def get_profile(user) -> dict:
+    """Get your public profile details, active custom profile project, and public projects.
+
+    Includes `profile_url`, `profile_json_url` (`/_profile.json`, which custom
+    profile sites can fetch for live profile data and public projects),
+    `profile_project` (or null when using the default profile card), and
+    `projects` (each with an `is_profile` flag).
+    """
+    return profile_services.mcp_profile_payload(user)
+
+
+@tool(EDIT)
+def set_profile(
+    user,
+    display_name: str | None = None,
+    bio: str | None = None,
+    profile_project: str | None = None,
+) -> dict:
+    """Update your public profile display name, bio, or custom root profile project.
+
+    Omit any field to leave it unchanged. Pass an empty string (`""`) to clear
+    `display_name`, `bio`, or `profile_project`. Setting `profile_project` to
+    one of your public projects (by id, current slug, or former slug) serves
+    that project at `https://<your-handle>.vpages.site/` and redirects its
+    `/<slug>/` address to `/`. Pass `profile_project=""` to revert to the
+    default profile card.
+    """
+    if display_name is None and bio is None and profile_project is None:
+        raise ValidationError("Pass display_name, bio, or profile_project to update.")
+    kwargs: dict = {}
+    if display_name is not None:
+        kwargs["display_name"] = display_name
+    if bio is not None:
+        kwargs["bio"] = bio
+    if profile_project is not None:
+        kwargs["profile_project"] = profile_project
+    updated = profile_services.update_profile(user, **kwargs)
+    return profile_services.mcp_profile_payload(updated)
 
 
 @tool(DESTRUCTIVE)

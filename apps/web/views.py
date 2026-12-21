@@ -36,7 +36,9 @@ from apps.stats import queries as stats_queries
 from apps.users.models import User
 from apps.users.profile import (
     PICTURE_MAX_BYTES,
+    active_profile_project,
     picture_version,
+    profile_payload,
     profile_url,
     public_projects,
     share_text,
@@ -90,10 +92,14 @@ def _dashboard(request):
         total_views_30d += views_count
         total_visits_30d += visits_count
         files = list(project.files.all())
+        is_profile = (
+            project.visibility == Project.PUBLIC and request.user.profile_project_id == project.pk
+        )
         projects.append(
             {
                 "project": project,
-                "url": services.project_url(request.user.handle, project.slug),
+                "is_profile": is_profile,
+                "url": profile_url(request.user.handle) if is_profile else services.project_url(request.user.handle, project.slug),
                 "detail_url": reverse("project-detail", args=[project.slug]),
                 "preview_url": _preview_url(project),
                 "preview_pending": bool(project.preview_due_at),
@@ -156,13 +162,17 @@ def project_detail(request, slug):
     allowlist = sorted(g.email for g in project.grants.all())
     aliases = sorted(a.slug for a in project.aliases.all())
     temp_view_link = request.session.pop(f"temp_view_link:{project.id}", None)
+    is_profile = (
+        project.visibility == Project.PUBLIC and request.user.profile_project_id == project.pk
+    )
     return render(
         request,
         "web/project_detail.html",
         {
             "project": project,
+            "is_profile": is_profile,
             "tab": tab,
-            "url": services.project_url(request.user.handle, project.slug),
+            "url": profile_url(request.user.handle) if is_profile else services.project_url(request.user.handle, project.slug),
             "preview_url": _preview_url(project),
             "preview_pending": bool(project.preview_due_at),
             "files": files,
@@ -249,9 +259,22 @@ def profile(request):
     handle = request.vpages_handle or ""
     if not is_label(handle):
         raise Http404()
-    owner = User.objects.filter(handle=handle, is_active=True).first()
+    owner = User.objects.select_related("profile_project").filter(handle=handle, is_active=True).first()
     if owner is None:
         raise Http404()
+    custom = active_profile_project(owner)
+    if custom is not None:
+        stored = custom.files.filter(path="index.html").first()
+        if stored is not None:
+            return _serve_file(
+                request,
+                custom,
+                stored,
+                handle=handle,
+                relative="",
+                ended_slash=True,
+                private=False,
+            )
     response = render(
         request,
         "web/profile.html",
@@ -268,6 +291,26 @@ def profile(request):
     response["Vary"] = "Host"
     response["X-Content-Type-Options"] = "nosniff"
     response["Referrer-Policy"] = "same-origin"
+    return response
+
+
+@user_only
+@require_http_methods(["GET", "HEAD"])
+def profile_json(request):
+    """Public JSON feed of profile metadata and public projects for custom root sites."""
+    handle = request.vpages_handle or ""
+    if not is_label(handle):
+        raise Http404()
+    owner = User.objects.select_related("profile_project").filter(handle=handle, is_active=True).first()
+    if owner is None:
+        raise Http404()
+    response = JsonResponse(profile_payload(owner))
+    if request.method == "HEAD":
+        response.content = b""
+    response["Cache-Control"] = "public, max-age=0, must-revalidate"
+    response["Vary"] = "Host"
+    response["X-Content-Type-Options"] = "nosniff"
+    response["Access-Control-Allow-Origin"] = "*"
     return response
 
 
@@ -316,19 +359,25 @@ def profile_edit(request):
         if upload is not None and upload.size > PICTURE_MAX_BYTES:
             messages.error(request, "That picture is over 2 MB.")
             return redirect(dest)
+        kwargs = {
+            "display_name": request.POST.get("display_name", ""),
+            "bio": request.POST.get("bio", ""),
+            "picture": upload.read() if upload is not None and upload.size else None,
+            "remove_picture": request.POST.get("remove_picture") == "on",
+        }
+        if "profile_project" in request.POST:
+            kwargs["profile_project"] = request.POST.get("profile_project", "")
         try:
-            update_profile(
-                request.user,
-                display_name=request.POST.get("display_name", ""),
-                bio=request.POST.get("bio", ""),
-                picture=upload.read() if upload is not None and upload.size else None,
-                remove_picture=request.POST.get("remove_picture") == "on",
-            )
+            update_profile(request.user, **kwargs)
         except ValidationError as exc:
             messages.error(request, exc.messages[0])
         else:
             messages.success(request, "Profile saved.")
         return redirect(dest)
+    available_projects = list(
+        Project.objects.filter(owner=request.user, visibility=Project.PUBLIC).order_by("slug")
+    )
+    active = active_profile_project(request.user)
     return render(
         request,
         "web/profile_edit.html",
@@ -336,6 +385,8 @@ def profile_edit(request):
             "settings_tab": "profile",
             "profile_url": profile_url(request.user.handle),
             "picture_version": picture_version(request.user),
+            "public_projects": available_projects,
+            "profile_project_slug": active.slug if active is not None else "",
         },
     )
 
@@ -705,41 +756,26 @@ def delete_project(request, slug):
     return redirect("home")
 
 
-@require_http_methods(["GET", "HEAD"])
-def serve(request, path):
-    """Published files. The parent host never reaches here with a real page."""
-    if request.vpages_kind != "user":
-        raise Http404()
-    handle = request.vpages_handle
-    if not is_label(handle):
-        raise Http404()
-    slug, relative, ended_slash = _split(path)
-    if slug is None:
-        raise Http404()
-    # Only the rows this URL could resolve to, not every file in the project.
-    candidates = [relative, f"{relative}/index.html"] if relative else ["index.html"]
-    files = Prefetch("files", queryset=ProjectFile.objects.filter(path__in=candidates))
-    try:
-        project = Project.objects.prefetch_related(files).get(owner__handle=handle, slug=slug)
-    except Project.DoesNotExist:
-        location = services.former_location(handle, slug, relative, ended_slash)
-        if location is None:
-            raise Http404() from None
-        return redirect(location)
+def _profile_redirect_location(relative: str, ended_slash: bool, query_string: str) -> str:
+    if not relative:
+        target = "/"
+    else:
+        target = f"/{relative}/" if ended_slash else f"/{relative}"
+    if query_string:
+        return f"{target}?{query_string}"
+    return target
 
-    stored, redirect_to = _locate(project, slug, relative, ended_slash)
-    if redirect_to:
-        return redirect(redirect_to)
-    private = project.visibility == Project.PRIVATE
-    if private:
-        # The access check runs before anything about the file, a 304 included.
-        viewer = read_viewer_cookie(request, handle, slug)
-        # The parent session is a different origin. Ignore request.user here
-        # even if a confused client sends that cookie along.
-        if viewer is None:
-            return redirect(parent_view_url(handle, slug, f"/{slug}/{relative}" if relative else f"/{slug}/"))
-        if not can_view(viewer, project):
-            raise Http404()
+
+def _serve_file(
+    request,
+    project: Project,
+    stored: ProjectFile,
+    *,
+    handle: str,
+    relative: str,
+    ended_slash: bool,
+    private: bool,
+):
     # A view of an HTML page, a 304 included. Before the DB connection is released below.
     stats.record(
         request, project, handle=handle, relative=relative, ended_slash=ended_slash, content_type=stored.content_type
@@ -767,6 +803,87 @@ def serve(request, path):
     if stored.content_type == "application/octet-stream":
         response["Content-Disposition"] = "attachment"
     return response
+
+
+@require_http_methods(["GET", "HEAD"])
+def serve(request, path):
+    """Published files. The parent host never reaches here with a real page."""
+    if request.vpages_kind != "user":
+        raise Http404()
+    handle = request.vpages_handle
+    if not is_label(handle):
+        raise Http404()
+    parts, ended_slash = _split_parts(path)
+    if parts is None:
+        raise Http404()
+    first = parts[0]
+    rest = "/".join(parts[1:])
+    query_string = request.META.get("QUERY_STRING", "")
+
+    if is_label(first):
+        # Only the rows this URL could resolve to, not every file in the project.
+        candidates = [rest, f"{rest}/index.html"] if rest else ["index.html"]
+        files = Prefetch("files", queryset=ProjectFile.objects.filter(path__in=candidates))
+        project = (
+            Project.objects.select_related("owner")
+            .prefetch_related(files)
+            .filter(owner__handle=handle, slug=first)
+            .first()
+        )
+        if project is not None:
+            if project.owner.profile_project_id == project.pk and project.visibility == Project.PUBLIC:
+                return redirect(_profile_redirect_location(rest, ended_slash, query_string))
+            stored, redirect_to = _locate(project, first, rest, ended_slash)
+            if redirect_to:
+                return redirect(redirect_to)
+            private = project.visibility == Project.PRIVATE
+            if private:
+                # The access check runs before anything about the file, a 304 included.
+                viewer = read_viewer_cookie(request, handle, first)
+                # The parent session is a different origin. Ignore request.user here
+                # even if a confused client sends that cookie along.
+                if viewer is None:
+                    return redirect(parent_view_url(handle, first, f"/{first}/{rest}" if rest else f"/{first}/"))
+                if not can_view(viewer, project):
+                    raise Http404()
+            return _serve_file(
+                request,
+                project,
+                stored,
+                handle=handle,
+                relative=rest,
+                ended_slash=ended_slash,
+                private=private,
+            )
+
+        location = services.former_location(handle, first, rest, ended_slash)
+        if location is not None:
+            if query_string:
+                location = f"{location}?{query_string}"
+            return redirect(location)
+
+    # No project or alias matched: fall back to files in the owner's custom profile project.
+    owner = User.objects.select_related("profile_project").filter(handle=handle, is_active=True).first()
+    custom = active_profile_project(owner) if owner is not None else None
+    if custom is None:
+        raise Http404()
+    relative = "/".join(parts)
+    candidates = [relative, f"{relative}/index.html"]
+    files_by_path = {item.path: item for item in custom.files.filter(path__in=candidates)}
+    stored, redirect_to = _locate_root(files_by_path, relative, ended_slash)
+    if redirect_to:
+        if query_string:
+            redirect_to = f"{redirect_to}?{query_string}"
+        return redirect(redirect_to)
+    return _serve_file(
+        request,
+        custom,
+        stored,
+        handle=handle,
+        relative=relative,
+        ended_slash=ended_slash,
+        private=False,
+    )
 
 
 class _BodyStreamingResponse(StreamingHttpResponse):
@@ -824,17 +941,25 @@ def _etag_matches(header: str, etag: str) -> bool:
     return any(tag.strip().removeprefix("W/") == bare for tag in header.split(","))
 
 
-def _split(raw: str) -> tuple[str | None, str, bool]:
+def _split_parts(raw: str) -> tuple[list[str] | None, bool]:
     if not raw or "\\" in raw or "\x00" in raw:
-        return None, "", False
+        return None, False
     ended = raw.endswith("/")
     parts = [part for part in raw.split("/") if part != ""]
     if not parts or any(part in (".", "..") for part in parts):
-        return None, "", False
-    slug, rest = parts[0], parts[1:]
-    if not is_label(slug):
-        return None, "", False
-    return slug, "/".join(rest), ended
+        return None, False
+    return parts, ended
+
+
+def _locate_root(files: dict[str, ProjectFile], relative: str, ended_slash: bool) -> tuple[ProjectFile | None, str | None]:
+    if relative in files and not ended_slash:
+        return files[relative], None
+    index = f"{relative}/index.html"
+    if index in files:
+        if not ended_slash:
+            return None, f"/{relative}/"
+        return files[index], None
+    raise Http404()
 
 
 def _locate(project, slug: str, relative: str, ended_slash: bool) -> tuple[ProjectFile | None, str | None]:
