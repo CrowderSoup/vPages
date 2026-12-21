@@ -282,7 +282,14 @@ document.querySelectorAll("form.names").forEach((form) => {
       if (form.elements.slug.value === sentSlug) form.elements.slug.value = data.slug;
       savedTitle = data.title;
       savedSlug = data.slug;
-      if (!queued && !dirty()) setNote("Saved");
+      if (data.warnings && data.warnings.length) {
+        // Sticky: a hidden folder on the profile page needs a decision, not a flash.
+        window.clearTimeout(noteTimer);
+        if (note) {
+          note.textContent = `Saved. ${data.warnings.join(" ")}`;
+          note.classList.add("error");
+        }
+      } else if (!queued && !dirty()) setNote("Saved");
     } catch {
       if (`${form.elements.title.value}\n${form.elements.slug.value}` === `${sentTitle}\n${sentSlug}`) {
         setNote("Could not save.", true);

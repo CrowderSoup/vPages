@@ -8,7 +8,7 @@
   <div class="detail-shell" data-slug="{{ project.slug }}">
     <header class="detail-head">
       <div class="detail-thumb">
-        {% include "web/_preview_thumb.html" with project=project preview_url=preview_url %}
+        {% include "web/_preview_thumb.html" with project=project preview_url=preview_url is_profile=is_profile %}
       </div>
       <div class="detail-head-copy">
         <div class="detail-title-row">
@@ -17,6 +17,12 @@
             <span class="vis-dot {{ project.visibility }}" aria-hidden="true"></span>
             {{ project.get_visibility_display }}
           </span>
+          {% if is_profile %}
+            <a class="chip" href="{% url 'profile-edit' %}" title="Served at your root address. Change it in Settings.">
+              <svg class="i xs" aria-hidden="true"><use href="#i-user"/></svg>
+              Profile page
+            </a>
+          {% endif %}
         </div>
         <p class="detail-sub">
           <code data-project-url>{{ url|cut:"https://"|cut:"http://" }}</code>
@@ -92,7 +98,7 @@
             </form>
           </div>
           <div class="browser-stage">
-            {% include "web/_preview_thumb.html" with project=project preview_url=preview_url %}
+            {% include "web/_preview_thumb.html" with project=project preview_url=preview_url is_profile=is_profile %}
           </div>
           {% if preview_pending %}
             <div class="browser-foot">Preview capture queued — updates automatically once recent edits settle.</div>
@@ -120,6 +126,9 @@
                 {% else %}
                   Only you (and your MCP agents).
                 {% endif %}
+              {% elif is_profile %}
+                <strong>Profile page:</strong> Opens at your root address. <code>/{{ project.slug }}/</code> redirects there.
+                <a href="{% url 'profile-edit' %}">Change</a>
               {% else %}
                 <strong>Public:</strong> Listed on your public profile and open to anyone with the link.
               {% endif %}
@@ -138,6 +147,12 @@
         <section class="card panel">
           <h2>Visibility</h2>
           <p class="muted">Control who can open this page. Switching to public keeps your saved allowlist intact if you make it private again.</p>
+          {% if is_profile %}
+            <div class="notice">
+              <svg class="i sm" aria-hidden="true"><use href="#i-user"/></svg>
+              <p><b>This is your profile page.</b> Making it private switches your address back to the default profile card. Making it public again won't bring it back; pick it again in <a href="{% url 'profile-edit' %}">Settings</a>.</p>
+            </div>
+          {% endif %}
           <form method="post" action="{% url 'project-visibility' project.slug %}" class="vis-form">
             {% csrf_token %}
             <input type="hidden" name="next" value="{% url 'project-detail' project.slug %}?tab=access">

@@ -1708,6 +1708,8 @@ html.js .shelf-toolbar.js-only {
   font-size: 0.76rem;
   color: var(--ink-soft);
 }
+.shelf-from { color: var(--ink-subtle); }
+.detail-head .notice, .panel .notice { margin-top: 12px; }
 .shelf-end {
   flex: none;
   display: flex;

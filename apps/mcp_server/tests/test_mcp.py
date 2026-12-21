@@ -365,3 +365,104 @@ def test_read_file_handles_truncation_binary_and_signed_downloads(alice, connect
     as_b64 = client.call("read_file", project="report", path="chart.png", include_base64=True)
     assert as_b64["encoding"] == "base64"
     assert base64.b64decode(as_b64["content_base64"]) == png
+
+
+def test_get_profile_and_set_profile_manage_fields_and_custom_root_project(alice, connect):
+    client = connect(alice)
+    home = client.call(
+        "publish",
+        project="home",
+        files=[{"path": "index.html", "text": "<h1>Alice's Space</h1>"}],
+        visibility="public",
+        title="Alice's Space",
+    )
+    client.call(
+        "publish",
+        project="notes",
+        files=[{"path": "index.html", "text": "<h1>Notes</h1>"}],
+        visibility="public",
+    )
+    client.call(
+        "publish",
+        project="secret",
+        files=[{"path": "index.html", "text": "<h1>Secret</h1>"}],
+        visibility="private",
+    )
+
+    initial = client.call("get_profile")
+    assert initial["handle"] == "alice"
+    assert initial["display_name"] == ""
+    assert initial["bio"] == ""
+    assert initial["profile_project"] is None
+    assert initial["profile_url"] == "http://alice.testserver/"
+    assert initial["profile_json_url"] == "http://alice.testserver/_profile.json"
+    assert {p["slug"]: p["is_profile"] for p in initial["projects"]} == {"home": False, "notes": False}
+
+    # Omitting all fields is rejected.
+    with pytest.raises(McpError, match="Pass display_name"):
+        client.call("set_profile")
+
+    # Partial updates preserve omitted fields.
+    named = client.call("set_profile", display_name="Alice Example")
+    assert named["display_name"] == "Alice Example"
+    assert named["bio"] == ""
+    assert named["profile_project"] is None
+
+    # Private projects cannot be set as profile_project.
+    with pytest.raises(McpError, match="private"):
+        client.call("set_profile", profile_project="secret")
+
+    # Setting a public project (by id or slug) activates it at / and flags is_profile.
+    updated = client.call("set_profile", bio="Welcome to my page!", profile_project=home["id"])
+    assert updated["display_name"] == "Alice Example"
+    assert updated["bio"] == "Welcome to my page!"
+    assert updated["profile_project"] == {"id": home["id"], "slug": "home", "title": "Alice's Space"}
+    by_slug = {p["slug"]: p for p in updated["projects"]}
+    assert by_slug["home"]["is_profile"] is True
+    assert by_slug["home"]["url"] == "http://alice.testserver/"
+    assert by_slug["notes"]["is_profile"] is False
+
+    # list and create_view_link reflect the root URL and is_profile flag.
+    listed = {p["slug"]: p for p in client.call("list")["projects"]}
+    assert listed["home"]["is_profile"] is True
+    assert listed["home"]["url"] == "http://alice.testserver/"
+    assert listed["notes"]["is_profile"] is False
+    link = client.call("create_view_link", project="home")
+    assert link["url"] == "http://alice.testserver/"
+
+    # Root serves the custom page and /home/ redirects to /.
+    root = Client().get("/", HTTP_HOST="alice.testserver")
+    assert root.status_code == 200
+    assert b"Alice's Space" in root.getvalue()
+    redir = Client().get("/home/", HTTP_HOST="alice.testserver")
+    assert redir.status_code == 302
+    assert redir["Location"] == "/"
+
+    # Passing "" clears profile_project and reverts to the default profile card.
+    cleared = client.call("set_profile", profile_project="")
+    assert cleared["profile_project"] is None
+    assert cleared["display_name"] == "Alice Example"
+    assert cleared["bio"] == "Welcome to my page!"
+    default_root = Client().get("/", HTTP_HOST="alice.testserver")
+    assert default_root.status_code == 200
+    assert b"Alice Example" in default_root.content
+
+
+def test_publish_and_set_visibility_report_profile_page_effects(alice, connect):
+    client = connect(alice)
+    client.call(
+        "publish",
+        project="home",
+        files=[{"path": "index.html", "text": "h"}, {"path": "blog/index.html", "text": "b"}],
+        visibility="public",
+    )
+    client.call("set_profile", profile_project="home")
+
+    blog = client.call("publish", project="blog", files=[{"path": "index.html", "text": "x"}], visibility="public")
+    assert blog["warnings"] and "/blog/" in blog["warnings"][0]
+    plain = client.call("publish", project="notes", files=[{"path": "index.html", "text": "x"}], visibility="public")
+    assert "warnings" not in plain
+
+    hidden = client.call("set_visibility", project="home", visibility="private", allowlist=[])
+    assert hidden["profile_page_cleared"] is True
+    assert client.call("get_profile")["profile_project"] is None

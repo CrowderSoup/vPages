@@ -119,3 +119,70 @@ def test_project_detail_tabs_preview_and_view_link(alice):
     assert link_resp.status_code == 200
     assert link_resp.json()["requires_auth"] is True
     assert "/_auth/accept?token=" in link_resp.json()["url"]
+
+
+def _bundle(project):
+    project = type(project).objects.prefetch_related("files").get(pk=project.pk)
+    return previews.PreviewBundle(project, {f.path: f for f in project.files.all()}, get_store())
+
+
+def test_profile_project_preview_renders_at_root_with_profile_json(alice):
+    alice.display_name = "Alice"
+    alice.bio = "Hi."
+    alice.save()
+    files = [
+        {"path": "index.html", "text": "<h1>Home</h1>"},
+        {"path": "style.css", "text": "body{}"},
+        {"path": "about/index.html", "text": "<p>About</p>"},
+    ]
+    home = services.publish(alice, "home", files, "public")
+    other = services.publish(alice, "notes", [{"path": "index.html", "text": "n"}], "public")
+
+    plain = _bundle(home)
+    assert plain.entry_path == "/home/"
+    assert plain.respond("/style.css")[0] == 404
+
+    alice.profile_project = home
+    alice.save(update_fields=["profile_project"])
+    bundle = _bundle(home)
+    assert bundle.entry_path == "/"
+    assert bundle.respond("/")[1] == b"<h1>Home</h1>"
+    assert bundle.respond("/style.css")[1] == b"body{}"
+    assert bundle.respond("/about/")[1] == b"<p>About</p>"
+    assert bundle.respond("/home/style.css")[1] == b"body{}"
+    assert bundle.respond("/missing.txt")[0] == 404
+    status, body, ctype = bundle.respond("/_profile.json")
+    assert (status, ctype) == (200, "application/json")
+    assert b'"bio": "Hi."' in body
+    assert bundle.respond("/_picture")[0] == 404
+
+    # Other projects keep rendering under their slug, and can read profile data too.
+    notes = _bundle(other)
+    assert notes.entry_path == "/notes/"
+    assert notes.respond("/_profile.json")[0] == 200
+
+
+def test_changing_profile_page_requeues_both_previews(alice):
+    from apps.users.profile import update_profile
+
+    home = services.publish(alice, "home", [{"path": "index.html", "text": "h"}], "public")
+    notes = services.publish(alice, "notes", [{"path": "index.html", "text": "n"}], "public")
+    type(home).objects.update(preview_due_at=None)
+
+    update_profile(alice, profile_project="home")
+    home.refresh_from_db()
+    assert home.preview_due_at is not None
+
+    type(home).objects.update(preview_due_at=None)
+    update_profile(alice, profile_project="notes")
+    home.refresh_from_db()
+    notes.refresh_from_db()
+    assert home.preview_due_at is not None and notes.preview_due_at is not None
+
+    # New profile data re-renders the active profile page only.
+    type(home).objects.update(preview_due_at=None)
+    update_profile(alice, bio="New bio")
+    home.refresh_from_db()
+    notes.refresh_from_db()
+    assert home.preview_due_at is None
+    assert notes.preview_due_at is not None

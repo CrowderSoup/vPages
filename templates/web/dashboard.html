@@ -63,15 +63,16 @@
         >
           <a class="shelf-card-main" href="{{ row.detail_url }}">
             <div class="shelf-thumb">
-              {% include "web/_preview_thumb.html" with project=row.project preview_url=row.preview_url %}
+              {% include "web/_preview_thumb.html" with project=row.project preview_url=row.preview_url is_profile=row.is_profile %}
             </div>
             <div class="shelf-info">
               <div class="shelf-title-row">
                 <span class="vis-dot {{ row.project.visibility }}" title="{{ row.project.get_visibility_display }}" aria-hidden="true"></span>
                 <span class="shelf-title">{{ row.project.title|default:row.project.slug }}</span>
+                {% if row.is_profile %}<span class="chip teal">Profile</span>{% endif %}
               </div>
               <div class="shelf-meta">
-                <code>/{{ row.project.slug }}</code>
+                {% if row.is_profile %}<code title="Served at your root address">/</code><span class="shelf-from">from <code>/{{ row.project.slug }}</code></span>{% else %}<code>/{{ row.project.slug }}</code>{% endif %}
                 <span aria-hidden="true">·</span>
                 <time class="updated" data-compact datetime="{{ row.project.updated_at|date:'c' }}">Updated {{ row.project.updated_at|date:"M j, Y, g:i A" }} UTC</time>
                 <span aria-hidden="true">·</span>

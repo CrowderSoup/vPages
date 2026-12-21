@@ -59,11 +59,15 @@ class Shell:
             .only("slug", "title", "visibility", "updated_at")
             .order_by("-updated_at", "slug")[:SIDEBAR_CAP]
         )
+        root = f"{services.project_url(self.user.handle, '').rstrip('/')}/"
         return [
             NavItem(
                 name=p.title or p.slug,
                 url=reverse("project-detail", args=[p.slug]),
-                external_url=services.project_url(self.user.handle, p.slug),
+                # The profile page opens at the root address, not at its slug.
+                external_url=root
+                if p.visibility == Project.PUBLIC and self.user.profile_project_id == p.pk
+                else services.project_url(self.user.handle, p.slug),
                 icon="lock" if p.visibility == Project.PRIVATE else "globe",
                 current=path == f"/projects/{p.slug}/" or path.startswith(f"/projects/{p.slug}/"),
                 private=p.visibility == Project.PRIVATE,
