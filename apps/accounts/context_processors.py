@@ -14,5 +14,7 @@ def sign_in(request):
         "pocket_id_configured": bool(settings.SOCIALACCOUNT_PROVIDERS["openid_connect"]["APPS"]),
         "google_configured": google_configured(),
         "public_url": settings.PUBLIC_URL,
+        "vtodo_url": settings.VTODO_URL,
+        "vjournal_url": settings.VJOURNAL_URL,
         "is_operator": is_operator(getattr(request, "user", None)),
     }

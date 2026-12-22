@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% load static %}
 {% block title %}vPages · Like Artifacts, without the vendor lock-in{% endblock %}
 {% block head %}
   <meta name="description" content="A drop-in home for everything your AI builds — without vendor lock-in. Connect vPages to Claude, ChatGPT, Cursor, or any MCP-ready AI and publish under your own subdomain in seconds.">
@@ -6,6 +7,14 @@
   <meta property="og:description" content="Connect vPages once, ask any MCP-ready AI to publish, and your page goes live at you.vpages.site — public or private, zero coding required.">
   <meta property="og:url" content="{{ public_url }}/">
   <meta property="og:type" content="website">
+  <meta property="og:image" content="{{ public_url }}{% static 'web/og-image.png' %}">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="vPages — Like Artifacts, without the vendor lock-in. Publish anything your AI builds to you.vpages.site in seconds.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="vPages · Like Artifacts, without the vendor lock-in">
+  <meta name="twitter:description" content="Connect vPages once, ask any MCP-ready AI to publish, and your page goes live at you.vpages.site — public or private, zero coding required.">
+  <meta name="twitter:image" content="{{ public_url }}{% static 'web/og-image.png' %}">
 {% endblock %}
 {% block body %}home scene{% endblock %}
 {% block bar_end %}
@@ -20,11 +29,20 @@
       <span class="chip">Works with any AI · No code required</span>
       <h1>Like Artifacts, without the vendor lock-in.</h1>
       <p class="lede">Claude Artifacts are great — until the games, trackers, and dashboards you made are trapped inside one AI app. Connect vPages once, tell Claude, ChatGPT, or any MCP-ready AI to publish, and your page goes live at your own address in seconds.</p>
-      <div class="hero-actions">
-        <a class="btn" href="#waitlist">Hold your name</a>
-        <a class="btn quiet" href="#examples">See what people publish</a>
+      <form class="hero-claim" action="#waitlist" data-hero-claim>
+        <label class="hero-claim-field">
+          <span class="visually-hidden">Desired username</span>
+          <input type="text" name="handle" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="your-name" data-hero-claim-input>
+          <span class="hero-claim-suffix" aria-hidden="true">.vpages.site</span>
+        </label>
+        <button class="btn" type="submit">Hold your name</button>
+      </form>
+      <div class="hero-subactions">
+        <a class="hero-link" href="#examples">See what people publish</a>
+        <span class="hero-sep" aria-hidden="true">·</span>
+        <a class="hero-link" href="https://crowdersoup.vpages.site/" target="_blank" rel="noopener">Explore a live profile <svg class="i sm" aria-hidden="true"><use href="#i-external"/></svg></a>
       </div>
-      <p class="hero-note">Zero coding or hosting setup · Confirm your email to lock in <code>you.vpages.site</code></p>
+      <p class="hero-note">Zero coding or hosting setup · Free during early access</p>
     </div>
 
     <div class="showcase-card card" aria-label="Interactive examples of publishing to vPages from different AI apps">
@@ -68,13 +86,13 @@
             <span class="b1"></span><span class="b2"></span><span class="b3"></span>
             <span class="b4"></span><span class="b5"></span><span class="b6"></span><span class="b7"></span>
           </div>
-          <div class="mock-bingo" aria-hidden="true" data-hero-visual="bingo" hidden>
-            <span class="found">Pinecone</span>
-            <span class="found">Hawk</span>
-            <span>Mossy rock</span>
-            <span class="found">Trail sign</span>
-            <span class="found">Wildflower</span>
-            <span>Creek</span>
+          <div class="mock-bingo" data-hero-visual="bingo" hidden>
+            <button type="button" class="bingo-tile found" aria-pressed="true">Pinecone</button>
+            <button type="button" class="bingo-tile found" aria-pressed="true">Hawk</button>
+            <button type="button" class="bingo-tile" aria-pressed="false">Mossy rock</button>
+            <button type="button" class="bingo-tile found" aria-pressed="true">Trail sign</button>
+            <button type="button" class="bingo-tile found" aria-pressed="true">Wildflower</button>
+            <button type="button" class="bingo-tile" aria-pressed="false">Creek</button>
           </div>
           <div class="mock-ledger" aria-hidden="true" data-hero-visual="ledger" hidden>
             <div class="ledger-row"><span>Groceries</span><b>$184</b></div>
@@ -83,11 +101,23 @@
           </div>
           <div class="mock-foot">
             <span data-hero-foot-left>Listed on you.vpages.site</span>
-            <span data-hero-foot-right>Built-in privacy-first stats</span>
+            <a class="mock-demo-link" href="https://crowdersoup.vpages.site/strava/" target="_blank" rel="noopener" data-hero-demo-link>Try real demo <svg class="i sm" aria-hidden="true"><use href="#i-external"/></svg></a>
+            <span data-hero-foot-right hidden>Private link</span>
           </div>
         </div>
       </div>
     </div>
+  </section>
+
+  <section class="compat-strip" aria-label="Compatible AI clients">
+    <span class="compat-label">Works with</span>
+    <ul class="compat-list">
+      <li>Claude</li>
+      <li>ChatGPT</li>
+      <li>Cursor</li>
+      <li>Goose</li>
+      <li>Any MCP client</li>
+    </ul>
   </section>
 
   <section class="landing-section" id="examples">
@@ -104,6 +134,7 @@
         </div>
         <h3>Playable games &amp; family toys</h3>
         <p>Road-trip trivia, backyard bingo for the kids, an Etch-a-Sketch, or a weekend arcade game — live on a real link anyone can play on their phone.</p>
+        <a class="example-demo" href="https://crowdersoup.vpages.site/nature-bingo/" target="_blank" rel="noopener">Play Nature Bingo live <svg class="i sm" aria-hidden="true"><use href="#i-external"/></svg></a>
       </article>
 
       <article class="card example-card">
@@ -113,6 +144,7 @@
         </div>
         <h3>Personal trackers &amp; wrap-ups</h3>
         <p>Training logs, race-day planners, and year-in-review pages that your AI updates whenever you drop in new numbers.</p>
+        <a class="example-demo" href="https://crowdersoup.vpages.site/strava/" target="_blank" rel="noopener">Open live training log <svg class="i sm" aria-hidden="true"><use href="#i-external"/></svg></a>
       </article>
 
       <article class="card example-card">
@@ -131,6 +163,7 @@
         </div>
         <h3>Clickable mockups &amp; ideas</h3>
         <p>Share an interactive first-pass design or product idea as a clean link instead of pasting static screenshots into chat.</p>
+        <a class="example-demo" href="https://crowdersoup.vpages.site/vchat-first-pass/" target="_blank" rel="noopener">View live UI mockup <svg class="i sm" aria-hidden="true"><use href="#i-external"/></svg></a>
       </article>
 
       <article class="card example-card">
@@ -140,6 +173,7 @@
         </div>
         <h3>Full multi-page sites &amp; guides</h3>
         <p>Local community pages, interactive guides, or full multi-page sites — updated just by asking your AI to make a change.</p>
+        <a class="example-demo" href="https://crowdersoup.vpages.site/wasatch-wire/" target="_blank" rel="noopener">Browse Wasatch Wire <svg class="i sm" aria-hidden="true"><use href="#i-external"/></svg></a>
       </article>
 
       <article class="card example-card">
@@ -207,6 +241,31 @@
     </div>
   </section>
 
+  <section class="landing-section" id="faq" aria-label="Frequently asked questions">
+    <div class="section-intro">
+      <p class="label">FAQ</p>
+      <h2>Common questions.</h2>
+    </div>
+    <div class="faq-list">
+      <details class="card faq-item" open>
+        <summary>Is vPages free?</summary>
+        <p>Yes — vPages is free during early access while we open invites in waves. Reserve your handle now and confirm your email to lock in <code>you.vpages.site</code>.</p>
+      </details>
+      <details class="card faq-item">
+        <summary>Which AI apps work with vPages?</summary>
+        <p>Any AI client that supports MCP (Model Context Protocol), including Claude (Desktop, Web, and Code), ChatGPT, Cursor, Goose, and more. Connect once and publish from any of them.</p>
+      </details>
+      <details class="card faq-item">
+        <summary>Can I take my pages with me if I ever leave?</summary>
+        <p>Always. Every page you publish is plain HTML, CSS, and JavaScript — no proprietary runtime or walled garden. Your connected AIs can read back your files anytime, and you own everything you create.</p>
+      </details>
+      <details class="card faq-item">
+        <summary>How do private pages work?</summary>
+        <p>Private pages are hidden from your public profile and search engines. Only you and the specific email addresses you invite (plus your authorized AI tools) can view or update them.</p>
+      </details>
+    </div>
+  </section>
+
   <section class="offer card" id="waitlist">
     <div class="offer-copy">
       <p class="label">Early access waitlist</p>
@@ -242,6 +301,15 @@
   </section>
 
   <footer class="landing-footer">
-    <p class="muted">vPages · Part of the vSuite family alongside vTodo and vJournal.</p>
+    <div class="footer-brand">
+      <p class="footer-title"><strong>vPages</strong> · Part of the vSuite family{% if vtodo_url or vjournal_url %} alongside {% if vtodo_url %}<a href="{{ vtodo_url }}" target="_blank" rel="noopener">vTodo</a>{% endif %}{% if vtodo_url and vjournal_url %} and {% endif %}{% if vjournal_url %}<a href="{{ vjournal_url }}" target="_blank" rel="noopener">vJournal</a>{% endif %}{% endif %}.</p>
+    </div>
+    <nav class="footer-links" aria-label="Footer">
+      <a href="#examples">Examples</a>
+      <a href="#how-it-works">How it works</a>
+      <a href="#faq">FAQ</a>
+      <a href="https://crowdersoup.vpages.site/" target="_blank" rel="noopener">Live demo</a>
+      <a href="#waitlist">Join waitlist</a>
+    </nav>
   </footer>
 {% endblock %}

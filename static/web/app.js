@@ -16,11 +16,22 @@ document.querySelectorAll("time.updated").forEach((node) => showUpdated(node));
 
 /* --- Theme switcher (Auto / Light / Dark) -------------------------------- */
 
+const THEME_ORDER = ["system", "light", "dark"];
+const THEME_LABELS = { system: "Auto", light: "Light", dark: "Dark" };
+
 function syncThemeButtons() {
   if (!window.vpagesTheme) return;
   const current = window.vpagesTheme.choice();
+  const label = THEME_LABELS[current] || "Auto";
   document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
     btn.setAttribute("aria-pressed", btn.dataset.themeChoice === current ? "true" : "false");
+  });
+  document.querySelectorAll("[data-theme-cycle]").forEach((btn) => {
+    btn.setAttribute("aria-label", `Theme: ${label}`);
+    btn.title = `Theme: ${label} (click to switch)`;
+    btn.querySelectorAll("[data-theme-icon]").forEach((icon) => {
+      icon.toggleAttribute("hidden", icon.dataset.themeIcon !== current);
+    });
   });
 }
 
@@ -28,6 +39,15 @@ document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
   btn.addEventListener("click", () => {
     if (!window.vpagesTheme) return;
     window.vpagesTheme.set(btn.dataset.themeChoice);
+    syncThemeButtons();
+  });
+});
+document.querySelectorAll("[data-theme-cycle]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    if (!window.vpagesTheme) return;
+    const current = window.vpagesTheme.choice();
+    const next = THEME_ORDER[(THEME_ORDER.indexOf(current) + 1) % THEME_ORDER.length];
+    window.vpagesTheme.set(next);
     syncThemeButtons();
   });
 });
@@ -132,6 +152,28 @@ document.querySelectorAll("[data-handle-input]").forEach((input) => {
   update();
 });
 
+/* --- Hero handle-claim shortcut -> waitlist form ------------------------- */
+
+const heroClaim = document.querySelector("[data-hero-claim]");
+if (heroClaim && waitlist) {
+  const claimInput = heroClaim.querySelector("[data-hero-claim-input]");
+  const waitlistUser = waitlist.querySelector('input[name="username"]');
+  const waitlistEmail = waitlist.querySelector('input[name="email"]');
+  heroClaim.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const typed = claimInput ? claimInput.value.trim().toLowerCase().replace(/[^a-z0-9-]/g, "") : "";
+    if (waitlistUser && typed) {
+      waitlistUser.value = typed;
+      waitlistUser.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    waitlist.scrollIntoView({ behavior: "smooth", block: "start" });
+    const target = typed && waitlistEmail ? waitlistEmail : waitlistUser;
+    if (target) {
+      setTimeout(() => target.focus({ preventScroll: true }), 260);
+    }
+  });
+}
+
 /* --- Landing hero showcase switcher -------------------------------------- */
 
 const heroExamples = {
@@ -151,6 +193,7 @@ const heroExamples = {
     visual: "bars",
     footLeft: "Listed on you.vpages.site",
     footRight: "Built-in privacy-first stats",
+    demoUrl: "https://crowdersoup.vpages.site/strava/",
   },
   bingo: {
     app: "ChatGPT · Connected via MCP",
@@ -168,6 +211,7 @@ const heroExamples = {
     visual: "bingo",
     footLeft: "Playable on any phone",
     footRight: "Zero setup",
+    demoUrl: "https://crowdersoup.vpages.site/nature-bingo/",
   },
   finance: {
     app: "Cursor · Connected via MCP",
@@ -185,8 +229,26 @@ const heroExamples = {
     visual: "ledger",
     footLeft: "Only you & alex@example.com",
     footRight: "Private link",
+    demoUrl: "",
   },
 };
+
+function syncBingoStat() {
+  const bingo = document.querySelector('[data-hero-visual="bingo"]');
+  const stat = document.querySelector("[data-hero-stat]");
+  if (!bingo || !stat || bingo.hidden) return;
+  const tiles = bingo.querySelectorAll(".bingo-tile");
+  const found = bingo.querySelectorAll(".bingo-tile.found").length;
+  stat.textContent = `${found} / ${tiles.length}`;
+}
+
+document.querySelectorAll(".bingo-tile").forEach((tile) => {
+  tile.addEventListener("click", () => {
+    const isFound = tile.classList.toggle("found");
+    tile.setAttribute("aria-pressed", isFound ? "true" : "false");
+    syncBingoStat();
+  });
+});
 
 document.querySelectorAll("[data-hero-tab]").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -222,11 +284,24 @@ document.querySelectorAll("[data-hero-tab]").forEach((btn) => {
     }
     const lock = document.querySelector("[data-hero-lock]");
     const globe = document.querySelector("[data-hero-globe]");
-    if (lock) lock.hidden = !data.isPrivate;
-    if (globe) globe.hidden = data.isPrivate;
+    if (lock) lock.toggleAttribute("hidden", !data.isPrivate);
+    if (globe) globe.toggleAttribute("hidden", data.isPrivate);
+    const demoLink = document.querySelector("[data-hero-demo-link]");
+    const footRight = document.querySelector("[data-hero-foot-right]");
+    if (demoLink && footRight) {
+      if (data.demoUrl) {
+        demoLink.href = data.demoUrl;
+        demoLink.hidden = false;
+        footRight.hidden = true;
+      } else {
+        demoLink.hidden = true;
+        footRight.hidden = false;
+      }
+    }
     document.querySelectorAll("[data-hero-visual]").forEach((el) => {
       el.hidden = el.dataset.heroVisual !== data.visual;
     });
+    syncBingoStat();
   });
 });
 
