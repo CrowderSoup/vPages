@@ -118,7 +118,7 @@ try:
     made = {name: eve.publish(name, files, visibility="private") for name, (files, _) in wild.items()}
     quiet(); idp.hits.clear(); web(); shown = {}
     for name, (files, want) in wild.items():
-        sql("UPDATE objects SET check_at = check_at + 9000 WHERE check_at > 0"); due(name); began = time.time(); tick(); took = time.time() - began; w = web(); shown[name] = w; p = row(name); r = picture(eve, name)
+        due(name); began = time.time(); tick(); took = time.time() - began; w = web(); shown[name] = w; p = row(name); r = picture(eve, name)
         got = color(r.raw) if r.status == 200 else None
         ok(f"{name}: {want or 'no picture'}", got == want, (got, p["preview_due_at"], w, log()[-700:]))
         ok(f"{name}: the browser is closed, in time", (w["opened"], w["closed"], w["left"]) == (1, 1, 0) and took < 45, (took, w))
