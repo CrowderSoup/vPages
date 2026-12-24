@@ -75,7 +75,6 @@ priv fn dashboard(c: Ctx) -> artery.Response needs { Db, Files, artery.RequestDa
     if path.starts_with("/projects/") {
         return project_get(c) catch {
             Refused { .. } => missing_page(c),
-            Stop { res } => fail Stop { res: res.clone() },
             artery.BindingError { binding, reason } => fail artery.BindingError { binding: binding.clone(), reason: reason.clone() },
         }
     }

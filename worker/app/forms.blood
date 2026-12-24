@@ -24,8 +24,7 @@ priv fn seek(data: [u8], what: [u8], from: u64) -> Option<u64> {
     let i = from
     while i <= data.len() - what.len() {
         if data[i] == what[0] {
-            let same = true
-            for k in 1..what.len() { if data[i + k] != what[k] { same = false; break } }
+            let same = for k in 1..what.len() { if data[i + k] != what[k] { break false } } else { true }
             if same { return .Some(i) }
         }
         i += 1

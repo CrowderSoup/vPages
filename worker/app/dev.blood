@@ -1,5 +1,5 @@
-/// Doors for developing and checking, that only open on this computer: see `is_dev`. They stand in for what isn't built
-/// yet, the dashboard's forms and MCP, and call the same functions those will.
+/// Doors for developing and checking, that only open on this computer: see `is_dev`. They stand in for signing in, and for
+/// publishing, which only MCP does, and call the same functions.
 namespace vpages
 
 pub fn dev(c: Ctx) -> artery.Response needs { Db, Files, artery.RequestData, artery.Crypto, artery.Vars } fails { Stop, artery.BindingError } {

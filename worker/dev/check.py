@@ -647,6 +647,24 @@ try:
     start(VPAGES_ORIGIN=ORIGIN, VPAGES_PAGES_DOMAIN=PAGES, VPAGES_ISSUER=idp.issuer)
     ok("no doors for developing without DEV", all(send("POST", p, b'{"handle":"ada"}', {"origin": ORIGIN, "sec-fetch-site": "same-origin"}).status == 404 for p in ["/_dev/in", "/_dev/do"]) and at("ada", "/spot/").body == "home")
     _, r = go(b := Browser()); ok("signing in works there", r.status == 302 and "Signed in as zed" in b.get("/").body, r)
+    # And with email really going out, as far as a stand-in for the email service.
+    stop(); open(f"{STATE}/.env", "a").write("RESEND_KEY=dev-mail-key\n"); sql("DELETE FROM outbox"); sql("DELETE FROM waitlist_attempts")
+    start(VPAGES_ORIGIN=ORIGIN, VPAGES_PAGES_DOMAIN=PAGES, VPAGES_ISSUER=idp.issuer, VPAGES_ENTRY="./dev/fake_mail.js", VPAGES_MAIL_FROM="Pages <pages@example.com>")
+    def until(what):
+        for _ in range(60):
+            if what(): return True
+            time.sleep(0.05)
+    ok("a letter goes out at once", ask("post-one", "post1@example.com").status == 200 and until(lambda: idp.letters and not sql("SELECT 1 FROM outbox")), log())
+    head, l = idp.letters[0]; head = {k.lower(): v for k, v in head.items()}; ok("as it should be", l["from"] == "Pages <pages@example.com>" and l["to"] == ["post1@example.com"] and l["subject"].startswith("Confirm") and "/waitlist/confirm/" in l["text"] and head["authorization"] == "Bearer dev-mail-key" and head["idempotency-key"].startswith("vpages-"), idp.letters)
+    idp.mail_status = 500; ask("post-two", "post2@example.com"); until(lambda: len(idp.letters) == 2)
+    o = sql("SELECT * FROM outbox"); ok("one that can't go waits, and can't be read", len(o) == 1 and o[0]["tries"] == 1 and "confirm" not in o[0]["body"].lower() and "http" not in o[0]["body"], o)
+    tick(); ok("not again right away", len(idp.letters) == 2); sql("UPDATE outbox SET tried_at = 1"); idp.mail_status = 200; tick()
+    ok("the timer sends it", len(idp.letters) == 3 and idp.letters[2][1]["to"] == ["post2@example.com"] and not sql("SELECT 1 FROM outbox"), idp.letters)
+    ok("it is known by the same key", idp.letters[1][0].get("idempotency-key") == idp.letters[2][0].get("idempotency-key") and idp.letters[1][0].get("idempotency-key"), idp.letters[1][0])
+    idp.mail_status = 500; ask("post-three", "post3@example.com"); until(lambda: len(idp.letters) == 4)
+    for _ in range(7): sql("UPDATE outbox SET tried_at = 1"); tick()
+    ok("five tries at most", len(idp.letters) == 8 and one("SELECT tries FROM outbox") == 5, len(idp.letters))
+    sql("UPDATE outbox SET made_at = 1"); tick(); ok("and then it is thrown away", not sql("SELECT 1 FROM outbox"))
 finally:
     stop(); idp.close()
     shutil.rmtree(STATE, ignore_errors=True) if not failed else print("left for a look:", STATE)

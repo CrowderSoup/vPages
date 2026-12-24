@@ -44,3 +44,4 @@ dialog.ver-look iframe { flex: 1; border: 0; width: 100%; background: #fff; }
 .ver-side form, .ver-toast form { margin: 0; display: contents; }
 .ver-thumb .preview-fallback-monogram { font-size: 0.95rem; }
 .ver-thumb .preview-fallback-slug { font-size: 0.56rem; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ver-thumb { text-decoration: none; }

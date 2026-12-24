@@ -2,17 +2,18 @@
 
 The new vPages: one Worker written in Blood with [Artery](https://github.com/matthewp/artery), a D1 database and a private R2 bucket. The Django app next to this folder is what it has to behave like, and still the one that runs.
 
-So far it has publishing, versions, serving, private pages, uploads, sign-in and counting views. The dashboard is a plain placeholder. MCP, stats pages, previews, the waitlist's pages and moving the data over come next.
+It has publishing, versions, serving, private pages, uploads, sign-in, and the dashboard with History, stats and the waitlist. MCP is built on its own branch. Pictures of pages and moving the data over come next.
 
 ## Commands
 
-Needs Node, the Blood compiler on your `PATH`, and for the checks a Python with `cryptography`.
+Needs Node, the Blood compiler on your `PATH`, and for the checks a Python with `cryptography`, and with `playwright` and Chrome for the last one.
 
 ```sh
 npm ci
 npm run build
 npm test                  # unit tests
 python dev/check.py       # everything else: its own server on 8820, with an empty database in a temporary folder
+python dev/browser.py OUT  # clicks through the dashboard in Chrome, with pictures of every page in OUT
 python dev/oidc.py &      # a stand-in for the sign-in server, on 8821
 npm run dev               # http://localhost:8820, and http://<handle>.localhost:8820
 ```
@@ -21,12 +22,18 @@ npm run dev               # http://localhost:8820, and http://<handle>.localhost
 
 ## Settings
 
-All come from the environment when it is deployed: see `deploy.env.sample`. Two are secrets of the Worker:
+All come from the environment when it is deployed: see `deploy.env.sample`. Three are secrets of the Worker:
 
 - `SIGNING_KEY`: 32 random bytes in base64 (`openssl rand -base64 32`). Signs links and the cookies for private pages, and seals unfinished sign-ins. A new one ends all of those.
 - `OIDC_CLIENT_SECRET`: from the sign-in server. The return address to give it is `<origin>/login/callback`.
 
-`VPAGES_DEV=1` turns on `/_dev/in` and `/_dev/do`, which sign in as anyone and do what the dashboard and MCP will. They only answer when the address is `http://localhost` as well.
+- `RESEND_KEY`: sends email through [Resend](https://resend.com). `VPAGES_MAIL_FROM` has to be at a domain it may send for.
+
+Admins see the waitlist and invite people. No page can make someone an admin: once they have signed in, use `npm run admin -- add <handle>` with `deploy.env` loaded. Inviting only marks someone here. The invitation itself is made at the sign-in server, which `VPAGES_INVITE_URL` leads to.
+
+In development no email is sent. It stays in the `outbox` table, readable.
+
+`VPAGES_DEV=1` turns on `/_dev/in` and `/_dev/do`, which sign in as anyone and do what MCP will. They only answer when the address is `http://localhost` as well.
 
 Don't let Cloudflare cache people's pages (no Workers Cache, no cache rule): who may see them is asked every time.
 
@@ -41,10 +48,14 @@ Stopping anywhere before 3 changes nothing for readers. The timer deletes what i
 
 ## Where things are
 
-- `worker.js`: sends files from R2, takes uploads, counts views after the answer, the timer
+- `worker.js`: sends files from R2, takes uploads, serves `static/`, counts views and sends email after the answer, the timer
 - `app/app.blood`: routes; `context.blood`: whose address it is and who is signed in
 - `publish.blood`, `history.blood`, `projects.blood`, `uploads.blood`, `profile.blood`: what the dashboard and MCP call
 - `serve.blood`: people's addresses, private pages, older versions, downloads
 - `signin.blood`, `tokens.blood`, `stats.blood`, `tidy.blood`
-- `pages.blood`: placeholders; `dev.blood`: the doors for developing
-- `patches/`: WebCrypto and HMAC for the pinned Artery
+- `shell.blood`: the frame around a page, its policy, and what was just done; `frame.blood`: its markup
+- `pages.blood`, `project_pages.blood`, `history_pages.blood`, `landing.blood`, `connected.blood`: the pages; `forms.blood`: what their forms do
+- `stats_data.blood`, `stats_pages.blood`, `charts.blood`; `waitlist.blood`, `mail.blood`
+- `dev.blood`: the doors for developing
+- `static/`: the vSuite theme, scripts and pictures. `tools/static.mjs` puts them in the Worker, which serves them only at the dashboard's address, so that they never hide a file of someone's
+- `patches/`: WebCrypto, HMAC and several R2 writes at once for the pinned Artery

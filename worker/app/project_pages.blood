@@ -68,7 +68,7 @@ pub struct DeletePage { pub name: str, pub slug: str, pub token: str }
 priv fn files_words(n: i64) -> str { "$n ${plural(n, "file", "files")}" }
 
 /// Everything under /projects/<slug>/ that is looked at. A former slug leads to the one it has now.
-pub fn project_get(c: Ctx) -> artery.Response needs { Db, artery.RequestData, artery.Crypto, artery.Vars } fails { Stop, Refused, artery.BindingError } {
+pub fn project_get(c: Ctx) -> artery.Response needs { Db, artery.RequestData, artery.Crypto, artery.Vars } fails { Refused, artery.BindingError } {
     let parts = parts_of(artery.url_decode(c.req.path(), false))
     if parts.len() < 2 { return missing_page(c) }
     if !c.req.path().ends_with("/") { return go("${encoded_path(c.req.path())}/") }
@@ -98,7 +98,7 @@ pub fn project_get(c: Ctx) -> artery.Response needs { Db, artery.RequestData, ar
     missing_page(c)
 }
 
-priv fn project_page(c: Ctx, d: Desk, p: ProjectRow) -> artery.Response needs { Db, artery.RequestData, artery.Crypto, artery.Vars } fails { Refused, artery.BindingError } {
+priv fn project_page(c: Ctx, d: Desk, p: ProjectRow) -> artery.Response needs { Db, artery.RequestData, artery.Vars } fails { artery.BindingError } {
     let tab: str = c.req.query("tab") ?? ""
     if !["access", "files", "history", "settings"].to_vec().contains(tab) { tab = "overview" }
     let emails: Vec<str> = []

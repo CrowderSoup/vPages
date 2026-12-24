@@ -14,6 +14,8 @@ class Provider:
         self.port, self.issuer, self.client, self.secret = port, f"http://localhost:{port}", client, secret
         self.key, self.other = (rsa.generate_private_key(public_exponent=65537, key_size=2048) for _ in range(2))
         self.codes, self.tokens, self.asked = {}, {}, []
+        # It takes email too, and answers with this status.
+        self.letters, self.mail_status = [], 200
         self.person = {"sub": "sub-ada", "preferred_username": "ada", "name": "Ada Lovelace", "email": "ada@example.com", "email_verified": True}
         # What to get wrong: claims to change in the ID token, its header, which key signs, what /userinfo says.
         self.wrong = {}
@@ -61,6 +63,9 @@ class Provider:
         self.answer(h, 404, {})
 
     def post(self, h):
+        if h.path == "/emails":
+            self.letters.append((dict(h.headers), json.loads(h.rfile.read(int(h.headers["content-length"])))))
+            return self.answer(h, self.mail_status, {"id": "x"})
         form = {k: v[0] for k, v in parse_qs(h.rfile.read(int(h.headers.get("content-length") or 0)).decode()).items()}
         asked = self.codes.pop(form.get("code"), None)
         good = h.path == "/token" and asked and form.get("grant_type") == "authorization_code" and form.get("client_id") == self.client and form.get("client_secret") == self.secret and form.get("redirect_uri") == asked["redirect_uri"] and asked.get("code_challenge_method") == "S256" and b64(hashlib.sha256(form.get("code_verifier", "").encode()).digest()) == asked["code_challenge"]
