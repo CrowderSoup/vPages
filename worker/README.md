@@ -2,7 +2,7 @@
 
 The new vPages: one Worker written in Blood with [Artery](https://github.com/matthewp/artery), a D1 database and a private R2 bucket. The Django app next to this folder is what it has to behave like, and still the one that runs.
 
-So far it has publishing, versions, serving, private pages, uploads, sign-in and counting views. The dashboard is a plain placeholder. MCP, stats pages, previews, the waitlist's pages and moving the data over come next.
+So far it has publishing, versions, serving, private pages, uploads, sign-in, counting views, and MCP with its own OAuth server. The dashboard is a plain placeholder. Stats pages, previews, the waitlist's pages and moving the data over come next.
 
 ## Commands
 
@@ -13,6 +13,7 @@ npm ci
 npm run build
 npm test                  # unit tests
 python dev/check.py       # everything else: its own server on 8820, with an empty database in a temporary folder
+python dev/check_mcp.py   # MCP and OAuth, on 8830. With the `mcp` package it runs the official client too
 python dev/oidc.py &      # a stand-in for the sign-in server, on 8821
 npm run dev               # http://localhost:8820, and http://<handle>.localhost:8820
 ```
@@ -39,12 +40,21 @@ Don't let Cloudflare cache people's pages (no Workers Cache, no cache rule): who
 
 Stopping anywhere before 3 changes nothing for readers. The timer deletes what is left behind after an hour, and bytes 15 minutes after the last thing that used them is gone.
 
+## Apps
+
+An app finds everything from `<origin>/mcp`: it registers itself, a person says yes at `/o/authorize/`, and it gets an access token for an hour and a refresh token for 30 days. Every refresh gives a new pair. A code or refresh token that is used twice ends the connection, except when two refreshes come within 20 seconds of each other: then only the first gets something. People see and disconnect their apps at `/_settings/apps/`.
+
+`dev/django_tools.json` is what the Django app's `tools/list` said, for `dev/check_mcp.py` to compare with.
+
 ## Where things are
 
 - `worker.js`: sends files from R2, takes uploads, counts views after the answer, the timer
 - `app/app.blood`: routes; `context.blood`: whose address it is and who is signed in
 - `publish.blood`, `history.blood`, `projects.blood`, `uploads.blood`, `profile.blood`: what the dashboard and MCP call
 - `serve.blood`: people's addresses, private pages, older versions, downloads
+- `mcp.blood`: the protocol; `mcp_tools.blood`: the tools and their descriptions
+- `oauth.blood`: registering, codes and tokens; `oauth_consent.blood`: the question, and connected apps
+- `stats_read.blood`: reading views and visits back
 - `signin.blood`, `tokens.blood`, `stats.blood`, `tidy.blood`
 - `pages.blood`: placeholders; `dev.blood`: the doors for developing
 - `patches/`: WebCrypto and HMAC for the pinned Artery

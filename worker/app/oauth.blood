@@ -396,5 +396,7 @@ pub fn tidy_oauth(c: Ctx) needs { Db } fails { artery.BindingError } {
     // The hour is so that a code can't be used again after its grant was forgotten: it has long expired.
     let _ = Db.run("DELETE FROM oauth_grants WHERE code_until < ?1 - 3600 AND NOT EXISTS (SELECT 1 FROM oauth_tokens WHERE grant_id = oauth_grants.id)", [int(c.now)])?
     let _ = Db.run("DELETE FROM oauth_clients WHERE ((used_at = 0 AND made_at < ?1) OR (used_at > 0 AND used_at < ?2)) AND NOT EXISTS (SELECT 1 FROM oauth_grants WHERE client = oauth_clients.id)", [int(c.now - WAITING_SECONDS), int(c.now - LEFT_SECONDS)])?
+    // Someone who fills the list from many addresses keeps others out for an hour at most.
+    let _ = Db.run("DELETE FROM oauth_clients WHERE used_at = 0 AND made_at < ?1 AND id NOT IN (SELECT id FROM oauth_clients WHERE used_at = 0 ORDER BY made_at DESC LIMIT $MAX_WAITING / 2)", [int(c.now - 3600)])?
     let _ = Db.run("DELETE FROM oauth_tries WHERE hour < ?", [int(c.now / 3600 - 1)])?
 }
