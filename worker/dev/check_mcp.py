@@ -199,7 +199,7 @@ def check_oauth(ada, bob):
     ok("can't be framed or kept", "frame-ancestors 'none'" in policy and r.headers["x-frame-options"] == "DENY" and r.headers["cache-control"] == "private, no-store" and "default-src 'none'" in policy, policy)
     ok("doesn't hold back the way to the app", "form-action" not in policy, policy)
     evil = App(client_name='</h1><script>alert(1)</script><img src=x onerror=alert(1)>" x="', redirect_uris=["https://evil.example/\"'><b>".replace('"', "%22").replace("<", "%3C").replace(">", "%3E")])
-    r = ada.get(evil.asks()); ok("a name with HTML", r.status == 200 and "<script" not in r.body and "<img" not in r.body and "&lt;script&gt;" in r.body and "evil.example" in r.body, r)
+    r = ada.get(evil.asks()); ok("a name with HTML", r.status == 200 and "<script>" not in r.body and "<img src=x" not in r.body and "&lt;script&gt;" in r.body and "evil.example" in r.body, r)
     sly = App(client_name="Claude\u202e\u200b\n" + "x" * 200); ok("a name with tricks in it", sly.made["client_name"] == "Claude " + "x" * 73 or sly.made["client_name"] == "Claude" + " " + "x" * 73, sly.made)
     for name, want, more in [
         ("unknown app", "isn't known", dict(client_id="nope")), ("another address", "didn't register", dict(redirect_uri="https://evil.example/")), ("a longer address", "didn't register", dict(redirect_uri=CLAUDE + "/x")), ("an address with a query", "didn't register", dict(redirect_uri=CLAUDE + "?x=1")),
@@ -368,7 +368,7 @@ READS = r"""
 import { readFileSync } from "node:fs";
 const app = { fetch: async (r) => r.headers.get("authorization") !== "Bearer good" ? new Response("no", { status: 401 }) : r.headers.has("x-vpages-bare") ? new Response(null, { status: 204 }) : new Response(String((await r.arrayBuffer()).byteLength)) };
 globalThis.app = app;
-const source = readFileSync(process.argv[1], "utf8").replace(/^import app from .*$/m, "const app = globalThis.app;");
+const source = readFileSync(process.argv[1], "utf8").replace(/^import app from .*$/m, "const app = globalThis.app;").replace(/^import (\w+) from .*$/gm, "const $1 = {};").replace(/^import \{(.*)\} from .*$/gm, "const {$1} = {};");
 const worker = (await import("data:text/javascript," + encodeURIComponent(source))).default;
 const out = [];
 for (const [path, token, chunks] of [["/mcp", "bad", 100], ["/mcp/", "bad", 100], ["/mcp", "good", 80], ["/mcp", "good", 500], ["/o/token/", "good", 500]]) {

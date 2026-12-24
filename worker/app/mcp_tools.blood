@@ -236,19 +236,19 @@ pub fn tools_json(c: Ctx) -> str {
 }
 
 /// A result of tools/call without its last brace, and what belongs in the log and not in the result.
-pub struct Said { pub json: str, pub log: str }
+pub struct ToolSaid { pub json: str, pub log: str }
 
-priv fn trouble_with(why: str, log: str) -> Said { Said { json: "{\"content\":[{\"type\":\"text\",\"text\":${quoted(why)}}],\"isError\":true", log: log.clone() } }
+priv fn trouble_with(why: str, log: str) -> ToolSaid { ToolSaid { json: "{\"content\":[{\"type\":\"text\",\"text\":${quoted(why)}}],\"isError\":true", log: log.clone() } }
 
 /// Runs a tool as `c.person`, for the app named `client`. What can't be done is a result as well, so that the model reads why.
-pub fn call_tool(c: Ctx, client: str, name: str, args: std.json.Value) -> Said needs { Db, Files, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+pub fn call_tool(c: Ctx, client: str, name: str, args: std.json.Value) -> ToolSaid needs { Db, Files, artery.Crypto, artery.Vars } fails { artery.BindingError } {
     let its: Option<Tool> = .None
     for t in tools() { if t.name == name { its = .Some(t.clone()) } }
     let .Some(t) = its else { return trouble_with("Unknown tool: ${name[0..name.floor_char_boundary(if name.len() > 100 { 100 } else { name.len() })]}", "") }
     let said = try {
         check_args(t, args)?
         let data = run_tool(c, client, name, args)?
-        Said { json: "{\"content\":[{\"type\":\"text\",\"text\":${quoted(data)}}],\"structuredContent\":{\"result\":$data},\"isError\":false", log: "" }
+        ToolSaid { json: "{\"content\":[{\"type\":\"text\",\"text\":${quoted(data)}}],\"structuredContent\":{\"result\":$data},\"isError\":false", log: "" }
     } catch {
         Refused { why } => trouble_with("Error executing tool $name: $why", ""),
         artery.BindingError { binding, reason } => trouble_with("Error executing tool $name: something went wrong at vPages. Try again in a moment.", "$binding: $reason"),

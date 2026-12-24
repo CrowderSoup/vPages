@@ -183,7 +183,7 @@ pub fn oauth_route(c: Ctx) -> Option<artery.Response> needs { Db, Files, artery.
             res.headers.set("allow", "POST")
             return .Some(res)
         }
-        return .Some(if path == "/o/token/" { token(c)? } else if path == "/o/register/" { register(c)? } else { revoke(c)? })
+        return .Some(if path == "/o/token/" { token(c)? } else if path == "/o/register/" { register(c)? } else { revoke_token(c)? })
     }
     if post { return .None }
     match path {
@@ -366,7 +366,7 @@ priv fn give(c: Ctx, spent: str, good: str, about: Vec<artery.Value>) -> Option<
 }
 
 /// RFC 7009. Either token ends the connection, and whatever was sent, the answer is the same.
-priv fn revoke(c: Ctx) -> artery.Response needs { Db, artery.RequestData, artery.Crypto } fails { Stop, artery.BindingError } {
+priv fn revoke_token(c: Ctx) -> artery.Response needs { Db, artery.RequestData, artery.Crypto } fails { Stop, artery.BindingError } {
     let client = need_client(c)?
     let rows = Db.query("SELECT t.grant_id FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id WHERE t.hash = ? AND g.client = ?", [text(hash(c.req.form("token") ?? "")?), text(client.id)])?
     if rows.len() == 1 { end_grant(rows[0].text("grant_id"))? }

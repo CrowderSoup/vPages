@@ -87,23 +87,23 @@ pub fn change(now: i64, before: i64) -> str {
 }
 
 /// A page or a host, with its numbers.
-pub struct Ranked { pub name: str, pub views: i64, pub visits: i64 }
+pub struct NameCount { pub name: str, pub views: i64, pub visits: i64 }
 
-priv fn ranked(rows: Vec<artery.Row>) -> Vec<Ranked> {
-    let out: Vec<Ranked> = []
-    for r in rows { out.push(Ranked { name: r.text("name"), views: r.int("views"), visits: r.int("visits") }) }
+priv fn ranked(rows: Vec<artery.Row>) -> Vec<NameCount> {
+    let out: Vec<NameCount> = []
+    for r in rows { out.push(NameCount { name: r.text("name"), views: r.int("views"), visits: r.int("visits") }) }
     out
 }
 
 /// A project's pages with the most views.
-pub fn top_pages(who: Person, project: str, r: Range, most: i64) -> Vec<Ranked> needs { Db } fails { artery.BindingError } {
+pub fn top_pages(who: Person, project: str, r: Range, most: i64) -> Vec<NameCount> needs { Db } fails { artery.BindingError } {
     let q = about(who, project, r)
     q.push(int(most))
     ranked(Db.query("SELECT name, SUM(views) AS views, SUM(visits) AS visits FROM (SELECT d.path AS name, d.views, d.visits FROM day_pages d JOIN projects p ON p.id = d.project AND p.person = ?1 WHERE d.project = ?2 AND d.day BETWEEN ?3 AND ?4 UNION ALL SELECT path, COUNT(*), COUNT(DISTINCT visitor) FROM hits WHERE person = ?1 AND project = ?2 AND day BETWEEN ?3 AND ?4 GROUP BY day, path) GROUP BY name ORDER BY SUM(views) DESC, SUM(visits) DESC, name LIMIT ?5", q)?)
 }
 
 /// The hosts that brought the most visits. "" is a visit from nowhere we know of.
-pub fn top_referrers(who: Person, project: str, r: Range, most: i64) -> Vec<Ranked> needs { Db } fails { artery.BindingError } {
+pub fn top_referrers(who: Person, project: str, r: Range, most: i64) -> Vec<NameCount> needs { Db } fails { artery.BindingError } {
     let q = about(who, project, r)
     q.push(int(most))
     ranked(Db.query("SELECT name, SUM(views) AS views, SUM(visits) AS visits FROM (SELECT host AS name, views, visits FROM day_referrers WHERE person = ?1 AND project = ?2 AND day BETWEEN ?3 AND ?4 UNION ALL SELECT referrer, COUNT(*), COUNT(DISTINCT visitor) FROM hits WHERE person = ?1 AND (?2 = '' OR project = ?2) AND referrer IS NOT NULL AND day BETWEEN ?3 AND ?4 GROUP BY day, referrer) GROUP BY name ORDER BY SUM(visits) DESC, SUM(views) DESC, CASE name WHEN '' THEN 'direct' ELSE name END LIMIT ?5", q)?)
