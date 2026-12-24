@@ -3,6 +3,9 @@ namespace vpages
 
 const NAME_MOST: u64 = 60
 
+/// What a version has for a `client` when it came along from the old vPages. move/move.py writes it.
+pub const MOVED: str = "Moved from the old vPages"
+
 /// A version of a project, if it is on the list.
 priv fn version_of(p: Project, id: i64) -> artery.Row needs { Db } fails { Refused, artery.BindingError } {
     let rows = Db.query("SELECT id, number, made_at, kept, name FROM versions WHERE id = ? AND project = ? AND number > 0 AND dropped_at = 0", [int(id), text(p.id)])?

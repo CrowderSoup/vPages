@@ -2,7 +2,7 @@
 
 The new vPages: one Worker written in Blood with [Artery](https://github.com/matthewp/artery), a D1 database and a private R2 bucket. The Django app next to this folder is what it has to behave like, and still the one that runs.
 
-It has publishing, versions, serving, private pages, uploads, sign-in, the dashboard with History, stats and the waitlist, and MCP with its own OAuth server. Pictures of pages and moving the data over come next.
+It has publishing, versions, serving, private pages, uploads, sign-in, the dashboard with History, stats and the waitlist, and MCP with its own OAuth server. Pictures of pages come next. `move/` brings the data over from the Django app: see [its README](move/README.md).
 
 ## Commands
 
@@ -16,6 +16,7 @@ python dev/check.py       # everything else: its own server on 8820, with an emp
 python dev/browser.py OUT  # clicks through the dashboard in Chrome, with pictures of every page in OUT
 python dev/check_mcp.py   # MCP and OAuth, on 8830. With the `mcp` package it runs the official client too
 VPAGES_CHECK_PORT=8840 python dev/check.py   # any of the three on another port, and the one after it
+python move/check_move.py  # the move from the Django app, with made-up data. Needs docker and the Django app's Python
 python dev/oidc.py &      # a stand-in for the sign-in server, on 8821
 npm run dev               # http://localhost:8820, and http://<handle>.localhost:8820
 ```

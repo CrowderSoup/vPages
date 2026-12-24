@@ -6,11 +6,11 @@ namespace vpages
 @artery.html(r##"<li class="ver" data-version="{id}" data-iso="{iso}" data-date="{date}" data-live="{live_word}">
 <a class="ver-thumb" href="/projects/{slug}/history/{id}/" data-look aria-label="Preview the version from {date}">{thumb}</a>
 <div><div class="ver-when">{#if by_name}{title}{#if unnamed}{time}{/if}{:else}{time}{/if}{#if live}<span class="chip">Live now</span>{/if}{#if marked}<span class="chip copper">Kept{#if named}: {name}{/if}</span>{/if}</div>
-<div class="ver-what">{#if by_name}{time} · {size}{:else}{#if restored}You restored the version from {from}{:else}Published by {by} · {what}{/if}{/if}</div>
+<div class="ver-what">{#if by_name}{time} · {size}{:else}{#if restored}You restored the version from {from}{:else}{#if !moved}Published by {/if}{by} · {what}{/if}{/if}</div>
 <details><summary>What changed</summary><ul>{#if none}<li>Nothing. The files are the same as before.</li>{/if}{#each changed as p}<li>Changed <code>{p}</code></li>{/each}{#each added as p}<li>Added <code>{p}</code></li>{/each}{#each removed as p}<li>Removed <code>{p}</code></li>{/each}</ul></details>
 {#if last}<p class="hint">Goes away with the next publish, unless you keep it.</p>{/if}</div>
 <div class="ver-side">{#if kept}{#if by_name}<a class="btn-sm quiet" href="/projects/{slug}/history/{id}/drop/" data-drop>Stop keeping</a>{:else}<form method="post" action="/projects/{slug}/history/{id}/drop/"><button class="btn-sm quiet" type="submit">Stop keeping</button></form>{/if}{:else}<a class="btn-sm quiet" href="/projects/{slug}/history/{id}/keep/" data-keep>Keep</a>{/if}{#if !live}<form method="post" action="/projects/{slug}/history/{id}/restore/" data-restore><button class="btn-sm quiet" type="submit">Restore</button></form>{/if}</div></li>"##)
-pub struct VersionRow { pub id: i64, pub slug: str, pub iso: str, pub date: str, pub time: Moment, pub live: bool, pub live_word: str, pub thumb: Thumb, pub by_name: bool, pub title: str, pub unnamed: bool, pub marked: bool, pub named: bool, pub name: str, pub size: str, pub restored: bool, pub from: Moment, pub by: str, pub what: str, pub none: bool, pub changed: Vec<str>, pub added: Vec<str>, pub removed: Vec<str>, pub last: bool, pub kept: bool }
+pub struct VersionRow { pub id: i64, pub slug: str, pub iso: str, pub date: str, pub time: Moment, pub live: bool, pub live_word: str, pub thumb: Thumb, pub by_name: bool, pub title: str, pub unnamed: bool, pub marked: bool, pub named: bool, pub name: str, pub size: str, pub restored: bool, pub from: Moment, pub moved: bool, pub by: str, pub what: str, pub none: bool, pub changed: Vec<str>, pub added: Vec<str>, pub removed: Vec<str>, pub last: bool, pub kept: bool }
 
 /// A time that history.js says in the reader's own way: "Today, 4:12 PM". `size` "small" is for the middle of a sentence.
 @derive(artery.Template)
@@ -60,10 +60,12 @@ pub fn history_tab(c: Ctx, p: ProjectRow) -> artery.SafeHtml needs { Db } fails 
         let is_recent = r.int("recent") == 1
         let live = r.int("live") == 1
         let name = r.text("name")
+        // Not published by anyone here: what the page was when vPages moved, so it says that instead.
+        let moved = r.text("client") == MOVED
         any_kept = any_kept || kept
         // Versions have no pictures of their own yet. When they do, this is where to look for one.
         let thumb = thumb_of(ProjectRow { id: p.id.clone(), slug: p.slug.clone(), title: p.title.clone(), private: p.private, updated_at: at, bytes: 0, is_root: p.is_root, preview_key: "", url: p.url.clone() })
-        let row = VersionRow { id: r.int("id"), slug: p.slug.clone(), iso: iso(at), date: long_date(at), time: moment(at, if !is_recent && name.len() == 0 { "small" } else { "big" }), live, live_word: if live { "1" } else { "" }, thumb, by_name: !is_recent, title: if name.len() > 0 { name.clone() } else { "Version from " }, unnamed: name.len() == 0, marked: kept && is_recent, named: name.len() > 0, name, size: file_size(r.int("bytes")), restored: !r.is_null("restored_from"), from: moment(r.int("restored_at"), "small"), by: if r.text("client").len() > 0 { r.text("client") } else { "you" }, what: change_summary(r.int("number") == 1, changed.len(), added.len(), removed.len()), none: changed.len() + added.len() + removed.len() == 0, changed, added, removed, last: recent.len() == 4 && !kept, kept }
+        let row = VersionRow { id: r.int("id"), slug: p.slug.clone(), iso: iso(at), date: long_date(at), time: moment(at, if !is_recent && name.len() == 0 { "small" } else { "big" }), live, live_word: if live { "1" } else { "" }, thumb, by_name: !is_recent, title: if name.len() > 0 { name.clone() } else { "Version from " }, unnamed: name.len() == 0, marked: kept && is_recent, named: name.len() > 0, name, size: file_size(r.int("bytes")), restored: !r.is_null("restored_from"), from: moment(r.int("restored_at"), "small"), moved, by: if r.text("client").len() > 0 { r.text("client") } else { "you" }, what: if moved { files_words(r.int("files")) } else { change_summary(r.int("number") == 1, changed.len(), added.len(), removed.len()) }, none: changed.len() + added.len() + removed.len() == 0, changed, added, removed, last: recent.len() == 4 && !kept, kept }
         if is_recent { recent.push(row) } else { old.push(row) }
     }
     artery.render(HistoryTab { single: recent.len() + old.len() == 1, recent, any_old: old.len() > 0, old, any_kept, used: file_size(stored(c.person)?), most: file_size(MAX_PERSON) })
