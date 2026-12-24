@@ -59,7 +59,10 @@ pub fn shell_of(c: Ctx) -> Shell needs { Db } fails { artery.BindingError } {
 }
 
 /// The preview picture of a project, or the stand-in.
-pub fn thumb_of(p: ProjectRow) -> Thumb { Thumb { pictured: p.preview_key.len() > 0, url: if p.preview_key.len() > 0 { "/projects/${p.slug}/preview/?v=${p.preview_key[p.preview_key.floor_char_boundary(if p.preview_key.len() > 12 { p.preview_key.len() - 12 } else { 0 })..]}" } else { "" }, name: p.name(), visibility: p.visibility(), letters: initials(p.name(), 2), path: if p.is_root { "" } else { p.slug.clone() } } }
+pub fn thumb_of(p: ProjectRow) -> Thumb { thumb_at(p, p.preview_key, "/projects/${p.slug}/preview/") }
+
+/// Any picture of it. The address ends in a mark of which one it is.
+pub fn thumb_at(p: ProjectRow, key: str, path: str) -> Thumb { Thumb { pictured: key.len() > 0, url: if key.len() > 0 { "$path?v=${key[key.floor_char_boundary(if key.len() > 12 { key.len() - 12 } else { 0 })..]}" } else { "" }, name: p.name(), visibility: p.visibility(), letters: initials(p.name(), 2), path: if p.is_root { "" } else { p.slug.clone() } } }
 
 // --- What was just done ----------------------------------------------------------------------------------------------
 // The next page says it. It waits in a sealed cookie, since it can hold a link that opens a private page.
