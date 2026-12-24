@@ -124,6 +124,9 @@ async function respond(request, env, ctx, url, home) {
 	if (mail) ctx.waitUntil(inside(env, ctx, "mail").catch((e) => console.error(`mail: ${e}`)));
 	if (!out.has("x-content-type-options")) out.set("x-content-type-options", "nosniff");
 	if (!out.has("referrer-policy")) out.set("referrer-policy", "strict-origin-when-cross-origin");
+	// Cloudflare puts its own analytics script into pages, sometimes also when that is switched off. We promise that nothing
+	// is added to people's pages, and this is what it listens to.
+	if (/^text\/html/i.test(out.get("content-type") ?? "")) out.set("cache-control", [out.get("cache-control"), "no-transform"].filter(Boolean).join(", "));
 	if (env.APP_ORIGIN.startsWith("https:")) out.set("strict-transport-security", "max-age=63072000");
 	return new Response([204, 304].includes(response.status) ? null : content, { status: response.status, headers: out });
 }

@@ -15,7 +15,12 @@ failed = []
 
 
 class R:
-    def __init__(self, res): self.status, self.headers, self.raw = res.status, res.headers, res.read()
+    def __init__(self, res):
+        self.status, self.headers, self.raw = res.status, res.headers, res.read()
+        # Every page has to tell Cloudflare not to put its scripts in. The checks look at the rest of the header.
+        if (self.headers["content-type"] or "").startswith("text/html"):
+            kept = self.headers["cache-control"] or ""; del self.headers["cache-control"]
+            self.headers["cache-control"] = kept.removesuffix("no-transform").removesuffix(", ") if kept.endswith("no-transform") else f"no no-transform: {kept}"
     @property
     def body(self): return self.raw.decode("utf-8", "replace")
     @property
