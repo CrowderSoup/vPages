@@ -1,0 +1,134 @@
+diff -ruN -x node_modules a/artery/bindings.blood b/artery/bindings.blood
+--- a/artery/bindings.blood	2026-12-23 22:44:22.863619819 -0700
++++ b/artery/bindings.blood	2026-12-23 22:44:22.858704483 -0700
+@@ -108,6 +108,7 @@
+     [
+         mop("get", [("key", "str")], "Option<artery.Object>"),
+         mop("put", [("key", "str"), ("body", "[u8]"), ("content_type", "str")], "artery.ObjectInfo"),
++        mop("put_all", [("items", "Vec<artery.R2Item>")], "()"),
+         mop("head", [("key", "str")], "Option<artery.ObjectInfo>"),
+         mop("delete", [("key", "str")], "()"),
+         mop("list", [("opts", "artery.R2List")], "artery.R2Page"),
+diff -ruN -x node_modules a/artery/r2.blood b/artery/r2.blood
+--- a/artery/r2.blood	2026-12-23 22:44:22.862311568 -0700
++++ b/artery/r2.blood	2026-12-23 22:44:22.858558025 -0700
+@@ -65,6 +65,29 @@
+     std.text.from_utf8_lossy(o.body)
+ }
+ 
++/// An object to write with `put_all`, which writes up to six at a time and answers when all are written. When one
++/// fails, it fails too, and no more are begun; those written until then stay.
++pub struct artery.R2Item {
++    pub key: str
++    pub content_type: str
++    pub body: Vec<u8>
++}
++
++/// Items as the shim reads them: count, then key, content type and body of each, length-prefixed.
++pub fn artery.encode_r2_items(items: Vec<artery.R2Item>) -> std.bytes.Bytes {
++    let out: std.bytes.Bytes = std.bytes.Bytes.new()
++    out.push_u32_le(items.len().to_u32())
++    for i in items {
++        out.push_u32_le(i.key.len().to_u32())
++        out.push_bytes(i.key)
++        out.push_u32_le(i.content_type.len().to_u32())
++        out.push_bytes(i.content_type)
++        out.push_u32_le(i.body.len().to_u32())
++        out.push_bytes(i.body)
++    }
++    out
++}
++
+ /// Which objects `list` returns: keys starting with `prefix`, at most `limit` (0 for R2's
+ /// default, 1000), after `cursor` (from the last page). With a `delimiter` ("/"), keys with
+ /// more after the prefix are rolled up into `prefixes`, like folders.
+@@ -88,6 +111,7 @@
+ pub service artery.R2Host {
+     fn get(binding: str, key: str) -> Option<artery.Object> fails { artery.BindingError };
+     fn put(binding: str, key: str, body: [u8], content_type: str) -> artery.ObjectInfo fails { artery.BindingError };
++    fn put_all(binding: str, items: Vec<artery.R2Item>) fails { artery.BindingError };
+     fn head(binding: str, key: str) -> Option<artery.ObjectInfo> fails { artery.BindingError };
+     fn delete(binding: str, key: str) fails { artery.BindingError };
+     fn list(binding: str, opts: artery.R2List) -> artery.R2Page fails { artery.BindingError };
+@@ -98,6 +122,7 @@
+ pub service artery.R2Memory {
+     fn get(binding: str, key: str) -> Option<artery.Object> fails { artery.BindingError };
+     fn put(binding: str, key: str, body: [u8], content_type: str) -> artery.ObjectInfo fails { artery.BindingError };
++    fn put_all(binding: str, items: Vec<artery.R2Item>) fails { artery.BindingError };
+     fn head(binding: str, key: str) -> Option<artery.ObjectInfo> fails { artery.BindingError };
+     fn delete(binding: str, key: str) fails { artery.BindingError };
+     fn list(binding: str, opts: artery.R2List) -> artery.R2Page fails { artery.BindingError };
+@@ -119,6 +144,12 @@
+         std.sync.Shared.with_mutex<Map<str, artery.Object>, ()>(state) { mut all => all.insert("$binding/$key", o.clone()) }
+         info
+     }
++    fn put_all(binding: str, items: Vec<artery.R2Item>) fails { artery.BindingError } {
++        for i in items {
++            let o: artery.Object = artery.Object { key: i.key.clone(), size: i.body.len(), etag: artery.mem_etag(i.body), content_type: i.content_type.clone(), body: i.body.clone() }
++            std.sync.Shared.with_mutex<Map<str, artery.Object>, ()>(state) { mut all => all.insert("$binding/${o.key}", o.clone()) }
++        }
++    }
+     fn head(binding: str, key: str) -> Option<artery.ObjectInfo> fails { artery.BindingError } {
+         match mem_r2_get(state, binding, key) {
+             .Some(o) => .Some(o.info()),
+diff -ruN -x node_modules a/artery_host/host.blood b/artery_host/host.blood
+--- a/artery_host/host.blood	2026-12-23 22:44:22.862392610 -0700
++++ b/artery_host/host.blood	2026-12-23 22:44:22.858953650 -0700
+@@ -20,6 +20,7 @@
+     fn r2_get(binding: [u8], key: [u8]) -> i32 = "artery_r2_get";
+     fn r2_head(binding: [u8], key: [u8]) -> i32 = "artery_r2_head";
+     fn r2_put(binding: [u8], key: [u8], body: [u8], content_type: [u8]) -> i32 = "artery_r2_put";
++    fn r2_put_all(binding: [u8], items: [u8]) -> i32 = "artery_r2_put_all";
+     fn r2_delete(binding: [u8], key: [u8]) -> i32 = "artery_r2_delete";
+     fn r2_list(binding: [u8], prefix: [u8], cursor: [u8], delimiter: [u8], limit: u32) -> i32 = "artery_r2_list";
+     fn respond(status: u32, headers: [u8], body: [u8]) = "artery_respond";
+@@ -180,6 +181,10 @@
+         let bytes: Vec<u8> = taken_bytes(n)
+         try { artery.decode_object_info(bytes)? } catch { std.Malformed { .. } => fail malformed(binding) }
+     }
++    fn put_all(binding: str, items: Vec<artery.R2Item>) fails { artery.BindingError } {
++        let n: i32 = artery.host.Sys.r2_put_all(binding, artery.encode_r2_items(items).view_of())
++        if n < 0 { fail failed(binding, n) }
++    }
+     fn head(binding: str, key: str) -> Option<artery.ObjectInfo> fails { artery.BindingError } {
+         let n: i32 = artery.host.Sys.r2_head(binding, key)
+         if n == -1 { return .None }
+diff -ruN -x node_modules a/artery_host/package.blood b/artery_host/package.blood
+--- a/artery_host/package.blood	2026-12-23 22:44:22.862432943 -0700
++++ b/artery_host/package.blood	2026-12-23 22:44:22.858970483 -0700
+@@ -6,6 +6,6 @@
+     name: "artery_host"
+     deps: [Dep { name: "artery" }]
+     ffi: Ffi {
+-        symbols: ["artery_kv_get", "artery_kv_put", "artery_kv_delete", "artery_kv_list", "artery_var", "artery_take", "artery_pending", "artery_d1", "artery_fetch", "artery_crypto", "artery_r2_get", "artery_r2_head", "artery_r2_put", "artery_r2_delete", "artery_r2_list", "artery_respond", "artery_log", "artery_req_header", "artery_req_headers", "artery_do_call", "artery_st_get", "artery_st_put", "artery_st_delete", "artery_st_list", "artery_st_sql", "artery_st_alarm_set", "artery_st_alarm_get", "artery_st_alarm_delete", "artery_ws_send", "artery_ws_list", "artery_ws_close", "artery_object_reply"]
++        symbols: ["artery_kv_get", "artery_kv_put", "artery_kv_delete", "artery_kv_list", "artery_var", "artery_take", "artery_pending", "artery_d1", "artery_fetch", "artery_crypto", "artery_r2_get", "artery_r2_head", "artery_r2_put", "artery_r2_put_all", "artery_r2_delete", "artery_r2_list", "artery_respond", "artery_log", "artery_req_header", "artery_req_headers", "artery_do_call", "artery_st_get", "artery_st_put", "artery_st_delete", "artery_st_list", "artery_st_sql", "artery_st_alarm_set", "artery_st_alarm_get", "artery_st_alarm_delete", "artery_ws_send", "artery_ws_list", "artery_ws_close", "artery_object_reply"]
+     }
+ }
+diff -ruN -x node_modules a/js/shim.mjs b/js/shim.mjs
+--- a/js/shim.mjs	2026-12-23 22:44:22.862500360 -0700
++++ b/js/shim.mjs	2026-12-23 22:44:22.859117900 -0700
+@@ -399,6 +399,24 @@
+           return hold(encodeInfo(new Out(), o).done());
+         } catch (e) { return failR2(name, e); }
+       }),
++      // Six at a time: a Worker can't have more connections open. Nothing is still on its way when this answers.
++      artery_r2_put_all: io(async (bp, bn, ip, in_) => {
++        const name = text(bp, bn), b = r2(name);
++        if (!b) return failR2(name);
++        const all = read(ip, in_), v = new DataView(all.buffer);
++        let at = 4, failure = null;
++        const bytes = () => { const n = v.getUint32(at, true); at += 4 + n; return all.subarray(at - n, at); };
++        const items = Array.from({ length: v.getUint32(0, true) }, () => ({ key: dec.decode(bytes()), type: dec.decode(bytes()), body: bytes() }));
++        let next = 0;
++        const work = async () => {
++          while (!failure && next < items.length) {
++            const { key, type, body } = items[next++];
++            try { await b.put(key, body, { httpMetadata: { contentType: type } }); } catch (e) { failure ??= { e }; }
++          }
++        };
++        await Promise.all([1, 2, 3, 4, 5, 6].map(work));
++        return failure ? failR2(name, failure.e ?? "put failed") : 0;
++      }),
+       artery_r2_delete: io(async (bp, bn, kp, kn) => {
+         const name = text(bp, bn), b = r2(name);
+         if (!b) return failR2(name);

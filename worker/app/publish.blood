@@ -155,7 +155,9 @@ pub fn keep_bytes(c: Ctx, folder: str, bodies: Vec<Body>) -> Vec<str> needs { Db
     for _ in bodies { keys.push("$folder/${new_id()?}") }
     if keys.len() == 0 { return keys }
     let _ = Db.run("INSERT INTO objects (key, made_at, check_at) SELECT value, ?1, ?1 + $NEW_BYTES_WAIT FROM json_each(?2)", [int(c.now), text(json_texts(keys))])?
-    for i in 0..bodies.len() { let _ = Files.put(keys[i], bodies[i].data, bodies[i].kind)? }
+    let items: Vec<artery.R2Item> = []
+    for i in 0..bodies.len() { items.push(artery.R2Item { key: keys[i].clone(), content_type: bodies[i].kind.clone(), body: bodies[i].data.clone() }) }
+    Files.put_all(items)?
     keys
 }
 

@@ -324,7 +324,7 @@ try:
     tag = at("ada", "/site/").headers["etag"]
     for given in [tag, f"W/{tag}", f'"x", {tag}', "*"]: ok(f"304 for {given[:12]}", (r := at("ada", "/site/", if_none_match=given)).status == 304 and r.raw == b"" and r.headers["etag"] == tag and r.headers["cache-control"] == "public, max-age=60", r)
     ok("200 for another tag", at("ada", "/site/", if_none_match='"x"').status == 200)
-    r = at("ada", "/site/", "HEAD"); ok("HEAD", r.status == 200 and r.raw == b"" and r.headers["content-length"] == "4" and r.headers["etag"] == tag, r.headers)
+    r = at("ada", "/site/", "HEAD"); ok("HEAD", r.status == 200 and r.raw == b"" and r.headers["content-length"] in ("4", None) and r.headers["etag"] == tag, r.headers)  # Cloudflare leaves the length out.
     ok("other methods", at("ada", "/site/", "POST").status == 405 and at("ada", "/site/", "DELETE").status == 405)
     # The platform resolves dots before we see them, which only leads to other pages of the same person.
     ok("dots stay at one address", at("ada", "/site/%2e%2e/many/f1.txt").body == "1" and at("ada", "/%2e%2e/").body == at("ada", "/").body)
@@ -541,6 +541,25 @@ try:
     b = Browser(); st = parse_qs(urlsplit(b.get("/login/").to).query)["state"][0]; ok("a made-up code", b.get(f"/login/callback?code=x&state={st}").status == 502)
     for n in ["https://evil.example/", "//evil.example/", "/\\evil.example", "/a\r\nx: y"]: ok(f"signing in never leads to {n!r}", go(Browser(), f"/login/?next={quote(n)}")[1].to == "/")
     b = Browser(); r = b.get(f"/auth/view/?handle=ada&slug=hidden"); ok("asked to sign in, and back after", r.to == "/login/?next=%2Fauth%2Fview%2F%3Fhandle%3Dada%26slug%3Dhidden" and go(b, r.to)[1].to == "/auth/view/?handle=ada&slug=hidden", r)
+
+    # --- Many files at once, and one that can't be written -------------------------------------------------------------
+    stop(); start(VPAGES_DEV="1", VPAGES_ISSUER=idp.issuer, VPAGES_ENTRY="./dev/slow_puts.js")
+    gus = Person("gus"); many = {"index.html": "one", **{f"f{i}.txt": f"n{i}" for i in range(199)}}
+    began = time.time(); gus.publish("fast", many); took = time.time() - began
+    ok("200 files with 200 ms each take well under 10 s", took < 9 and len(gus.project("fast")["files"]) == 200, took); print(f"200 files with 200 ms each: {took:.1f} s")
+    ok("six at a time", send("GET", "/most-puts").body == "6", send("GET", "/most-puts"))
+    ok("each file has its own bytes", all(at("gus", f"/fast/f{i}.txt").body == f"n{i}" for i in range(0, 199, 11)))
+    before = (gus.do("versions", "fast"), one("SELECT updated_at FROM projects WHERE slug = 'fast'"))
+    for n, bad in enumerate(["f0.txt", "f100.txt", "f198.txt"]):
+        r = gus.ask("publish", "fast", files=[{"path": p, "text": "FAIL THIS PUT" if p == bad else f"new{n} {t}"} for p, t in many.items()], mode="replace")
+        ok(f"a write that fails, {bad}, fails the publish", r.status == 500 and "on purpose" not in r.body, r)
+    r = gus.ask("publish", "never", files=[{"path": "index.html", "text": "FAIL THIS PUT"}, {"path": "a.txt", "text": "a"}], visibility="public")
+    ok("also the first one of a project", r.status == 500 and not gus.project("never") and at("gus", "/never/").status == 404, r)
+    ok("and nothing changed", at("gus", "/fast/").body == "one" and at("gus", "/fast/f100.txt").body == "n100" and (gus.do("versions", "fast"), one("SELECT updated_at FROM projects WHERE slug = 'fast'")) == before)
+    sql("UPDATE objects SET check_at = 1 WHERE check_at > 0")
+    for _ in range(8): tick()
+    ok("what was written of them is cleared away", bucket() == {r["key"] for r in sql("SELECT key FROM objects")} and at("gus", "/fast/f7.txt").body == "n7", len(bucket()))
+    gus.publish("fast", {"index.html": "two"}, mode="patch"); ok("and publishing goes on", at("gus", "/fast/").body == "two")
 
     # --- As it is online ---------------------------------------------------------------------------------------------
     # DEV is on, but the address isn't this computer: https cookies, and no doors for developing.
