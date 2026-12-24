@@ -1,0 +1,61 @@
+/// The routes. Everything goes through one place, so nothing can be reached without a `Ctx`, which knows at which kind of
+/// address it is.
+namespace vpages
+
+@derive(artery.Routes)
+pub service Site {
+    @artery.get("/")
+    fn root(req: artery.Request) -> artery.Response
+
+    @artery.get("/{*path}")
+    fn get(req: artery.Request, path: str) -> artery.Response
+
+    @artery.post("/{*path}")
+    fn post(req: artery.Request, path: str) -> artery.Response
+}
+
+pub layer Site.Live: Site needs { Db, Files, artery.RequestData, artery.Crypto, artery.Vars, artery.Fetch } {
+    fn root(req: artery.Request) -> artery.Response { respond(req) }
+    fn get(req: artery.Request, path: str) -> artery.Response { respond(req) }
+    fn post(req: artery.Request, path: str) -> artery.Response { respond(req) }
+}
+
+/// What fails becomes a 500 with the reason in the Worker's log, never on the page.
+priv fn respond(req: artery.Request) -> artery.Response needs { Db, Files, artery.RequestData, artery.Crypto, artery.Vars, artery.Fetch } {
+    try {
+        let c = open_request(req)?
+        if c.handle.len() > 0 { person_host(c)? } else { dashboard(c)? }
+    } catch {
+        Stop { res } => res.clone(),
+        artery.BindingError { binding, reason } => artery.Response.server_error("$binding: $reason"),
+    }
+}
+
+priv fn dashboard(c: Ctx) -> artery.Response needs { Db, Files, artery.RequestData, artery.Crypto, artery.Vars, artery.Fetch } fails { Stop, artery.BindingError } {
+    let path = c.req.path()
+    // The Worker takes this header off everything that comes from outside.
+    if path.starts_with("/_inside/") && c.req.method == "POST" && c.req.header("x-vpages-inside") is .Some(_) {
+        match path {
+            "/_inside/view" => return count_view(c)?,
+            "/_inside/tidy" => return tidy(c)?,
+            "/_inside/upload" => return begin_upload(c)?,
+            "/_inside/uploaded" => return end_upload(c)?,
+            _ => {}
+        }
+    }
+    if path.starts_with("/_dev/") { return dev(c)? }
+    if c.req.method == "POST" {
+        if path == "/logout/" { return logout(c)? }
+        return missing_page(c)
+    }
+    match path {
+        "/" => return home(c)?,
+        "/login/" => return login(c)?,
+        "/login/callback" => return callback(c)?,
+        "/auth/view/" => return view_page(c)?,
+        "/robots.txt" => return artery.Response.text(200, "User-agent: *\nDisallow: /_\nDisallow: /login/\n"),
+        _ => {}
+    }
+    if path.starts_with("/_download/") { return download(c, path[11..].clone())? }
+    missing_page(c)
+}

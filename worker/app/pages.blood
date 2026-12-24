@@ -1,0 +1,62 @@
+/// Placeholders until the real pages are here: plain, but complete.
+namespace vpages
+
+@derive(artery.Template)
+@artery.html(r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title></head><body>{body}</body></html>"##)
+pub struct Layout { pub title: str, pub body: artery.SafeHtml }
+
+@derive(artery.Template)
+@artery.html(r##"<main><h1>{title}</h1><p>{words}</p>{#if go}<p><a href="{href}">{label}</a></p>{/if}</main>"##)
+pub struct Say { pub title: str, pub words: str, pub go: bool, pub href: str, pub label: str }
+
+@derive(artery.Template)
+@artery.html(r##"<li><a href="{url}">{name}</a> {about}</li>"##)
+pub struct Item { pub url: str, pub name: str, pub about: str }
+
+@derive(artery.Template)
+@artery.html(r##"<main><h1>vPages</h1><p>Signed in as {handle}. Your address is <a href="{root}">{root}</a></p><h2>Your projects</h2>{#if some}<ul>{#each mine as p}{p}{/each}</ul>{:else}<p>Nothing is published yet.</p>{/if}{#if others}<h2>Shared with you</h2><ul>{#each shared as p}{p}{/each}</ul>{/if}<form method="post" action="/logout/"><button>Sign out</button></form></main>"##)
+pub struct Home { pub handle: str, pub root: str, pub some: bool, pub mine: Vec<Item>, pub others: bool, pub shared: Vec<Item> }
+
+@derive(artery.Template)
+@artery.html(r##"<main>{#if pictured}<img src="{picture}" alt="" width="96" height="96">{/if}<h1>{name}</h1>{#if told}<p>{bio}</p>{/if}{#if some}<ul>{#each projects as p}{p}{/each}</ul>{:else}<p>Nothing public yet.</p>{/if}</main>"##)
+pub struct Profile { pub pictured: bool, pub picture: str, pub name: str, pub told: bool, pub bio: str, pub some: bool, pub projects: Vec<Item> }
+
+priv fn page(status: u16, title: str, move body: artery.SafeHtml, forms: str) -> artery.Response {
+    let res = artery.Response.html(status, artery.render(Layout { title: title.clone(), body }))
+    res.headers.set("content-security-policy", "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action $forms; frame-ancestors 'none'")
+    res.headers.set("cross-origin-opener-policy", "same-origin")
+    res.headers.set("permissions-policy", "camera=(), microphone=(), geolocation=(), payment=()")
+    no_store(mut res)
+    res
+}
+
+pub fn say(c: Ctx, status: u16, title: str, words: str, href: str, label: str) -> artery.Response {
+    let _ = c
+    page(status, title, artery.render(Say { title: title.clone(), words: words.clone(), go: href.len() > 0, href: href.clone(), label: label.clone() }), "'self'")
+}
+
+pub fn missing_page(c: Ctx) -> artery.Response { say(c, 404, "Nothing here", "That page doesn't exist, or isn't yours to see.", "/", "Go to the start") }
+
+pub fn home(c: Ctx) -> artery.Response needs { Db } fails { artery.BindingError } {
+    if !c.signed_in() { return say(c, 200, "vPages", "Publish a page and share it, or keep it to yourself.", "/login/", "Sign in") }
+    let mine: Vec<Item> = []
+    let shared: Vec<Item> = []
+    let all = parsed(list_projects(c)?) ?? std.json.Value.Null
+    for p in list_at(all, "projects") ?? [] { mine.push(item_of(p)) }
+    for p in list_at(all, "shared") ?? [] { shared.push(item_of(p)) }
+    page(200, "vPages", artery.render(Home { handle: c.person.handle.clone(), root: c.root(c.person.handle), some: mine.len() > 0, mine, others: shared.len() > 0, shared }), "'self'")
+}
+
+priv fn item_of(p: std.json.Value) -> Item {
+    let title = text_at(p, "title") ?? ""
+    Item { url: text_at(p, "url") ?? "", name: if title.len() > 0 { title } else { text_at(p, "slug") ?? "" }, about: text_at(p, "visibility") ?? "" }
+}
+
+pub fn profile_card(c: Ctx, r: artery.Row, cards: Vec<Card>) -> artery.Response {
+    let _ = c
+    let name: str = if r.text("display_name").len() > 0 { r.text("display_name") } else { r.text("handle") }
+    let items: Vec<Item> = []
+    for p in cards { items.push(Item { url: p.path.clone(), name: if p.title.len() > 0 { p.title.clone() } else { p.slug.clone() }, about: "" }) }
+    let picture = picture_path(r.text("picture_key"))
+    page(200, name, artery.render(Profile { pictured: picture.len() > 0, picture, name: name.clone(), told: r.text("bio").len() > 0, bio: r.text("bio"), some: items.len() > 0, projects: items }), "'none'")
+}

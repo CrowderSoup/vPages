@@ -1,0 +1,35 @@
+/// What the timer does every minute: it clears away what publishing, uploading and signing in leave behind.
+namespace vpages
+
+/// Objects deleted in one go. The rest waits for the next minute.
+const AT_ONCE: u64 = 200
+
+/// How long a version that newer ones pushed off the list can still come back by undoing a restore, and how long a publish
+/// may take before what it wrote counts as left behind.
+const LEFT_AFTER: i64 = 3600
+
+pub fn tidy(c: Ctx) -> artery.Response needs { Db, Files } fails { artery.BindingError } {
+    let _ = Db.run("DELETE FROM versions WHERE number = 0 AND made_at < ?", [int(c.now - LEFT_AFTER)])?
+    let _ = Db.run("DELETE FROM versions WHERE dropped_at > 0 AND dropped_at < ? AND kept = 0 AND id NOT IN (SELECT current FROM projects)", [int(c.now - LEFT_AFTER)])?
+    // Used ones stay a while so that sending to one again is refused, and not taken for a mistake in the address.
+    let _ = Db.run("DELETE FROM uploads WHERE expires_at < ?", [int(c.now)])?
+    let _ = Db.run("DELETE FROM sessions WHERE expires_at < ?", [int(c.now)])?
+    let gone = sweep(c)?
+    fold_days(c)?
+    artery.Response.text(200, "$gone")
+}
+
+/// Deletes the bytes nothing uses any more. Each is marked first, in the same statement that sees it isn't used, and a
+/// marked one can't be taken up by a new version. So what is deleted here is never part of a page.
+priv fn sweep(c: Ctx) -> u64 needs { Db, Files } fails { artery.BindingError } {
+    let used: str = "(EXISTS (SELECT 1 FROM version_files WHERE key = objects.key) OR EXISTS (SELECT 1 FROM uploads WHERE key = objects.key) OR EXISTS (SELECT 1 FROM people WHERE picture_key = objects.key) OR EXISTS (SELECT 1 FROM projects WHERE preview_key = objects.key))"
+    let _ = Db.run("UPDATE objects SET gone = 1 WHERE check_at > 0 AND check_at <= ? AND gone = 0 AND NOT $used", [int(c.now)])?
+    let _ = Db.run("UPDATE objects SET check_at = 0 WHERE check_at > 0 AND check_at <= ? AND gone = 0 AND $used", [int(c.now)])?
+    let keys: Vec<str> = []
+    for r in Db.query("SELECT key FROM objects WHERE check_at > 0 AND gone = 1 LIMIT $AT_ONCE", [])? {
+        Files.delete(r.text("key"))?
+        keys.push(r.text("key"))
+    }
+    if keys.len() > 0 { let _ = Db.run("DELETE FROM objects WHERE gone = 1 AND key IN (SELECT value FROM json_each(?))", [text(json_texts(keys))])? }
+    keys.len()
+}

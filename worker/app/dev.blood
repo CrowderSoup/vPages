@@ -1,0 +1,69 @@
+/// Doors for developing and checking, that only open on this computer: see `is_dev`. They stand in for what isn't built
+/// yet, the dashboard's forms and MCP, and call the same functions those will.
+namespace vpages
+
+pub fn dev(c: Ctx) -> artery.Response needs { Db, Files, artery.RequestData, artery.Crypto, artery.Vars } fails { Stop, artery.BindingError } {
+    if !is_dev(artery.Vars.get("DEV") ?? "", c.origin) || c.req.method != "POST" { return missing_page(c) }
+    need_own_form(c)?
+    let v = parsed(c.req.text()) ?? std.json.Value.Null
+    if c.req.path() == "/_dev/in" {
+        let handle = text_at(v, "handle") ?? "dev"
+        let res = artery.Response.json(200, "{}")
+        let .Some(id) = person_for(c, Claims { sub: "dev:$handle", username: handle.clone(), name: handle, email: text_at(v, "email") ?? "" })? else { return artery.Response.json(403, "{}") }
+        let _ = begin_session(c, mut res, id)?
+        return res
+    }
+    if c.req.path() != "/_dev/do" { return missing_page(c) }
+    need_person(c)?
+    let said = act(c, v) catch {
+        Refused { why } => { let o = Obj.new(); o.text("error", why); return artery.Response.json(400, o.done()) }
+        artery.BindingError { binding, reason } => fail artery.BindingError { binding: binding.clone(), reason: reason.clone() },
+    }
+    let res = artery.Response.json(200, said)
+    no_store(mut res)
+    res
+}
+
+priv fn done_json(p: Published) -> str {
+    let o = Obj.new()
+    o.text("id", p.id)
+    o.int("version", p.version)
+    o.bool("created", p.made)
+    o.done()
+}
+
+priv fn texts_at(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in list_at(v, key) ?? [] { if i is .Str { value } { out.push(value.clone()) } }
+    out
+}
+
+priv fn act(c: Ctx, v: std.json.Value) -> str needs { Db, Files, artery.Crypto, artery.Vars } fails { Refused, artery.BindingError } {
+    let ref = text_at(v, "project") ?? ""
+    let version = int_at(v, "version") ?? 0
+    match text_at(v, "do") ?? "" {
+        "publish" => done_json(publish(c, Publish { project: ref, files: list_at(v, "files") ?? [], mode: text_at(v, "mode") ?? "replace", visibility: text_at(v, "visibility") ?? "", title: text_at(v, "title"), slug_to: text_at(v, "slug"), client: text_at(v, "client") ?? "" })?),
+        "upload" => create_upload(c)?.done(),
+        "list" => list_projects(c)?,
+        "set_project" => set_project(c, ref, text_at(v, "title"), text_at(v, "slug"))?.done(),
+        "set_visibility" => set_visibility(c, ref, text_at(v, "visibility") ?? "", texts_at(v, "allowlist"))?.done(),
+        "share" => add_grant(c, ref, text_at(v, "email") ?? "")?.done(),
+        "unshare" => remove_grant(c, ref, text_at(v, "email") ?? "")?.done(),
+        "delete_token" => quoted(delete_token(c, ref)?),
+        "delete" => delete_project(c, ref, text_at(v, "token") ?? "")?.done(),
+        "view_link" => view_link(c, ref, text_at(v, "owner") ?? "", text_at(v, "path") ?? "", int_at(v, "seconds"))?.done(),
+        "read" => read_file(c, ref, text_at(v, "owner") ?? "", text_at(v, "path") ?? "", int_at(v, "most") ?? 200000, is_true(v, "base64"))?.done(),
+        "hidden" => json_texts(hidden_by(c, owned(c.person, ref)?.id)?),
+        "versions" => list_versions(c, ref)?,
+        "restore" => done_json(restore(c, ref, version)?),
+        "undo" => done_json(undo_restore(c, ref, version)?),
+        "keep" => { keep_version(c, ref, version, text_at(v, "name") ?? "")?; "true" }
+        "drop" => if stop_keeping(c, ref, version)? { "true" } else { "false" },
+        "version_link" => quoted(version_link(c, ref, version)?),
+        "profile" => {
+            update_profile(c, ProfileChange { display_name: text_at(v, "display_name"), bio: text_at(v, "bio"), picture: (try std.enc.base64_decode_vec(text_at(v, "picture") ?? "", .Standard)).ok() ?? [], remove_picture: is_true(v, "remove_picture"), project: text_at(v, "profile_project") })?
+            "true"
+        }
+        _ => fail Refused { why: "There is no such thing to do." },
+    }
+}

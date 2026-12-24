@@ -1,0 +1,164 @@
+/// Signing in at another OpenID Connect server: code flow with PKCE. Who someone is comes only from its `sub`.
+namespace vpages
+
+const TRIP_SECONDS: i64 = 600
+/// How far its clock may be off.
+const SLACK: i64 = 60
+
+priv fn trip_cookie(c: Ctx) -> str { host_cookie(c, "vpages_trip") }
+
+/// Reads JSON from the sign-in server.
+priv fn ask(req: artery.Request) -> std.json.Value needs { artery.Fetch } fails { Refused, artery.BindingError } {
+    let res = artery.Fetch.send(req)?
+    if res.status != 200 { fail Refused { why: "${req.url} answered ${res.status}" } }
+    let .Some(v) = parsed(res.text_body()) else { fail Refused { why: "${req.url} didn't answer in JSON" } }
+    v
+}
+
+priv struct Server { issuer: str, authorize: str, token: str, userinfo: str, jwks: str }
+
+priv fn server() -> Server needs { artery.Fetch, artery.Vars } fails { Refused, artery.BindingError } {
+    let issuer = artery.Vars.get("ISSUER") ?? ""
+    let v = ask(artery.Request { url: "$issuer/.well-known/openid-configuration" })?
+    if text_at(v, "issuer") != .Some(issuer.clone()) { fail Refused { why: "the sign-in server says it is another one" } }
+    let s = Server { issuer: issuer.clone(), authorize: text_at(v, "authorization_endpoint") ?? "", token: text_at(v, "token_endpoint") ?? "", userinfo: text_at(v, "userinfo_endpoint") ?? "", jwks: text_at(v, "jwks_uri") ?? "" }
+    let start: str = if issuer.starts_with("https://") { "https://" } else { "http" }
+    for u in [s.authorize.clone(), s.token.clone(), s.userinfo.clone(), s.jwks.clone()] { if !u.starts_with(start) { fail Refused { why: "the sign-in server has an address that isn't https" } } }
+    s
+}
+
+priv fn trouble(c: Ctx, why: str) -> artery.Response {
+    let res = say(c, 502, "Signing in didn't work", "Nothing is wrong with your account. Try again in a moment.", "/login/", "Try again")
+    res.log = "sign-in: $why"
+    res
+}
+
+/// Off to the sign-in server. What has to be the same when they come back goes into a sealed cookie.
+pub fn login(c: Ctx) -> artery.Response needs { artery.Fetch, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let back = safe_back(c.req.query("next") ?? "/")
+    if c.signed_in() { return go(back) }
+    let s = server() catch {
+        Refused { why } => return trouble(c, why),
+        artery.BindingError { reason, .. } => return trouble(c, reason),
+    }
+    let state = new_secret()?
+    let nonce = new_secret()?
+    let verifier = new_secret()?
+    let o = Obj.new()
+    o.text("state", state)
+    o.text("nonce", nonce)
+    o.text("verifier", verifier)
+    o.text("back", back)
+    o.int("exp", c.now + TRIP_SECONDS)
+    let mark: str = if s.authorize.contains("?") { "&" } else { "?" }
+    let res = go("${s.authorize}${mark}response_type=code&client_id=${artery.url_encode(artery.Vars.get("OIDC_CLIENT_ID") ?? "")}&redirect_uri=${artery.url_encode("${c.origin}/login/callback")}&scope=openid%20profile%20email&state=$state&nonce=$nonce&code_challenge=${hash(verifier)?}&code_challenge_method=S256")
+    res.headers.add("set-cookie", cookie(trip_cookie(c), sealed("trip", o.done())?, "/", TRIP_SECONDS, c.secure()))
+    no_store(mut res)
+    res
+}
+
+/// Checks an ID token as OpenID Connect Core 3.1.3.7 says, and gives its `sub`.
+pub fn check_id_token(jwt: str, keys: std.json.Value, issuer: str, client: str, nonce: str, now: i64) -> str needs { artery.Crypto } fails { Refused, artery.BindingError } {
+    let parts = jwt.split(".")
+    if parts.len() != 3 || jwt.len() > 20000 { fail Refused { why: "the ID token isn't one" } }
+    let head = parsed(std.text.from_utf8_lossy(unb64(parts[0]) ?? [])) ?? std.json.Value.Null
+    // The only one we take. Never what the token would like.
+    if text_at(head, "alg") != .Some("RS256") { fail Refused { why: "the ID token isn't signed with RS256" } }
+    let kid = text_at(head, "kid")
+    let found: Vec<str> = []
+    for k in list_at(keys, "keys") ?? [] {
+        if text_at(k, "kty") != .Some("RSA") || (text_at(k, "use") ?? "sig") != "sig" || (text_at(k, "alg") ?? "RS256") != "RS256" { continue }
+        if kid is .Some(id) { if text_at(k, "kid") != .Some(id.clone()) { continue } }
+        let o = Obj.new()
+        o.text("kty", "RSA")
+        o.text("n", text_at(k, "n") ?? "")
+        o.text("e", text_at(k, "e") ?? "")
+        found.push(o.done())
+    }
+    if found.len() != 1 { fail Refused { why: "the ID token is signed with a key the server doesn't list" } }
+    let .Some(sig) = unb64(parts[2]) else { fail Refused { why: "the ID token has no signature" } }
+    if !artery.verify("RS256", found[0], sig, std.bytes.of_str("${parts[0]}.${parts[1]}"))? { fail Refused { why: "the ID token's signature is wrong" } }
+    let v = parsed(std.text.from_utf8_lossy(unb64(parts[1]) ?? [])) ?? std.json.Value.Null
+    if text_at(v, "iss") != .Some(issuer.clone()) { fail Refused { why: "the ID token is from another server" } }
+    let ours = text_at(v, "aud") == .Some(client.clone())
+    if list_at(v, "aud") is .Some(list) {
+        for a in list { if a is .Str { value } { if value == client { ours = true } } }
+        if list.len() > 1 && text_at(v, "azp") != .Some(client.clone()) { ours = false }
+    }
+    if !ours || (text_at(v, "azp") ?? client) != client { fail Refused { why: "the ID token is for another app" } }
+    if (int_at(v, "exp") ?? 0) <= now - SLACK { fail Refused { why: "the ID token is too old" } }
+    if (int_at(v, "iat") ?? 0) > now + SLACK { fail Refused { why: "the ID token is from the future" } }
+    if nonce.len() == 0 || text_at(v, "nonce") != .Some(nonce.clone()) { fail Refused { why: "the ID token is for another sign-in" } }
+    let sub = text_at(v, "sub") ?? ""
+    if sub.len() == 0 || sub.len() > 255 { fail Refused { why: "the ID token doesn't say who it is" } }
+    sub
+}
+
+/// What the sign-in server says about someone. An email only counts when it says that it is theirs.
+pub struct Claims { pub sub: str, pub username: str, pub name: str, pub email: str }
+
+pub fn claims_of(sub: str, v: std.json.Value) -> Claims {
+    let email = lower((text_at(v, "email") ?? "").trim())
+    if !is_true(v, "email_verified") || !is_email(email) { email = "" }
+    let name = one_line(text_at(v, "name") ?? "")
+    Claims { sub: sub.clone(), username: text_at(v, "preferred_username") ?? "", name: name[0..name.floor_char_boundary(if name.len() > 300 { 300 } else { name.len() })].clone(), email }
+}
+
+/// The person this is, new or known, or nothing when they are locked out.
+pub fn person_for(c: Ctx, who: Claims) -> Option<i64> needs { Db, artery.Crypto } fails { artery.BindingError } {
+    let known: str = "UPDATE people SET email = CASE WHEN ?2 != '' THEN ?2 ELSE email END, name = CASE WHEN ?3 != '' THEN ?3 ELSE name END WHERE sub = ?1 RETURNING id, off"
+    for handle in handles_for(who.username, who.email, who.sub)? {
+        let rows = Db.query(known, [text(who.sub), text(who.email), text(who.name)])?
+        if rows.len() == 1 { return if rows[0].int("off") == 1 { .None } else { .Some(rows[0].int("id")) } }
+        // A name that someone on the waitlist has confirmed is theirs.
+        let made = Db.query("INSERT OR IGNORE INTO people (sub, handle, email, name, made_at) SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM waitlist WHERE username = ?2 AND confirmed_at > 0 AND lower(email) != ?3) RETURNING id", [text(who.sub), text(handle), text(who.email), text(who.name), int(c.now)])?
+        if made.len() == 1 { return .Some(made[0].int("id")) }
+    }
+    let rows = Db.query(known, [text(who.sub), text(who.email), text(who.name)])?
+    if rows.len() == 1 { return if rows[0].int("off") == 1 { .None } else { .Some(rows[0].int("id")) } }
+    fail artery.BindingError { binding: "DB", reason: "no free handle for a new person" }
+}
+
+/// Back from the sign-in server.
+pub fn callback(c: Ctx) -> artery.Response needs { Db, artery.RequestData, artery.Fetch, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let res = come_back(c) catch {
+        Refused { why } => trouble(c, why),
+        artery.BindingError { binding, reason } => { if binding == "fetch" { trouble(c, reason) } else { fail artery.BindingError { binding: binding.clone(), reason: reason.clone() } } }
+    }
+    // Whatever came of it, it can't be used again.
+    res.headers.add("set-cookie", cookie(trip_cookie(c), "", "/", 0, c.secure()))
+    no_store(mut res)
+    res
+}
+
+priv fn come_back(c: Ctx) -> artery.Response needs { Db, artery.RequestData, artery.Fetch, artery.Crypto, artery.Vars } fails { Refused, artery.BindingError } {
+    let trip = parsed(unsealed("trip", c.req.cookie(trip_cookie(c)) ?? "")? ?? "") ?? std.json.Value.Null
+    let state = text_at(trip, "state") ?? ""
+    if state.len() == 0 || (int_at(trip, "exp") ?? 0) <= c.now || c.req.query("state") != .Some(state) { return say(c, 400, "That sign-in is over", "It took too long, or it was started in another window.", "/login/", "Sign in again") }
+    if c.req.query("error") is .Some(_) { return say(c, 403, "You're not signed in", "The sign-in was stopped before it was done.", "/login/", "Try again") }
+    let s = server()?
+    // Which server the code is from, where servers say so (RFC 9207).
+    if (c.req.query("iss") ?? s.issuer) != s.issuer { fail Refused { why: "the answer is from another server" } }
+    let client = artery.Vars.get("OIDC_CLIENT_ID") ?? ""
+    let headers = artery.Headers.new()
+    headers.set("content-type", "application/x-www-form-urlencoded")
+    headers.set("accept", "application/json")
+    let form = "grant_type=authorization_code&code=${artery.url_encode(c.req.query("code") ?? "")}&redirect_uri=${artery.url_encode("${c.origin}/login/callback")}&client_id=${artery.url_encode(client)}&client_secret=${artery.url_encode(artery.Vars.get("OIDC_CLIENT_SECRET") ?? "")}&code_verifier=${text_at(trip, "verifier") ?? ""}"
+    let given = ask(artery.Request { method: "POST", url: s.token.clone(), headers, body: std.bytes.of_str(form) })?
+    let sub = check_id_token(text_at(given, "id_token") ?? "", ask(artery.Request { url: s.jwks.clone() })?, s.issuer, client, text_at(trip, "nonce") ?? "", c.now)?
+    let bearer = artery.Headers.new()
+    bearer.set("authorization", "Bearer ${text_at(given, "access_token") ?? ""}")
+    let about = ask(artery.Request { url: s.userinfo.clone(), headers: bearer })?
+    if text_at(about, "sub") != .Some(sub.clone()) { fail Refused { why: "/userinfo is about someone else" } }
+    let res = go(safe_back(text_at(trip, "back") ?? "/"))
+    if person_for(c, claims_of(sub, about))? is .Some(id) { if begin_session(c, mut res, id)? { return res } }
+    say(c, 403, "This account is locked", "If you think that's a mistake, write to whoever runs this site.", "", "")
+}
+
+pub fn logout(c: Ctx) -> artery.Response needs { Db, artery.RequestData } fails { Stop, artery.BindingError } {
+    need_own_form(c)?
+    let res = go("/")
+    end_session(c, mut res)?
+    no_store(mut res)
+    res
+}

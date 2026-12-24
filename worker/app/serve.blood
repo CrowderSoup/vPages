@@ -1,0 +1,311 @@
+/// People's addresses: published files, private ones after a look at who asks, and the root. The Worker sends a file's
+/// bytes from R2 itself; the answers here only name it in `x-vpages-file`.
+namespace vpages
+
+const VIEW_COOKIE: str = "vpages_view"
+const VIEW_COOKIE_SECONDS: i64 = 43200
+const HANDOFF_SECONDS: i64 = 60
+
+/// A published file on its way out.
+priv struct Out { row: artery.Row, private: bool }
+
+/// The bytes of `key` as the body, sent by the Worker.
+priv fn file(key: str, kind: str, size: i64) -> artery.Response {
+    let res = artery.Response { status: 200, headers: artery.Headers.new() }
+    res.headers.set("content-type", kind)
+    res.headers.set("content-length", "$size")
+    res.headers.set("x-vpages-file", key)
+    res
+}
+
+priv fn answer(c: Ctx, o: Out, seen_as: str) -> artery.Response needs { artery.RequestData } {
+    let etag = "\"${o.row.text("sha256")}\""
+    let kind = o.row.text("type")
+    let same = etag_matches(c.req.header("if-none-match") ?? "", etag)
+    let res = if same { artery.Response { status: 304, headers: artery.Headers.new() } } else { file(o.row.text("key"), kind, o.row.int("size")) }
+    res.headers.set("etag", etag)
+    // Nothing about scripts: these are people's own pages, and theirs have to run.
+    res.headers.set("content-security-policy", "base-uri 'none'; object-src 'none'; frame-ancestors 'none'")
+    if o.private {
+        // The browser may keep a copy but has to ask every time, so that taking someone's access away works at once.
+        res.headers.set("cache-control", "private, no-cache")
+        res.headers.set("referrer-policy", "no-referrer")
+        res.headers.set("cross-origin-resource-policy", "same-origin")
+    } else {
+        res.headers.set("cache-control", "public, max-age=60")
+        res.headers.set("referrer-policy", "same-origin")
+        res.headers.set("vary", "Host")
+    }
+    if !same && kind == "application/octet-stream" { res.headers.set("content-disposition", "attachment") }
+    if is_view(c.req, kind) { res.headers.set("x-vpages-view", "${o.row.int("person")}&${o.row.text("id")}&${artery.url_encode(seen_as)}") }
+    res
+}
+
+priv fn missing() -> artery.Response { artery.Response.not_found() }
+
+/// The page as its address names it, under the project: "/", "/gear.html", "/docs/".
+pub fn page_path(rest: str, ended: bool) -> str {
+    if rest.len() == 0 { return "/" }
+    let p: str = if ended { "/$rest/" } else { "/$rest" }
+    p[0..p.floor_char_boundary(if p.len() > 240 { 240 } else { p.len() })].clone()
+}
+
+priv fn onward(c: Ctx, path: str) -> artery.Response {
+    let query = c.req.query_string()
+    go("${encoded_path(path)}${if query.len() > 0 { "?$query" } else { "" }}")
+}
+
+/// Which of the files asked for exist, from rows with one each.
+priv fn paths_in(rows: Vec<artery.Row>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows { if !r.is_null("path") { out.push(r.text("path")) } }
+    out
+}
+
+priv fn row_with(rows: Vec<artery.Row>, path: str) -> Option<artery.Row> {
+    for r in rows { if r.text("path") == path { return .Some(r.clone()) } }
+    .None
+}
+
+pub fn person_host(c: Ctx) -> artery.Response needs { Db, artery.RequestData, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let raw = c.req.path()
+    let path = artery.url_decode(raw, false)
+    // Also when it is written in another way.
+    if is_ours(path) || is_ours(raw) { return missing() }
+    if c.req.method != "GET" && c.req.method != "HEAD" {
+        let res = artery.Response.text(405, "Method Not Allowed\n")
+        res.headers.set("allow", "GET, HEAD")
+        return res
+    }
+    match path {
+        "/" => return root(c)?,
+        "/_auth/accept" => return accept(c)?,
+        "/_profile.json" => return profile_json(c)?,
+        "/_picture" => return picture(c)?,
+        _ => {}
+    }
+    if path.starts_with("/_version/") { return version_file(c, path)? }
+    let parts = parts_of(path)
+    if parts.len() == 0 { return missing() }
+    let ended = path.ends_with("/")
+    let first = parts[0].clone()
+    let rest = std.text.join(parts.slice(1, parts.len()), "/")
+    if is_label(first) {
+        let viewer = view_cookie(c, first)?
+        // All of it in one question: the project, which of the files there are, and whether the reader may see it.
+        let rows = Db.query("SELECT p.id, p.person, p.visibility, (o.profile_project = p.id AND p.visibility = 'public' AND o.off = 0) AS is_root, $MAY_SEE AS may, f.path, f.key, f.size, f.sha256, f.type FROM people o JOIN projects p ON p.person = o.id AND p.slug = ?3 LEFT JOIN version_files f ON f.version = p.current AND f.path IN (?4, ?5) WHERE o.handle = ?2",
+            [int(viewer.0), text(c.handle), text(first), text(if rest.len() > 0 { rest } else { "index.html" }), text(if rest.len() > 0 { "$rest/index.html" } else { "index.html" })])?
+        if rows.len() > 0 {
+            let private = rows[0].text("visibility") == "private"
+            if rows[0].int("is_root") == 1 { return onward(c, page_path_whole(rest, ended)) }
+            // The cookie isn't sent without the slash.
+            if rest.len() == 0 && !ended { return onward(c, "/$first/") }
+            if private {
+                // Before anything is said about the file, so that nobody learns which there are.
+                if viewer.0 == 0 || viewer.1 != rows[0].text("id") { return ask_at_dashboard(c, first, "/$first${page_path_whole(rest, ended)}") }
+                if rows[0].int("may") != 1 { return missing() }
+            }
+            let at = locate("/$first/", rest, ended, paths_in(rows))
+            if at.to.len() > 0 { return onward(c, at.to) }
+            let .Some(r) = row_with(rows, at.path) else { return missing() }
+            return answer(c, Out { row: r, private }, page_path(rest, ended))
+        }
+    }
+    // No project has this address now. One may have had it before, or it is a file of the page at the root.
+    let whole = std.text.join(parts, "/")
+    let rows = Db.query("SELECT ap.slug AS now, (ap.id = o.profile_project AND ap.visibility = 'public' AND o.off = 0) AS now_root, r.id, r.person, f.path, f.key, f.size, f.sha256, f.type FROM people o LEFT JOIN aliases a ON a.person = o.id AND a.slug = ?2 LEFT JOIN projects ap ON ap.id = a.project LEFT JOIN projects r ON r.id = o.profile_project AND r.visibility = 'public' AND o.off = 0 LEFT JOIN version_files f ON f.version = r.current AND f.path IN (?3, ?4) WHERE o.handle = ?1",
+        [text(c.handle), text(first), text(whole), text("$whole/index.html")])?
+    if rows.len() == 0 { return missing() }
+    if !rows[0].is_null("now") {
+        let under: str = if rows[0].int("now_root") == 1 { "" } else { "/${rows[0].text("now")}" }
+        return onward(c, "$under${if rest.len() == 0 { "/" } else { page_path_whole(rest, ended) }}")
+    }
+    let at = locate("/", whole, ended, paths_in(rows))
+    if at.to.len() > 0 { return onward(c, at.to) }
+    let .Some(r) = row_with(rows, at.path) else { return missing() }
+    answer(c, Out { row: r, private: false }, page_path(whole, ended))
+}
+
+/// As it was asked for, however long.
+priv fn page_path_whole(rest: str, ended: bool) -> str { if rest.len() == 0 { "/" } else if ended { "/$rest/" } else { "/$rest" } }
+
+// --- The root of an address ------------------------------------------------------------------------------------------
+
+/// Their profile page when they chose one, or a card with their public projects.
+priv fn root(c: Ctx) -> artery.Response needs { Db, artery.RequestData } fails { artery.BindingError } {
+    let rows = Db.query("SELECT o.id AS owner, o.handle, o.display_name, o.bio, o.picture_key, p.id, p.person, f.path, f.key, f.size, f.sha256, f.type FROM people o LEFT JOIN projects p ON p.id = o.profile_project AND p.visibility = 'public' LEFT JOIN version_files f ON f.version = p.current AND f.path = 'index.html' WHERE o.handle = ? AND o.off = 0", [text(c.handle)])?
+    if rows.len() == 0 { return missing() }
+    if !rows[0].is_null("path") { return answer(c, Out { row: rows[0].clone(), private: false }, "/") }
+    let res = profile_card(c, rows[0], public_projects(c, rows[0].int("owner"))?)
+    feed_headers(mut res)
+    res
+}
+
+priv fn feed_headers(mut res: artery.Response) {
+    res.headers.set("cache-control", "public, max-age=0, must-revalidate")
+    res.headers.set("vary", "Host")
+}
+
+pub struct Card { pub slug: str, pub title: str, pub url: str, pub path: str, pub is_root: bool, pub updated_at: i64 }
+
+pub fn public_projects(c: Ctx, person: i64) -> Vec<Card> needs { Db } fails { artery.BindingError } {
+    let out: Vec<Card> = []
+    for r in Db.query("SELECT p.slug, p.title, p.updated_at, p.id = o.profile_project AS is_root, o.handle FROM projects p JOIN people o ON o.id = p.person WHERE p.person = ? AND p.visibility = 'public' ORDER BY p.slug", [int(person)])? {
+        let is_root = r.int("is_root") == 1
+        let path: str = if is_root { "/" } else { "/${r.text("slug")}/" }
+        out.push(Card { slug: r.text("slug"), title: r.text("title"), url: "${c.root(r.text("handle"))}${path[1..]}", path, is_root, updated_at: r.int("updated_at") })
+    }
+    out
+}
+
+/// Where their picture is, with a mark of which one it is, or "".
+pub fn picture_path(key: str) -> str { if key.len() == 0 { "" } else { "/_picture?v=${key[key.len() - 12..]}" } }
+
+/// For pages people make themselves, which read it from anywhere.
+priv fn profile_json(c: Ctx) -> artery.Response needs { Db } fails { artery.BindingError } {
+    let rows = Db.query("SELECT id, handle, display_name, bio, picture_key FROM people WHERE handle = ? AND off = 0", [text(c.handle)])?
+    if rows.len() == 0 { return missing() }
+    let r = rows[0].clone()
+    let list: Vec<str> = []
+    let chosen: str = ""
+    for p in public_projects(c, r.int("id"))? {
+        if p.is_root { chosen = p.slug.clone() }
+        let o = Obj.new()
+        o.text("slug", p.slug)
+        o.text("title", p.title)
+        o.text("url", p.url)
+        o.text("path", p.path)
+        o.bool("is_profile", p.is_root)
+        o.text("updated_at", iso(p.updated_at))
+        list.push(o.done())
+    }
+    let o = Obj.new()
+    o.text("handle", r.text("handle"))
+    o.text("display_name", r.text("display_name"))
+    o.text("bio", r.text("bio"))
+    o.maybe("picture_url", picture_path(r.text("picture_key")))
+    o.text("profile_url", c.root(r.text("handle")))
+    o.maybe("profile_project", chosen)
+    o.raw("projects", json_list(list))
+    let res = artery.Response.json(200, o.done())
+    feed_headers(mut res)
+    res.headers.set("access-control-allow-origin", "*")
+    res
+}
+
+priv fn picture(c: Ctx) -> artery.Response needs { Db } fails { artery.BindingError } {
+    let rows = Db.query("SELECT picture_key, picture_type, picture_size FROM people WHERE handle = ? AND off = 0 AND picture_key IS NOT NULL", [text(c.handle)])?
+    if rows.len() == 0 { return missing() }
+    let res = file(rows[0].text("picture_key"), rows[0].text("picture_type"), rows[0].int("picture_size"))
+    res.headers.set("content-security-policy", "default-src 'none'")
+    res.headers.set("cache-control", "public, max-age=60")
+    res.headers.set("referrer-policy", "no-referrer")
+    res
+}
+
+// --- Private projects ------------------------------------------------------------------------------------------------
+// The dashboard's session never comes to a person's address, where their pages could use it. Instead the dashboard hands
+// the browser over with a signed link, and it gets a cookie here for that one project. What the cookie says is only who
+// is reading: whether they may is asked again for every file.
+
+/// The person and project a reader's cookie is for, at this address, or 0.
+priv fn view_cookie(c: Ctx, slug: str) -> (i64, str) needs { artery.RequestData, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let raw = c.req.cookie(VIEW_COOKIE) ?? ""
+    if raw.len() == 0 { return (0, "") }
+    let .Some(v) = open_token("view", raw, c.now)? else { return (0, "") }
+    if text_at(v, "h") != .Some(c.handle.clone()) || text_at(v, "s") != .Some(slug.clone()) { return (0, "") }
+    (int_at(v, "u") ?? 0, text_at(v, "p") ?? "")
+}
+
+priv fn ask_at_dashboard(c: Ctx, slug: str, path: str) -> artery.Response {
+    let res = go("${c.origin}/auth/view/?handle=${artery.url_encode(c.handle)}&slug=${artery.url_encode(slug)}&next=${artery.url_encode(safe_next(slug, path))}")
+    no_store(mut res)
+    res
+}
+
+/// A link that lets whoever opens it within `wait` seconds read this project as `c.person`, for `lasts` seconds.
+pub fn handoff(c: Ctx, project: str, handle: str, slug: str, next: str, wait: i64, lasts: i64) -> str needs { artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let o = Obj.new()
+    o.int("u", c.person.id)
+    o.text("p", project)
+    o.text("h", handle)
+    o.text("n", safe_next(slug, next))
+    o.int("lasts", lasts)
+    "${c.root(handle)}_auth/accept?token=${sign_token("handoff", o, c.now + wait)?}"
+}
+
+/// At the dashboard: someone wants to read a private page.
+pub fn view_page(c: Ctx) -> artery.Response needs { Db, artery.Crypto, artery.Vars } fails { Stop, artery.BindingError } {
+    need_person(c)?
+    let rows = Db.query("SELECT p.id, p.slug FROM projects p JOIN people o ON o.id = p.person WHERE o.handle = ?2 AND p.slug = ?3 AND p.visibility = 'private' AND o.off = 0 AND $MAY_SEE", [int(c.person.id), text(c.req.query("handle") ?? ""), text(c.req.query("slug") ?? "")])?
+    if rows.len() != 1 { return missing_page(c) }
+    let slug = rows[0].text("slug")
+    let res = go(handoff(c, rows[0].text("id"), c.req.query("handle") ?? "", slug, c.req.query("next") ?? "", HANDOFF_SECONDS, VIEW_COOKIE_SECONDS)?)
+    no_store(mut res)
+    res.headers.set("referrer-policy", "no-referrer")
+    res
+}
+
+/// At a person's address: the browser comes from the dashboard, and gets its cookie.
+priv fn accept(c: Ctx) -> artery.Response needs { Db, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let .Some(v) = open_token("handoff", c.req.query("token") ?? "", c.now)? else { return missing() }
+    if text_at(v, "h") != .Some(c.handle.clone()) { return missing() }
+    let who = int_at(v, "u") ?? 0
+    let rows = Db.query("SELECT p.id, p.slug FROM projects p JOIN people o ON o.id = p.person WHERE p.id = ?2 AND o.handle = ?3 AND o.off = 0 AND $MAY_SEE", [int(who), text(text_at(v, "p") ?? ""), text(c.handle)])?
+    if rows.len() != 1 { return missing() }
+    let slug = rows[0].text("slug")
+    let lasts = int_at(v, "lasts") ?? 0
+    if lasts < 60 || lasts > VIEW_COOKIE_SECONDS { lasts = VIEW_COOKIE_SECONDS }
+    let o = Obj.new()
+    o.int("u", who)
+    o.text("p", rows[0].text("id"))
+    o.text("h", c.handle)
+    o.text("s", slug)
+    let res = go(safe_next(slug, text_at(v, "n") ?? ""))
+    res.headers.add("set-cookie", cookie(VIEW_COOKIE, sign_token("view", o, c.now + lasts)?, "/$slug/", lasts, c.secure()))
+    no_store(mut res)
+    res.headers.set("referrer-policy", "no-referrer")
+    res
+}
+
+/// One version for its owner to look at, at /_version/<key>/<file>. It gets an origin of its own (sandbox), so what an old
+/// version does can't touch the pages next to it, and the dashboard may show it in a frame.
+priv fn version_file(c: Ctx, path: str) -> artery.Response needs { Db, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let parts = parts_of(path)
+    if parts.len() < 2 { return missing() }
+    let .Some(v) = open_token("version", parts[1], c.now)? else { return missing() }
+    let rest = std.text.join(parts.slice(2, parts.len()), "/")
+    let ended = path.ends_with("/")
+    let rows = Db.query("SELECT f.path, f.key, f.size, f.sha256, f.type FROM people o JOIN projects p ON p.person = o.id AND p.id = ?3 JOIN versions v ON v.project = p.id AND v.id = ?4 AND v.number > 0 AND v.dropped_at = 0 JOIN version_files f ON f.version = v.id AND f.path IN (?5, ?6) WHERE o.handle = ?1 AND o.id = ?2 AND o.off = 0",
+        [text(c.handle), int(int_at(v, "u") ?? 0), text(text_at(v, "p") ?? ""), int(int_at(v, "v") ?? 0), text(if rest.len() > 0 { rest } else { "index.html" }), text(if rest.len() > 0 { "$rest/index.html" } else { "index.html" })])?
+    let at = locate("/_version/${parts[1]}/", rest, ended, paths_in(rows))
+    let res = missing()
+    if at.to.len() > 0 { res = onward(c, at.to) }
+    else if row_with(rows, at.path) is .Some(r) {
+        res = file(r.text("key"), r.text("type"), r.int("size"))
+        if r.text("type") == "application/octet-stream" { res.headers.set("content-disposition", "attachment") }
+        res.headers.set("content-security-policy", "sandbox allow-scripts allow-forms allow-popups allow-modals; base-uri 'none'; object-src 'none'; frame-ancestors ${c.origin}")
+        // From an origin of its own even its own fonts and modules count as another site's. The key is what protects them.
+        res.headers.set("access-control-allow-origin", "*")
+    }
+    no_store(mut res)
+    res.headers.set("referrer-policy", "no-referrer")
+    res
+}
+
+// --- Downloads -------------------------------------------------------------------------------------------------------
+
+/// At the dashboard: one file by a signed link, only ever as a download.
+pub fn download(c: Ctx, token: str) -> artery.Response needs { Db, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let .Some(v) = open_token("download", token, c.now)? else { return missing() }
+    let rows = Db.query("SELECT f.path, f.key, f.size FROM projects p JOIN people o ON o.id = p.person AND o.off = 0 JOIN version_files f ON f.version = p.current AND f.path = ?3 WHERE p.id = ?2 AND $MAY_SEE", [int(int_at(v, "u") ?? 0), text(text_at(v, "p") ?? ""), text(text_at(v, "f") ?? "")])?
+    if rows.len() != 1 { return missing() }
+    let parts = rows[0].text("path").split("/")
+    let res = file(rows[0].text("key"), "application/octet-stream", rows[0].int("size"))
+    // Paths have no quotes, spaces or line breaks in them: `clean_path`.
+    res.headers.set("content-disposition", "attachment; filename=\"${parts[parts.len() - 1]}\"")
+    res.headers.set("content-security-policy", "default-src 'none'; sandbox")
+    res.headers.set("referrer-policy", "no-referrer")
+    no_store(mut res)
+    res
+}
