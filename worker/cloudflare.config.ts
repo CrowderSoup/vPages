@@ -24,6 +24,8 @@ export default defineConfig({
 			DB: bindings.d1({ name: process.env.VPAGES_D1_NAME || "vpages", id: process.env.VPAGES_D1_ID ?? "00000000-0000-4000-8000-000000000000" }),
 			// Private. Everything in it is served by the Worker, after it has looked at who asks.
 			FILES: bindings.r2({ name: process.env.VPAGES_BUCKET || "vpages-files" }),
+			// Takes the pictures of pages.
+			BROWSER: bindings.browser(),
 			APP_ORIGIN: bindings.text(origin),
 			PAGES_DOMAIN: bindings.text(pages),
 			// The OpenID Connect server people sign in at. Its secret is OIDC_CLIENT_SECRET.

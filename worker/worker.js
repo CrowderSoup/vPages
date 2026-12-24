@@ -2,6 +2,7 @@
 // them through Blood, the dashboard's own static files, counting a view and sending email after the page is out, and the timer.
 import app from "./build/worker.js";
 import { files, version } from "./build/static.js";
+import { pictures } from "./previews.js";
 
 /** What this file and the app tell each other. Nobody else gets to say any of it. */
 const OWN = "x-vpages-";
@@ -13,7 +14,7 @@ const MOST_DEV = 30_000_000;
 const MOST_PICTURE = 3_000_000;
 const send = globalThis.fetch;
 
-// Only the sign-in server and the one that sends email are ever asked anything. They get ten seconds, and can't send us on.
+// Only the sign-in server, the one that sends email and a DNS server are ever asked anything. They get ten seconds, and can't send us on.
 globalThis.fetch = (input, init = {}) => send(input, { ...init, redirect: "manual", signal: AbortSignal.timeout(TIMEOUT) });
 
 const seconds = () => String(Math.floor(Date.now() / 1000));
@@ -44,7 +45,8 @@ export default {
 		const done = await inside(env, ctx, "tidy");
 		// Letters that couldn't go out right away.
 		const sent = await inside(env, ctx, "mail");
-		if (done.status !== 200 || sent.status !== 200) throw new Error("the timer's work wasn't done, see the line above");
+		const drawn = await pictures(env, ctx, (path, more) => inside(env, ctx, path, more), (job, method, url) => shown(env, ctx, job, method, url));
+		if (done.status !== 200 || sent.status !== 200 || !drawn) throw new Error("the timer's work wasn't done, see the line above");
 	},
 };
 
@@ -87,6 +89,17 @@ async function respond(request, env, ctx, url, home) {
 	if (!out.has("referrer-policy")) out.set("referrer-policy", "strict-origin-when-cross-origin");
 	if (env.APP_ORIGIN.startsWith("https:")) out.set("strict-transport-security", "max-age=63072000");
 	return new Response([204, 304].includes(response.status) ? null : content, { status: response.status, headers: out });
+}
+
+/** What a page asks for at its own address while its picture is taken: only what is in that version of that project. */
+async function shown(env, ctx, { id, version }, method, url) {
+	const at = new URL(url);
+	at.protocol = new URL(env.APP_ORIGIN).protocol;
+	const got = await app.fetch(new Request(at, { method: method === "GET" ? "GET" : "HEAD", headers: { "x-vpages-now": seconds(), "x-vpages-draw": `${id}/${version}` } }), env, ctx);
+	const headers = new Headers(got.headers), file = headers.get("x-vpages-file");
+	for (const name of [...headers.keys()]) if (name.startsWith(OWN)) headers.delete(name);
+	if (!file) return { status: got.status, headers, size: 0, bytes: async () => new Uint8Array(await got.arrayBuffer()) };
+	return { status: got.status, headers, size: method === "GET" ? Number(headers.get("content-length")) : 0, bytes: async () => new Uint8Array((method === "GET" && (await (await env.FILES.get(file))?.arrayBuffer())) || 0) };
 }
 
 function count(env, ctx, request, url, seen) {
