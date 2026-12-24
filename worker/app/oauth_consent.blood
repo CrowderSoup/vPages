@@ -100,12 +100,12 @@ pub fn decide(c: Ctx) -> artery.Response needs { Db, artery.RequestData, artery.
 
 /// An app that can act for someone now. `since` is when they first connected it, `used` when it last did something, to
 /// within five minutes.
-pub struct ConnectedApp { pub client: str, pub name: str, pub place: str, pub since: i64, pub used: i64 }
+pub struct LinkedApp { pub client: str, pub name: str, pub place: str, pub since: i64, pub used: i64 }
 
-pub fn connected_apps(c: Ctx) -> Vec<ConnectedApp> needs { Db } fails { artery.BindingError } {
-    let out: Vec<ConnectedApp> = []
+pub fn linked_apps(c: Ctx) -> Vec<LinkedApp> needs { Db } fails { artery.BindingError } {
+    let out: Vec<LinkedApp> = []
     for r in Db.query("SELECT a.id, a.name, MIN(g.made_at) AS since, MAX(g.used_at) AS used, g.redirect FROM oauth_grants g JOIN oauth_clients a ON a.id = g.client WHERE g.person = ?1 AND g.ended = 0 AND EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.grant_id = g.id AND t.used_at = 0 AND t.expires_at > ?2) GROUP BY a.id ORDER BY used DESC, a.id", [int(c.person.id), int(c.now)])? {
-        out.push(ConnectedApp { client: r.text("id"), name: app_name(r.text("name")), place: place_of(r.text("redirect")), since: r.int("since"), used: r.int("used") })
+        out.push(LinkedApp { client: r.text("id"), name: app_name(r.text("name")), place: place_of(r.text("redirect")), since: r.int("since"), used: r.int("used") })
     }
     out
 }
@@ -119,7 +119,7 @@ pub fn disconnect_app(c: Ctx, client: str) -> bool needs { Db } fails { artery.B
 pub fn apps_page(c: Ctx) -> artery.Response needs { Db } fails { Stop, artery.BindingError } {
     need_person(c)?
     let items: Vec<AppItem> = []
-    for a in connected_apps(c)? { items.push(AppItem { client: a.client.clone(), name: a.name.clone(), place: a.place.clone(), since: day_of(a.since), used: day_of(a.used) }) }
+    for a in linked_apps(c)? { items.push(AppItem { client: a.client.clone(), name: a.name.clone(), place: a.place.clone(), since: day_of(a.since), used: day_of(a.used) }) }
     page(200, "Connected apps", artery.render(Apps { some: items.len() > 0, apps: items }), "'self'")
 }
 
