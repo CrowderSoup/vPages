@@ -1,0 +1,9 @@
+node_modules/
+build/
+.artery/
+.blood/
+.cloudflare/
+.wrangler/
+__pycache__/
+deploy.env
+secrets.json
