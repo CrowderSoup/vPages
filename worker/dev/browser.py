@@ -1,6 +1,6 @@
 """Clicks through the dashboard in real Chrome: on a wide screen, a dark one, a phone, and without scripts. Takes a picture of
 every page and says what went wrong. Needs `npm run build` first. Usage: python dev/browser.py OUTPUT_FOLDER"""
-import math, random
+import http.server, math, random
 from local import *
 from playwright.sync_api import sync_playwright
 
@@ -172,6 +172,31 @@ def the_rest(browser, sam, lee, size):
     c.close()
 
 
+def the_apps(browser, sam, size):
+    """Saying yes and no to an app, and the list of connected ones until it is empty."""
+    c = browser.new_context(**SIZES[size]); add(c, sam); p = c.new_page(); watch(p, f"apps {size}"); back, verifier = f"http://localhost:{IDP}/callback", "v" * 43
+    def asks(name, to=back, start="/o/authorize/"):
+        r = send("POST", "/o/register/", json.dumps({"client_name": name, "redirect_uris": [to], "token_endpoint_auth_method": "none"}), {"content-type": "application/json", "cf-connecting-ip": f"10.0.0.{secrets.randbelow(250)}"}).json
+        return r["client_id"], ORIGIN + start + "?" + urlencode({"response_type": "code", "client_id": r["client_id"], "redirect_uri": to, "state": "s", "code_challenge": base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode(), "code_challenge_method": "S256"})
+    def token(client, code): return send("POST", "/o/token/", urlencode({"grant_type": "authorization_code", "code": code, "client_id": client, "redirect_uri": back, "code_verifier": verifier}), {"content-type": "application/x-www-form-urlencoded"}).json["access_token"]
+    def works(t): return send("POST", "/mcp", '{"jsonrpc":"2.0","id":1,"method":"ping"}', {"content-type": "application/json", "authorization": f"Bearer {t}"}).status == 200
+    # Nothing is cut off: a card hides what sticks out of it, so the page itself doesn't get any wider.
+    whole = lambda what: p.evaluate("(what) => [...document.querySelectorAll(what)].every((e) => e.scrollWidth <= e.clientWidth + 1 || getComputedStyle(e).display === 'inline')", what)
+    rows = lambda: p.locator("form[action$='/revoke/']").count()
+    p.goto(ORIGIN + "/_settings/mcp/"); step(f"nothing is connected {size}", rows() == 0 and "No connected MCP clients yet." in p.inner_text("main")); shot(p, "apps-none", size)
+    client, url = asks("Claude"); p.goto(url); shot(p, "consent", size); step(f"it says who, as whom and where to {size}", all(w in p.inner_text("main") for w in ["Connect Claude to vPages?", "act as sam", "a program on this computer", back]))
+    p.click("text=Cancel"); p.wait_for_url(back + "?*"); step(f"no {size}", "error=access_denied" in p.url); p.goto(ORIGIN + "/_settings/mcp/"); step(f"still nothing {size}", rows() == 0)
+    p.goto(url); p.get_by_role("button", name="Connect").click(); p.wait_for_url(back + "?*"); step(f"yes {size}", "code=" in p.url); first = token(client, parse_qs(urlsplit(p.url).query)["code"][0]); step(f"it can act {size}", works(first))
+    # The worst a name and an address can do to the page, and from the other document.
+    long = "http://localhost:%d/%s" % (IDP, "a-very-long-callback-address/" * 12); _, url = asks("W" * 60 + "<b>x</b>", long, "/authorize/"); p.goto(url); shot(p, "consent-long", size); step(f"a long name hides nothing {size}", whole(".solo-card .card, .solo-card .card *")); step(f"no HTML in a name {size}", p.locator("main b").count() == 0 and "<b>x</b>" in p.inner_text("h1"))
+    client, url = asks("W" * 60 + "<b>x</b>"); p.goto(url); p.get_by_role("button", name="Connect").click(); p.wait_for_url(back + "?*"); second = token(client, parse_qs(urlsplit(p.url).query)["code"][0])
+    p.goto(ORIGIN + "/_settings/mcp/"); shot(p, "apps", size); step(f"no name runs under a button {size}", whole(".frame-settings-row-copy")); step(f"both are listed {size}", rows() == 2 and "Last active" in p.inner_text("main") and p.locator(".frame-settings-pill-success").count() == 1)
+    p.locator(".frame-settings-row:has-text('WWW') button").click(); p.wait_for_selector(".messages"); shot(p, "apps-revoked", size); step(f"revoked one {size}", said(p, "Disconnected WWW") and rows() == 1 and not works(second) and works(first))
+    p.click("text=Revoke"); p.wait_for_selector("text=Disconnected Claude."); step(f"revoked the last {size}", rows() == 0 and "No connected MCP clients yet." in p.inner_text("main") and not works(first))
+    p.wrong = True; p.goto(url.replace("S256", "plain")); shot(p, "consent-refused", size); step(f"refused on our own page {size}", "Can't connect" in p.inner_text("h1") and p.url.startswith(ORIGIN)); problems[:] = [x for x in problems if "400 (Bad Request)" not in x]
+    c.close()
+
+
 def png():
     """64 by 64 and one color."""
     import struct, zlib
@@ -180,6 +205,13 @@ def png():
 
 
 PNG = png()
+class Callback(http.server.BaseHTTPRequestHandler):
+    """Where an app waits for its code."""
+    def do_GET(self): self.send_response(200); self.send_header("content-type", "text/html"); self.end_headers(); self.wfile.write(b"<!doctype html><link rel=icon href=data:,>You can close this.")
+    def log_message(self, *a): pass
+
+
+callback = http.server.ThreadingHTTPServer(("127.0.0.1", IDP), Callback); threading.Thread(target=callback.serve_forever, daemon=True).start()
 print("in", STATE)
 try:
     m = cf("d1", "migrations", "apply", D1, "--local")
@@ -189,12 +221,12 @@ try:
     with sync_playwright() as pw:
         b = pw.chromium.launch(channel="chrome")
         for size in SIZES:
-            history(sam); look_around(b, sam, size); the_history(b, sam, size); the_rest(b, sam, lee, size)
+            history(sam); look_around(b, sam, size); the_history(b, sam, size); the_rest(b, sam, lee, size); the_apps(b, sam, size)
         without_scripts(b, sam); b.close()
 except Exception:
     import traceback
     problems.append("".join(x for x in traceback.format_exc().splitlines(True) if "browser.py" in x or "rror" in x)[:1500])
 finally:
-    stop(); shutil.rmtree(STATE, ignore_errors=True)
+    stop(); callback.shutdown(); shutil.rmtree(STATE, ignore_errors=True)
 print(f"{steps} steps, {len(os.listdir(OUT))} pictures, {len(problems)} problems", *problems, sep="\n")
 sys.exit(1 if problems else 0)

@@ -122,6 +122,8 @@ body.scene {
   box-shadow: var(--shadow-md);
 }
 .solo-card h1 { margin: 0; font-size: 1.45rem; }
+/* An app chooses its own name and address. However long, they may not push the rest of the question out of sight. */
+.solo-card .card { overflow-wrap: anywhere; }
 .wordmark {
   display: inline-flex;
   align-items: center;
@@ -436,6 +438,7 @@ details.sheet > .sheet-panel::before {
   border-left: 4px solid var(--teal);
   box-shadow: var(--shadow-sm);
   font-weight: 600;
+  overflow-wrap: anywhere;
 }
 .messages li.error {
   border-color: var(--danger-soft);
