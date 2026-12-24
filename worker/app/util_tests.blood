@@ -1,0 +1,75 @@
+namespace vpages
+
+priv fn refused_path(s: str) -> str { try { let _ = clean_path(s)?; "" } catch { Refused { why } => why.clone() } }
+
+priv fn refused_slug(s: str) -> bool { try { let _ = check_slug(s)?; false } catch { Refused { .. } => true } }
+
+test "paths of files" {
+    assert clean_path("a/./b//c.html")? == "a/b/c.html"
+    assert clean_path("/index.html")? == "index.html"
+    assert refused_path("../etc/passwd") == "'../etc/passwd' is not a safe path."
+    assert refused_path("it's\n.html") == "\"it's\\n.html\" is not a safe path."
+    for bad in ["a<script>.html", "my file.html", "a\\b", "a%2fb", "caf\u{e9}.html", "a\0b", "x/../y"] { assert refused_path(bad).ends_with("is not a safe path.") }
+    for bad in ["", "  ", "/", "./."] { assert refused_path(bad) == "Every file needs a path." }
+    for bad in ["shell.php", "x/.htaccess", ".env", "a.PY", "so.so"] { assert refused_path(bad).ends_with("is not a static file.") }
+    let long: str = ""
+    for _ in 0..241 { long.push("a") }
+    assert refused_path(long).ends_with("is too long.")
+}
+
+test "types" {
+    assert type_of("a/b.HTML") == "text/html; charset=utf-8"
+    assert type_of("a.b/c") == "application/octet-stream"
+    assert type_of("x.svg") == "image/svg+xml"
+}
+
+test "slugs" {
+    assert check_slug(" Hello ")? == "hello"
+    for bad in ["", "-a", "a-", "a.b", "a_b", "www", "projects", "12345678-1234-5678-1234-567812345678"] { assert refused_slug(bad) }
+    assert as_id("12345678-1234-5678-1234-56781234567X") is .None
+    assert as_id("ABCDEF78-1234-5678-1234-567812345678") == .Some("abcdef78-1234-5678-1234-567812345678")
+}
+
+test "where an address leads" {
+    let bare = locate("/trip/", "", false, ["index.html"])
+    assert bare.to == "/trip/" && bare.path == ""
+    assert locate("/trip/", "", true, ["index.html"]).path == "index.html"
+    assert locate("/trip/", "docs", false, ["docs/index.html"]).to == "/trip/docs/"
+    assert locate("/", "docs", false, ["docs/index.html"]).to == "/docs/"
+    assert locate("/trip/", "docs", true, ["docs/index.html"]).path == "docs/index.html"
+    assert locate("/trip/", "docs", false, ["docs", "docs/index.html"]).path == "docs"
+    let gone = locate("/trip/", "a.css", true, ["a.css"])
+    assert gone.path == "" && gone.to == ""
+}
+
+test "parts of a path" {
+    assert parts_of("/a//b/") == ["a", "b"]
+    assert parts_of("/a/../b").len() == 0
+    assert parts_of("/a\\b").len() == 0
+    assert parts_of("//").len() == 0
+}
+
+test "etags compare weakly" {
+    for ok in ["\"x\"", "W/\"x\"", "\"nope\", \"x\"", "\"nope\",W/\"x\" , \"other\"", "*"] { assert etag_matches(ok, "\"x\"") }
+    for no in ["", "x", "\"y\"", "\"x"] { assert !etag_matches(no, "\"x\"") }
+}
+
+test "going back to a private page stays inside it" {
+    assert safe_next("hello", "/hello/index.html") == "/hello/index.html"
+    for bad in ["https://evil.example", "//evil.example", "/other/", "/hello/a b", "/hello/a\nb", "/hello/%2e%2e/x", "/hello/../../etc/passwd", "/hello//evil.example", "/helloworld/"] { assert safe_next("hello", bad) == "/hello/" }
+}
+
+test "email addresses" {
+    for ok in ["a@b.co", "first.last+tag@example.com"] { assert is_email(ok) }
+    for bad in ["", "a@b", "a b@c.co", "a@b.com\nBcc:x@y.com", "a@@b.co", "@b.co", "a@-b.co", "a@b..co", "\u{e9}@b.co", "a@b.co\u{e9}"] { assert !is_email(bad) }
+}
+
+test "one line, and times" {
+    assert one_line("  a \n\t b\u{a0}c ") == "a b c"
+    assert letters("caf\u{e9}") == 4
+    assert iso(1798052405) == "2026-12-23T19:00:05+00:00"
+    assert host_in("https://www.News.YCombinator.com:443/item?id=1") == "www.news.ycombinator.com"
+    assert host_in("https://evil.example@good.example/") == "good.example"
+    assert host_in("not a url") == ""
+    assert encoded_path("/a b/\u{e9}\n/") == "/a%20b/%C3%A9%0A/"
+}

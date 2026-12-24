@@ -1,0 +1,40 @@
+/// Signed links and cookies: what they say in JSON, and an HMAC-SHA-256 of it. Every kind is signed for its own purpose, so
+/// one can't be used as another, and every one says when it ends.
+namespace vpages
+
+priv fn signing_key() -> Vec<u8> needs { artery.Vars } fails { artery.BindingError } {
+    let k = (try std.enc.base64_decode_vec(artery.Vars.get("SIGNING_KEY") ?? "", .Standard)).ok() ?? []
+    if k.len() < 32 { fail artery.BindingError { binding: "SIGNING_KEY", reason: "it has to be 32 bytes or more, in base64" } }
+    k
+}
+
+/// `kind` is what it is for: "handoff", "view", "download", "version" or "delete".
+pub fn sign_token(kind: str, move says: Obj, until: i64) -> str needs { artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    says.int("exp", until)
+    let body = b64(std.bytes.of_str(says.done()))
+    "$body.${b64(artery.hmac_of(signing_key()?, std.bytes.of_str("vpages.$kind\n$body"))?)}"
+}
+
+/// What a token of this kind says, if we signed it and it hasn't ended.
+pub fn open_token(kind: str, raw: str, now: i64) -> Option<std.json.Value> needs { artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let parts = raw.split(".")
+    if parts.len() != 2 || raw.len() > 4000 { return .None }
+    let .Some(mac) = unb64(parts[1]) else { return .None }
+    if !artery.hmac_ok(signing_key()?, mac, std.bytes.of_str("vpages.$kind\n${parts[0]}"))? { return .None }
+    let .Some(v) = parsed(std.text.from_utf8_lossy(unb64(parts[0]) ?? [])) else { return .None }
+    if (int_at(v, "exp") ?? 0) <= now { return .None }
+    .Some(v)
+}
+
+/// For what the browser keeps for us but shouldn't read. The key is made from the signing key, for this alone.
+priv fn sealing_key() -> Vec<u8> needs { artery.Crypto, artery.Vars } fails { artery.BindingError } { artery.hmac_of(signing_key()?, std.bytes.of_str("vpages.sealing"))? }
+
+pub fn sealed(about: str, plain: str) -> str needs { artery.Crypto, artery.Vars } fails { artery.BindingError } { b64(artery.seal(sealing_key()?, std.bytes.of_str(about), std.bytes.of_str(plain))?) }
+
+/// Nothing when it was sealed by someone else, for something else, or changed since.
+pub fn unsealed(about: str, s: str) -> Option<str> needs { artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let raw = unb64(s) ?? []
+    if raw.len() < 28 { return .None }
+    let key = sealing_key()?
+    try { .Some(std.text.from_utf8_lossy(artery.unseal(key, std.bytes.of_str(about), raw)?)) } catch { artery.BindingError { .. } => .None }
+}
