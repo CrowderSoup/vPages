@@ -15,7 +15,7 @@ priv fn version_of(p: Project, id: i64) -> artery.Row needs { Db } fails { Refus
 
 /// What the list is made of, newest first. `project` has been looked up as someone's own.
 pub fn version_rows(project: str) -> Vec<artery.Row> needs { Db } fails { artery.BindingError } {
-    Db.query("SELECT v.id, v.number, v.made_at, v.client, v.restored_from, v.restored_at, v.files, v.bytes, v.changes, v.kept, v.name, v.id = p.current AS live, v.number > l.number - 5 AS recent, v.id = p.current AND v.restored_from IS NOT NULL AND v.kept = 0 AS undo FROM projects p JOIN versions l ON l.id = p.current JOIN versions v ON v.project = p.id AND v.number > 0 AND v.dropped_at = 0 WHERE p.id = ? ORDER BY v.number DESC", [text(project)])?
+    Db.query("SELECT v.id, v.number, v.made_at, v.client, v.restored_from, v.restored_at, v.files, v.bytes, v.changes, v.kept, v.name, v.picture_key, v.id = p.current AS live, v.number > l.number - 5 AS recent, v.id = p.current AND v.restored_from IS NOT NULL AND v.kept = 0 AS undo FROM projects p JOIN versions l ON l.id = p.current JOIN versions v ON v.project = p.id AND v.number > 0 AND v.dropped_at = 0 WHERE p.id = ? ORDER BY v.number DESC", [text(project)])?
 }
 
 /// Newest first. `recent` is false for one that is only here because it is kept.

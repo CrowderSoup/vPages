@@ -1,0 +1,95 @@
+/// Pictures of pages: when one is drawn, and which version it belongs to. previews.js does the drawing and asks here, once
+/// a minute, what is next.
+namespace vpages
+
+/// Every picture costs a browser. A page may have a few right after another, as when someone is working on it, and one per
+/// `PICTURE_GAP` after that, however often something publishes it.
+const PICTURE_GAP: i64 = 10800
+const PICTURES_AHEAD: i64 = 75600
+
+/// The same for Refresh: 20 right away, then one every three minutes for one person.
+const REFRESH_GAP: i64 = 180
+const REFRESHES_AHEAD: i64 = 3420
+
+const PICTURE_TRIES: i64 = 3
+
+/// The project that has waited longest, or 204. One statement takes it, so two runs never draw the same one. If nothing is
+/// heard of it again, it is due again later by itself.
+pub fn next_preview(c: Ctx) -> artery.Response needs { Db, artery.Crypto } fails { artery.BindingError } {
+    // Its last try never ended.
+    let _ = Db.run("UPDATE projects SET preview_due_at = 0 WHERE preview_due_at > 0 AND preview_due_at <= ? AND preview_tries >= $PICTURE_TRIES", [int(c.now)])?
+    let rows = Db.query("UPDATE projects SET preview_tries = preview_tries + 1, preview_due_at = ?1 + CASE preview_tries WHEN 1 THEN 1200 ELSE 300 END, preview_free_at = MAX(preview_free_at, ?1) + $PICTURE_GAP WHERE id = (SELECT p.id FROM projects p JOIN people o ON o.id = p.person AND o.off = 0 WHERE p.preview_due_at > 0 AND p.preview_due_at <= ?1 AND p.preview_free_at <= ?1 + $PICTURES_AHEAD ORDER BY p.preview_due_at LIMIT 1) RETURNING id, slug, current, preview_due_at, (SELECT handle FROM people WHERE id = person) AS handle, (visibility = 'public' AND EXISTS (SELECT 1 FROM people WHERE profile_project = projects.id)) AS is_root", [int(c.now)])?
+    if rows.len() != 1 { return artery.Response { status: 204, headers: artery.Headers.new() } }
+    let r = rows[0].clone()
+    let key = "previews/${new_id()?}"
+    let _ = Db.run("INSERT INTO objects (key, made_at, check_at) VALUES (?1, ?2, ?2 + 3600)", [text(key), int(c.now)])?
+    let o = Obj.new()
+    o.text("id", r.text("id"))
+    o.int("version", r.int("current"))
+    o.int("due", r.int("preview_due_at"))
+    o.text("key", key)
+    o.text("host", "${r.text("handle")}.${c.pages}")
+    o.text("path", if r.int("is_root") == 1 { "" } else { "${r.text("slug")}/" })
+    artery.Response.json(200, o.done())
+}
+
+/// How it went. `due` is what `next_preview` left there: when it is something else by now, there was a publish or a Refresh
+/// meanwhile, and that one still wants its picture.
+pub fn preview_ended(c: Ctx) -> artery.Response needs { Db } fails { artery.BindingError } {
+    let v = parsed(c.req.text()) ?? std.json.Value.Null
+    let id = text_at(v, "id") ?? ""
+    let due = int_at(v, "due") ?? 0
+    let how = text_at(v, "how") ?? ""
+    if how == "drawn" {
+        // The version may have been replaced meanwhile. It is still its picture.
+        let _ = Db.run("UPDATE versions SET picture_key = ?3 WHERE id = ?2 AND project = ?1 AND EXISTS (SELECT 1 FROM objects WHERE key = ?3 AND gone = 0)", [text(id), int(int_at(v, "version") ?? 0), text(text_at(v, "key") ?? "")])?
+    }
+    // Nothing was kept, or if it was nobody knows.
+    if how != "drawn" { let _ = Db.run("UPDATE objects SET check_at = ?2 WHERE key = ?1", [text(text_at(v, "key") ?? ""), int(c.now)])? }
+    // No browser was opened, so it doesn't count.
+    if how == "busy" { let _ = Db.run("UPDATE projects SET preview_tries = preview_tries - 1, preview_free_at = preview_free_at - $PICTURE_GAP, preview_due_at = ?3 + 300 WHERE id = ?1 AND preview_due_at = ?2", [text(id), int(due), int(c.now)])? }
+    else { let _ = Db.run("UPDATE projects SET preview_due_at = 0 WHERE id = ?1 AND preview_due_at = ?2 AND (?3 != 'failed' OR preview_tries >= $PICTURE_TRIES)", [text(id), int(due), text(how)])? }
+    artery.Response.text(200, "")
+}
+
+/// Refresh: the next run draws the live version again, also when it was drawn often lately.
+pub fn refresh_preview(c: Ctx, p: Project) needs { Db } fails { Refused, artery.BindingError } {
+    // Pressed twice.
+    if Db.query("SELECT 1 AS yes FROM projects WHERE id = ?1 AND preview_due_at > 0 AND preview_due_at <= ?2 AND preview_free_at <= ?2 + $PICTURES_AHEAD", [text(p.id), int(c.now)])?.len() > 0 { return }
+    let room = Db.query("UPDATE people SET refresh_free_at = MAX(refresh_free_at, ?2) + $REFRESH_GAP WHERE id = ?1 AND refresh_free_at <= ?2 + $REFRESHES_AHEAD RETURNING id", [int(c.person.id), int(c.now)])?
+    if room.len() != 1 { fail Refused { why: "That's a lot of screenshots at once. Try again in a few minutes." } }
+    let _ = Db.run("UPDATE projects SET preview_due_at = ?2, preview_free_at = MIN(preview_free_at, ?2 + $PICTURES_AHEAD) WHERE id = ?1 AND person = ?3", [text(p.id), int(c.now), int(c.person.id)])?
+}
+
+/// Whether a new one is on its way, and whether it waits because there were so many lately.
+pub fn preview_state(c: Ctx, project: str) -> (bool, bool) needs { Db } fails { artery.BindingError } {
+    let rows = Db.query("SELECT preview_due_at > 0 AS pending, preview_free_at > ?2 + $PICTURES_AHEAD AS often FROM projects WHERE id = ?1", [text(project), int(c.now)])?
+    if rows.len() != 1 { return (false, false) }
+    (rows[0].int("pending") == 1, rows[0].int("often") == 1)
+}
+
+/// A picture for the owner, who has been looked up. The browser may keep it but asks every time, like for private pages.
+pub fn picture_file(c: Ctx, key: str, kind: str) -> artery.Response needs { artery.RequestData } {
+    let etag = "\"$key\""
+    let same = etag_matches(c.req.header("if-none-match") ?? "", etag)
+    let res = artery.Response { status: if same { 304 } else { 200 }, headers: artery.Headers.new() }
+    if !same {
+        res.headers.set("content-type", if kind.starts_with("image/") { kind.clone() } else { "image/jpeg" })
+        res.headers.set("x-vpages-file", key)
+    }
+    res.headers.set("etag", etag)
+    res.headers.set("content-security-policy", "default-src 'none'")
+    res.headers.set("cache-control", "private, no-cache")
+    res.headers.set("referrer-policy", "no-referrer")
+    res.headers.set("cross-origin-resource-policy", "same-origin")
+    res
+}
+
+/// While a page is drawn, the project and version that are, and nothing else is there. Only the Worker can say so.
+pub fn drawing(c: Ctx) -> Option<(str, i64)> needs { artery.RequestData } {
+    let said = c.req.header("x-vpages-draw") ?? ""
+    let at: u64 = said.find("/") ?? 0
+    if at == 0 { return .None }
+    let version = std.num.parse_i64(said[at + 1..].clone()) ?? 0
+    .Some((said[0..at].clone(), version))
+}

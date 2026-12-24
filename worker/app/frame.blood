@@ -129,8 +129,8 @@ pub struct SideShared { pub url: str, pub name: str, pub owner: str }
 @artery.html(r##"<nav class="bottombar" aria-label="vPages"><a href="/" aria-current="{at_home}"><svg class="i" aria-hidden="true"><use href="#i-globe"/></svg><span>Pages</span></a><a href="/_stats" aria-current="{at_stats}"><svg class="i" aria-hidden="true"><use href="#i-chart"/></svg><span>Stats</span></a><a href="{site}" target="_blank" rel="noopener"><svg class="i" aria-hidden="true"><use href="#i-external"/></svg><span>Site</span></a><button type="button" data-browse-open aria-controls="sidebar"><svg class="i" aria-hidden="true"><use href="#i-grid"/></svg><span>Browse</span></button></nav>"##)
 pub struct BottomBar { pub at_home: str, pub at_stats: str, pub site: str }
 
-/// What a page looks like, small. There are no pictures of pages yet: until `url` is one, this is the Django app's
-/// stand-in, with the first letters of the name.
+/// What a page looks like, small. Until there is a picture this is a stand-in, with the first letters of
+/// the name.
 @derive(artery.Template)
 @artery.html(r##"{#if pictured}<img class="preview-img" src="{url}" alt="Preview of {name}" loading="lazy" decoding="async">{:else}<div class="preview-fallback {visibility}" aria-hidden="true"><span class="preview-fallback-fold"></span><span class="preview-fallback-monogram">{letters}</span><span class="preview-fallback-slug">/{path}</span></div>{/if}"##)
 pub struct Thumb { pub pictured: bool, pub url: str, pub name: str, pub visibility: str, pub letters: str, pub path: str }

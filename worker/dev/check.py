@@ -204,7 +204,7 @@ try:
     tag = at("ada", "/site/").headers["etag"]
     for given in [tag, f"W/{tag}", f'"x", {tag}', "*"]: ok(f"304 for {given[:12]}", (r := at("ada", "/site/", if_none_match=given)).status == 304 and r.raw == b"" and r.headers["etag"] == tag and r.headers["cache-control"] == "public, max-age=60", r)
     ok("200 for another tag", at("ada", "/site/", if_none_match='"x"').status == 200)
-    r = at("ada", "/site/", "HEAD"); ok("HEAD", r.status == 200 and r.raw == b"" and r.headers["content-length"] in ("4", None) and r.headers["etag"] == tag, r.headers)  # Cloudflare leaves the length out.
+    r = at("ada", "/site/", "HEAD"); ok("HEAD", r.status == 200 and r.raw == b"" and r.headers["content-length"] in ("4", None) and r.headers["etag"] in (tag, None), r.headers)  # Cloudflare leaves the length and the tag out.
     ok("other methods", at("ada", "/site/", "POST").status == 405 and at("ada", "/site/", "DELETE").status == 405)
     # The platform resolves dots before we see them, which only leads to other pages of the same person.
     ok("dots stay at one address", at("ada", "/site/%2e%2e/many/f1.txt").body == "1" and at("ada", "/%2e%2e/").body == at("ada", "/").body)
@@ -347,7 +347,8 @@ try:
     ok("a late one is added on", one("SELECT views FROM day_totals WHERE project = ?", fid) == 5)
 
     # --- What the timer clears away ----------------------------------------------------------------------------------
-    sql("UPDATE objects SET check_at = 1 WHERE check_at > 0"); tick()
+    # No pictures now: each has a row before its bytes are there.
+    sql("UPDATE projects SET preview_due_at = 0"); sql("UPDATE objects SET check_at = 1 WHERE check_at > 0"); tick()
     used = {r["key"] for r in sql("SELECT key FROM version_files UNION SELECT key FROM uploads WHERE key IS NOT NULL UNION SELECT picture_key FROM people WHERE picture_key IS NOT NULL")}
     for _ in range(3): tick()
     ok("what is used stays, the rest goes", bucket() == used == {r["key"] for r in sql("SELECT key FROM objects")}, (len(bucket()), len(used), len(sql("SELECT key FROM objects"))))
@@ -502,11 +503,11 @@ try:
     # A picture of a page, for when there are any: this one is a file that is there already.
     key = one("SELECT f.key FROM version_files f JOIN projects p ON p.current = f.version WHERE p.id = ?", front)
     ok("no picture of a page yet", ivy.get("/projects/front/preview/").status == 404); sql("UPDATE projects SET preview_key = ?, preview_type = 'image/png' WHERE id = ?", key, front)
-    r = ivy.get("/projects/front/preview/"); ok("a picture of a page", r.status == 200 and r.raw and r.headers["content-type"] == "image/png" and "/projects/front/preview/?v=" in page(ivy, "/").body and joe.get("/projects/front/preview/").status == 404 and Browser().get("/projects/front/preview/").status == 302, r); sql("UPDATE projects SET preview_key = '' WHERE id = ?", front)
+    r = ivy.get("/projects/front/preview/"); ok("a picture of a page", r.status == 200 and r.raw and r.headers["content-type"] == "image/png" and "/projects/front/preview/?v=" in page(ivy, "/").body and joe.get("/projects/front/preview/").status == 404 and Browser().get("/projects/front/preview/").status == 302, r); sql("UPDATE projects SET preview_key = NULL WHERE id = ?", front)
 
     # --- Someone else's project, at every address ----------------------------------------------------------------------
     now_at = ivy.versions("front")[1]["id"]; state = lambda: (sql("SELECT * FROM projects WHERE person = ? ORDER BY id", IV), sql("SELECT * FROM versions WHERE project = ? ORDER BY id", front), sql("SELECT * FROM grants ORDER BY project, email"), sql("SELECT * FROM people WHERE id = ?", IV))
-    was = state(); POSTS = [f"/projects/front/{x}/" for x in ["details", "visibility", "share", "unshare", "view-link", "delete"]] + [f"/projects/front/history/{now_at}/{x}/" for x in ["restore", "undo", "keep", "drop"]]
+    was = state(); POSTS = [f"/projects/front/{x}/" for x in ["details", "visibility", "share", "unshare", "view-link", "delete", "preview/refresh"]] + [f"/projects/front/history/{now_at}/{x}/" for x in ["restore", "undo", "keep", "drop"]]
     F = {"title": "mine", "slug": "mine", "visibility": "private", "email": "joe@example.com", "confirm_token": ivy.do("delete_token", "front"), "name": "x"}
     for t in OWN + ["preview/"]:
         path = f"/projects/front/{t}".replace(str(first), str(now_at)); r = joe.get(path); ok(f"not joe's: {path}", r.status == 404 and "front" not in r.body, r); r = Browser().get(path); ok(f"not nobody's: {path}", r.status == 302 and r.to.startswith("/login/?next=%2Fprojects%2Ffront%2F"), r)
@@ -624,7 +625,7 @@ try:
     r = gus.ask("publish", "never", files=[{"path": "index.html", "text": "FAIL THIS PUT"}, {"path": "a.txt", "text": "a"}], visibility="public")
     ok("also the first one of a project", r.status == 500 and not gus.project("never") and at("gus", "/never/").status == 404, r)
     ok("and nothing changed", at("gus", "/fast/").body == "one" and at("gus", "/fast/f100.txt").body == "n100" and (gus.do("versions", "fast"), one("SELECT updated_at FROM projects WHERE slug = 'fast'")) == before)
-    sql("UPDATE objects SET check_at = 1 WHERE check_at > 0")
+    sql("UPDATE projects SET preview_due_at = 0"); sql("UPDATE objects SET check_at = 1 WHERE check_at > 0")
     for _ in range(8): tick()
     ok("what was written of them is cleared away", bucket() == {r["key"] for r in sql("SELECT key FROM objects")} and at("gus", "/fast/f7.txt").body == "n7", len(bucket()))
     gus.publish("fast", {"index.html": "two"}, mode="patch"); ok("and publishing goes on", at("gus", "/fast/").body == "two")

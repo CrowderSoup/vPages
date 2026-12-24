@@ -91,6 +91,7 @@ pub fn dashboard_post(c: Ctx) -> artery.Response needs { Db, Files, artery.Reque
             _ => missing_page(c),
         }
     }
+    if parts.len() == 4 && parts[2] == "preview" && parts[3] == "refresh" { return save_refresh(c, p)? }
     if parts.len() == 5 && parts[2] == "history" { return history_post(c, p, f, std.num.parse_i64(parts[3]) ?? 0, parts[4])? }
     missing_page(c)
 }
@@ -138,6 +139,14 @@ priv fn save_details(c: Ctx, p: Project, f: Form) -> artery.Response needs { Db,
     let notes: Vec<Note> = [Note { words: "Name saved." }]
     for w in warnings { notes.push(Note { level: "warning", words: w.clone() }) }
     on_to(c, "/projects/${text_at(parsed(o.done()) ?? std.json.Value.Null, "slug") ?? p.slug}/?tab=settings", notes, "")?
+}
+
+priv fn save_refresh(c: Ctx, p: Project) -> artery.Response needs { Db, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let note = { refresh_preview(c, p)?; Note { words: "Preview refresh queued." } } catch {
+        Refused { why } => Note { level: "error", words: why.clone() },
+        artery.BindingError { binding, reason } => fail artery.BindingError { binding: binding.clone(), reason: reason.clone() },
+    }
+    on_to(c, "/projects/${p.slug}/", [note], "")?
 }
 
 priv fn save_visibility(c: Ctx, p: Project, f: Form) -> artery.Response needs { Db, artery.Crypto, artery.Vars } fails { artery.BindingError } {

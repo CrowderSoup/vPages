@@ -16,13 +16,15 @@ class Provider:
         self.codes, self.tokens, self.asked = {}, {}, []
         # It takes email too, and answers with this status.
         self.letters, self.mail_status = [], 200
+        # Asked for by a page while its picture was taken, which should never happen.
+        self.hits = []
         self.person = {"sub": "sub-ada", "preferred_username": "ada", "name": "Ada Lovelace", "email": "ada@example.com", "email_verified": True}
         # What to get wrong: claims to change in the ID token, its header, which key signs, what /userinfo says.
         self.wrong = {}
         me = self
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *a): pass
-            def do_GET(self): me.get(self)
+            def do_GET(self): me.hits.append(self.path) if self.path.startswith("/hit") else None; me.get(self)
             def do_POST(self): me.post(self)
         self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
