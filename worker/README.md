@@ -15,6 +15,7 @@ npm test                  # unit tests
 python dev/check.py       # everything else: its own server on 8820, with an empty database in a temporary folder
 python dev/browser.py OUT  # clicks through the dashboard in Chrome, with pictures of every page in OUT
 python dev/check_mcp.py   # MCP and OAuth, on 8830. With the `mcp` package it runs the official client too
+VPAGES_CHECK_PORT=8840 python dev/check.py   # any of the three on another port, and the one after it
 python dev/oidc.py &      # a stand-in for the sign-in server, on 8821
 npm run dev               # http://localhost:8820, and http://<handle>.localhost:8820
 ```
@@ -49,7 +50,7 @@ Stopping anywhere before 3 changes nothing for readers. The timer deletes what i
 
 ## Apps
 
-An app finds everything from `<origin>/mcp`: it registers itself, a person says yes at `/o/authorize/`, and it gets an access token for an hour and a refresh token for 30 days. Every refresh gives a new pair. A code or refresh token that is used twice ends the connection, except when two refreshes come within 20 seconds of each other: then only the first gets something. People see and disconnect their apps at `/_settings/mcp/`.
+An app finds everything from `<origin>/mcp`: it registers itself, a person says yes at `/o/authorize/`, and it gets an access token for an hour and a refresh token for 30 days. A refresh gives a new access token and the same refresh token, whose 30 days start over, because several agents can share one connection. The access tokens before it keep their hour. A code that is used twice ends the connection. People see and disconnect their apps at `/_settings/mcp/`.
 
 `dev/django_tools.json` is what the Django app's `tools/list` said, for `dev/check_mcp.py` to compare with.
 

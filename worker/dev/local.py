@@ -3,7 +3,7 @@ import base64, concurrent.futures, glob, hashlib, hmac, http.client, json, os, r
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PORT, IDP = 8820, 8821
+PORT = int(os.environ.get("VPAGES_CHECK_PORT") or 8820); IDP = PORT + 1
 ORIGIN, PAGES = f"http://localhost:{PORT}", f"localhost:{PORT}"
 STATE = tempfile.mkdtemp(prefix="vpages-check-", dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None)
 D1 = "00000000-0000-4000-8000-000000000000"
@@ -83,6 +83,7 @@ class Person(Browser):
 
 
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("VPAGES_")}; ENV.pop("CLOUDFLARE_API_TOKEN", None)
+ENV |= {"VPAGES_ORIGIN": ORIGIN, "VPAGES_PAGES_DOMAIN": PAGES, "VPAGES_ISSUER": f"http://localhost:{IDP}"}
 def cf(*args): return subprocess.run(["npx", "--no-install", "cf", *args], cwd=STATE, env={**ENV, "VPAGES_DEV": "1"}, capture_output=True, text=True)
 def files(kind): return [p for p in glob.glob(f"{STATE}/.cloudflare/**/miniflare-{kind}/*.sqlite", recursive=True) if "metadata" not in p]
 def sql(text, *p, kind="D1DatabaseObject"):
