@@ -50,7 +50,7 @@ priv fn read_ask(c: Ctx) -> Ask needs { Db, artery.RequestData } fails { Stop, a
 /// Whoever isn't signed in does that first, and comes back to the same question.
 priv fn need_person_here(c: Ctx) needs { artery.RequestData } fails { Stop } {
     if c.signed_in() { return }
-    let back = "/o/authorize/?${c.req.query_string()}"
+    let back = "${c.req.path()}?${c.req.query_string()}"
     if back.len() > MAX_BACK { fail Stop { res: say(c, 200, "Sign in first", "Then go back to the app and connect it again.", "/login/", "Sign in") } }
     fail Stop { res: go("/login/?next=${artery.url_encode(back)}") }
 }
@@ -82,7 +82,7 @@ pub fn decide(c: Ctx) -> artery.Response needs { Db, artery.RequestData, artery.
         q = "code=$code"
     }
     if ask.state.len() > 0 { q.push("&state=${artery.url_encode(ask.state)}") }
-    let res = go(with_query(ask.redirect, "$q&iss=${artery.url_encode("${c.origin}/o")}"))
+    let res = go(with_query(ask.redirect, "$q&iss=${artery.url_encode(c.issuer())}"))
     no_store(mut res)
     res.headers.set("referrer-policy", "no-referrer")
     res
@@ -96,7 +96,7 @@ pub struct LinkedApp { pub client: str, pub name: str, pub place: str, pub since
 
 pub fn linked_apps(c: Ctx) -> Vec<LinkedApp> needs { Db } fails { artery.BindingError } {
     let out: Vec<LinkedApp> = []
-    for r in Db.query("SELECT a.id, a.name, MIN(g.made_at) AS since, MAX(g.used_at) AS used, g.redirect FROM oauth_grants g JOIN oauth_clients a ON a.id = g.client WHERE g.person = ?1 AND g.ended = 0 AND EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.grant_id = g.id AND t.used_at = 0 AND t.expires_at > ?2) GROUP BY a.id ORDER BY used DESC, a.id", [int(c.person.id), int(c.now)])? {
+    for r in Db.query("SELECT a.id, a.name, MIN(g.made_at) AS since, MAX(g.used_at) AS used, g.redirect FROM oauth_grants g JOIN oauth_clients a ON a.id = g.client WHERE g.person = ?1 AND g.ended = 0 AND EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.grant_id = g.id AND t.expires_at > ?2) GROUP BY a.id ORDER BY used DESC, a.id", [int(c.person.id), int(c.now)])? {
         out.push(LinkedApp { client: r.text("id"), name: app_name(r.text("name")), place: place_of(r.text("redirect")), since: r.int("since"), used: r.int("used") })
     }
     out

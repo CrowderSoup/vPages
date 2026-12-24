@@ -30,7 +30,7 @@ CREATE TABLE oauth_grants (
 	resource TEXT NOT NULL,
 	made_at INTEGER NOT NULL,
 	used_at INTEGER NOT NULL,
-	-- 1 when it is over: disconnected, revoked, or a code or token was used twice.
+	-- 1 when it is over: disconnected, revoked, or its code was used twice.
 	ended INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 CREATE INDEX oauth_grants_person ON oauth_grants (person, client);
@@ -40,24 +40,18 @@ CREATE TABLE oauth_tokens (
 	hash TEXT PRIMARY KEY,
 	kind TEXT NOT NULL CHECK (kind IN ('access', 'refresh')),
 	grant_id TEXT NOT NULL REFERENCES oauth_grants (id) ON DELETE CASCADE,
-	-- The code or refresh token it was given for, as its hash.
-	parent TEXT NOT NULL,
 	made_at INTEGER NOT NULL,
-	expires_at INTEGER NOT NULL,
-	-- When a refresh token was used. It stays until it would have expired, so that using it again is noticed.
-	used_at INTEGER NOT NULL DEFAULT 0
+	expires_at INTEGER NOT NULL
 ) WITHOUT ROWID;
--- One code or refresh token gives one of each, however many ask at once.
-CREATE UNIQUE INDEX oauth_tokens_parent ON oauth_tokens (parent, kind);
-CREATE INDEX oauth_tokens_grant ON oauth_tokens (grant_id);
+-- One refresh token for as long as the connection lasts, and as many access tokens as it was asked for.
+CREATE UNIQUE INDEX oauth_tokens_refresh ON oauth_tokens (grant_id) WHERE kind = 'refresh';
+CREATE INDEX oauth_tokens_grant ON oauth_tokens (grant_id, made_at);
 CREATE INDEX oauth_tokens_expires ON oauth_tokens (expires_at);
 
--- Using up what a token was given for is part of the statement that writes the token. The access token before it only
--- works two minutes more, for requests that are on their way.
+-- Using up the code is part of the statement that writes what it gives. Refreshing only renews the row of the refresh
+-- token, so this runs once.
 CREATE TRIGGER oauth_given AFTER INSERT ON oauth_tokens WHEN NEW.kind = 'refresh' BEGIN
-	UPDATE oauth_grants SET code_used_at = NEW.made_at WHERE id = NEW.grant_id AND code = NEW.parent;
-	UPDATE oauth_tokens SET used_at = NEW.made_at WHERE hash = NEW.parent;
-	UPDATE oauth_tokens SET expires_at = NEW.made_at + 120 WHERE grant_id = NEW.grant_id AND kind = 'access' AND parent != NEW.parent AND expires_at > NEW.made_at + 120;
+	UPDATE oauth_grants SET code_used_at = NEW.made_at WHERE id = NEW.grant_id;
 END;
 
 CREATE TRIGGER oauth_ended AFTER UPDATE OF ended ON oauth_grants WHEN NEW.ended = 1 BEGIN

@@ -1,15 +1,23 @@
 /// The OAuth 2.1 server for apps that use MCP: any app registers itself, a person says yes to it, and it gets a code and then
-/// tokens. PKCE always. What is only good once is spent by the statement that writes what it gives (see the triggers in
+/// tokens. PKCE always. A code is spent by the statement that writes what it gives (see the trigger in
 /// migrations/0002_oauth.sql), so asking twelve times at once gives nothing twice.
+///
+/// Refresh tokens don't rotate, as in vJournal and vTodo: several agents share one connection, and one that never got its
+/// answer asks again. A refresh gives a new access token and the same refresh token, whose 30 days start over.
 namespace vpages
 
 const SCOPE: str = "vpages"
 const CODE_SECONDS: i64 = 60
 const ACCESS_SECONDS: i64 = 3600
 const REFRESH_SECONDS: i64 = 2592000
-/// Two processes of one app often refresh with the same token at the same moment. The second gets nothing, but until this
-/// long after the first it isn't taken for a thief either.
-const RACE_SECONDS: i64 = 20
+/// A refresh never cuts short the access token before it: another agent may be using that one, and nothing tells us. Only
+/// when a connection has more than this many does the oldest one get two more minutes instead of its hour. Whoever held
+/// it refreshes, as after any hour, and isn't logged out.
+const ACCESS_FULL: i64 = 50
+const ACCESS_LEFT: i64 = 120
+/// And never more than this many that work. That takes 150 refreshes in two minutes, which is a program gone wrong. It is
+/// told to wait, and what the others hold keeps working.
+const ACCESS_MOST: i64 = 200
 
 const MAX_REDIRECTS: u64 = 10
 const MAX_REGISTRATION: u64 = 20000
@@ -135,13 +143,21 @@ priv fn metadata(json: str) -> artery.Response {
     res
 }
 
-/// RFC 8414. The issuer is the address it was asked for at, as it has to be.
-priv fn server_metadata(c: Ctx, issuer: str) -> artery.Response {
+/// Who we say we are. The issuer in the metadata has to be the address it was asked for at (RFC 8414), and an app also
+/// compares it with the `iss` that comes with the code (RFC 9207). There are two such addresses, so each has a page of its
+/// own to say yes on, and that page knows which one the app started from. It is another path and not a query, because the
+/// official client puts its own "?" behind whatever it is given.
+pub fn Ctx.issuer(c: Ctx) -> str { if c.req.path() == ROOT_AUTHORIZE { c.origin.clone() } else { "${c.origin}/o" } }
+
+const ROOT_AUTHORIZE: str = "/authorize/"
+
+/// RFC 8414.
+priv fn server_metadata(c: Ctx, issuer: str, authorize: str) -> artery.Response {
     let at = "${c.origin}/o"
     let methods = json_texts(["none", "client_secret_basic", "client_secret_post"])
     let o = Obj.new()
     o.text("issuer", issuer)
-    o.text("authorization_endpoint", "$at/authorize/")
+    o.text("authorization_endpoint", "${c.origin}$authorize")
     o.text("token_endpoint", "$at/token/")
     o.text("registration_endpoint", "$at/register/")
     o.text("revocation_endpoint", "$at/revoke_token/")
@@ -173,7 +189,7 @@ pub fn oauth_route(c: Ctx) -> Option<artery.Response> needs { Db, Files, artery.
     if path == "/mcp" || path == "/mcp/" { return .Some(mcp(c)?) }
     let post = c.req.method == "POST"
     match path {
-        "/o/authorize/" => return .Some(if post { decide(c)? } else { authorize(c)? }),
+        "/o/authorize/" | "/authorize/" => return .Some(if post { decide(c)? } else { authorize(c)? }),
         _ => {}
     }
     if path == "/o/token/" || path == "/o/register/" || path == "/o/revoke_token/" {
@@ -187,8 +203,8 @@ pub fn oauth_route(c: Ctx) -> Option<artery.Response> needs { Db, Files, artery.
     if post { return .None }
     match path {
         "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/mcp" => .Some(resource_metadata(c)),
-        "/.well-known/oauth-authorization-server" => .Some(server_metadata(c, c.origin)),
-        "/.well-known/oauth-authorization-server/o" | "/o/.well-known/oauth-authorization-server" => .Some(server_metadata(c, "${c.origin}/o")),
+        "/.well-known/oauth-authorization-server" => .Some(server_metadata(c, c.origin, ROOT_AUTHORIZE)),
+        "/.well-known/oauth-authorization-server/o" | "/o/.well-known/oauth-authorization-server" => .Some(server_metadata(c, "${c.origin}/o", "/o/authorize/")),
         _ => .None,
     }
 }
@@ -330,7 +346,7 @@ priv fn from_code(c: Ctx, client: Client) -> artery.Response needs { Db, artery.
     let challenge = hash(verifier)?
     // Someone who has the code but not the rest doesn't use it up.
     let to = c.req.form("redirect_uri") ?? ""
-    if give(c, code, "g.code = ?1 AND g.code_used_at = 0 AND g.code_until > ?2 AND g.client = ?3 AND g.redirect = ?6 AND g.challenge = ?7", [text(client.id), text(to), text(challenge)])? is .Some(res) { return res }
+    if give(c, client, new_secret()?, "g.code = ?5 AND g.code_used_at = 0 AND g.code_until > ?1 AND g.redirect = ?6 AND g.challenge = ?7", [text(code), text(to), text(challenge)])? is .Some(res) { return res }
     // Used before, by someone who knows all of it: one of the two isn't the app, and there's no telling which.
     let used = Db.query("SELECT id FROM oauth_grants WHERE code = ? AND client = ? AND redirect = ? AND challenge = ? AND code_used_at > 0", [text(code), text(client.id), text(to), text(challenge)])?
     if used.len() == 1 { end_grant(used[0].text("id"))? }
@@ -338,20 +354,26 @@ priv fn from_code(c: Ctx, client: Client) -> artery.Response needs { Db, artery.
 }
 
 priv fn from_refresh(c: Ctx, client: Client) -> artery.Response needs { Db, artery.Crypto } fails { artery.BindingError } {
-    let old = hash(c.req.form("refresh_token") ?? "")?
-    if give(c, old, "EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.hash = ?1 AND t.grant_id = g.id AND t.kind = 'refresh' AND t.used_at = 0 AND t.expires_at > ?2) AND g.client = ?3 AND ?6 = '' AND ?7 = ''", [text(client.id), text(""), text("")])? is .Some(res) { return res }
-    let used = Db.query("SELECT t.grant_id FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id WHERE t.hash = ? AND t.kind = 'refresh' AND t.used_at > 0 AND t.used_at < ? AND g.client = ?", [text(old), int(c.now - RACE_SECONDS), text(client.id)])?
-    if used.len() == 1 { end_grant(used[0].text("grant_id"))? }
-    problem(400, "invalid_grant", "This refresh token can't be used. Connect again.")
+    let refresh = c.req.form("refresh_token") ?? ""
+    let its = "(SELECT grant_id FROM oauth_tokens WHERE hash = ?3 AND kind = 'refresh' AND expires_at > ?1)"
+    let res = give(c, client, refresh, "g.id = $its AND (SELECT COUNT(*) FROM oauth_tokens WHERE grant_id = g.id AND kind = 'access' AND expires_at > ?1) < $ACCESS_MOST", [])?
+    // Also after a no, so that there is room again two minutes later.
+    let _ = Db.run("UPDATE oauth_tokens SET expires_at = ?1 + $ACCESS_LEFT WHERE grant_id = (SELECT grant_id FROM oauth_tokens WHERE hash = ?2 AND kind = 'refresh') AND kind = 'access' AND made_at < ?1 AND expires_at > ?1 + $ACCESS_LEFT AND hash NOT IN (SELECT n.hash FROM oauth_tokens n WHERE n.grant_id = oauth_tokens.grant_id AND n.kind = 'access' ORDER BY n.made_at DESC LIMIT $ACCESS_FULL)", [int(c.now), text(hash(refresh)?)])?
+    if res is .Some(r) { return r }
+    let good = Db.query("SELECT 1 FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id AND g.ended = 0 AND g.client = ? JOIN people p ON p.id = g.person AND p.off = 0 WHERE t.hash = ? AND t.kind = 'refresh' AND t.expires_at > ?", [text(client.id), text(hash(refresh)?), int(c.now)])?
+    if good.len() == 0 { return problem(400, "invalid_grant", "This refresh token can't be used. Connect again.") }
+    let wait = problem(429, "temporarily_unavailable", "This connection was refreshed too often. Wait two minutes.")
+    wait.headers.set("retry-after", "$ACCESS_LEFT")
+    wait
 }
 
-/// An access and a refresh token in place of `spent`, if `good` holds for its grant at that moment. ?1 is `spent`, ?2 now,
-/// ?3 the app, ?6 and ?7 whatever else `good` needs.
-priv fn give(c: Ctx, spent: str, good: str, about: Vec<artery.Value>) -> Option<artery.Response> needs { Db, artery.Crypto } fails { artery.BindingError } {
+/// A new access token, and `refresh` with its 30 days from now, if `good` holds for the grant at that moment. In `good`, ?1 is
+/// now, ?3 the hash of `refresh`, and `about` starts at ?5.
+priv fn give(c: Ctx, client: Client, refresh: str, good: str, about: Vec<artery.Value>) -> Option<artery.Response> needs { Db, artery.Crypto } fails { artery.BindingError } {
     let access = new_secret()?
-    let refresh = new_secret()?
-    let made = Db.query("INSERT OR IGNORE INTO oauth_tokens (hash, kind, grant_id, parent, made_at, expires_at) SELECT k.hash, k.kind, g.id, ?1, ?2, ?2 + k.lasts FROM oauth_grants g JOIN people p ON p.id = g.person AND p.off = 0, (SELECT ?4 AS hash, 'access' AS kind, $ACCESS_SECONDS AS lasts UNION ALL SELECT ?5, 'refresh', $REFRESH_SECONDS) k WHERE g.ended = 0 AND $good RETURNING hash",
-        [text(spent), int(c.now), about[0].clone(), text(hash(access)?), text(hash(refresh)?), about[1].clone(), about[2].clone()])?
+    let values = [int(c.now), text(hash(access)?), text(hash(refresh)?), text(client.id)].to_vec()
+    for a in about { values.push(a.clone()) }
+    let made = Db.query("INSERT INTO oauth_tokens (hash, kind, grant_id, made_at, expires_at) SELECT k.hash, k.kind, g.id, ?1, ?1 + k.lasts FROM oauth_grants g JOIN people p ON p.id = g.person AND p.off = 0, (SELECT ?2 AS hash, 'access' AS kind, $ACCESS_SECONDS AS lasts UNION ALL SELECT ?3, 'refresh', $REFRESH_SECONDS) k WHERE g.client = ?4 AND g.ended = 0 AND $good ON CONFLICT (hash) DO UPDATE SET expires_at = excluded.expires_at RETURNING hash", values)?
     if made.len() != 2 { return .None }
     let o = Obj.new()
     o.text("access_token", access)

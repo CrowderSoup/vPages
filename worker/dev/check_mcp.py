@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from oidc import Provider
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PORT, IDP = 8830, 8831
+PORT = int(os.environ.get("VPAGES_CHECK_PORT") or 8830); IDP = PORT + 1
 ORIGIN, PAGES = f"http://localhost:{PORT}", f"localhost:{PORT}"
 # Not next to the folders of dev/check.py, which someone may clear away while this runs.
 os.makedirs(SCRATCH := os.path.join("/tmp/opencode" if os.path.isdir("/tmp/opencode") else tempfile.gettempdir(), "vpages-mcp"), exist_ok=True)
@@ -160,10 +160,18 @@ def check_oauth(ada, bob):
     # --- What it says about itself -----------------------------------------------------------------------------------
     for path in ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"]:
         r = send("GET", path); ok(path, r.status == 200 and r.json == {"resource": RESOURCE, "authorization_servers": [f"{ORIGIN}/o"], "scopes_supported": ["vpages"], "bearer_methods_supported": ["header"]} and r.headers["access-control-allow-origin"] == "*", r)
-    for path, issuer in [("/.well-known/oauth-authorization-server", ORIGIN), ("/.well-known/oauth-authorization-server/o", f"{ORIGIN}/o"), ("/o/.well-known/oauth-authorization-server", f"{ORIGIN}/o")]:
+    for path, issuer, yes in [("/.well-known/oauth-authorization-server", ORIGIN, "/authorize/"), ("/.well-known/oauth-authorization-server/o", f"{ORIGIN}/o", "/o/authorize/"), ("/o/.well-known/oauth-authorization-server", f"{ORIGIN}/o", "/o/authorize/")]:
         r = send("GET", path); m = r.json
-        ok(path, m["issuer"] == issuer and [m[k] for k in ["authorization_endpoint", "token_endpoint", "registration_endpoint", "revocation_endpoint"]] == [f"{ORIGIN}/o/{p}/" for p in ["authorize", "token", "register", "revoke_token"]] and m["code_challenge_methods_supported"] == ["S256"] and m["response_types_supported"] == ["code"] and m["grant_types_supported"] == ["authorization_code", "refresh_token"] and m["token_endpoint_auth_methods_supported"] == ["none", "client_secret_basic", "client_secret_post"] and m["authorization_response_iss_parameter_supported"], m)
-    for path in ["/.well-known/openid-configuration", "/.well-known/oauth-protected-resource/x", "/o/applications/", "/o/applications/register/", "/o/introspect/", "/o/token"]: ok(f"no {path}", send("GET", path).status == 404)
+        ok(path, m["issuer"] == issuer and m["authorization_endpoint"] == ORIGIN + yes and [m[k] for k in ["token_endpoint", "registration_endpoint", "revocation_endpoint"]] == [f"{ORIGIN}/o/{p}/" for p in ["token", "register", "revoke_token"]] and m["code_challenge_methods_supported"] == ["S256"] and m["response_types_supported"] == ["code"] and m["grant_types_supported"] == ["authorization_code", "refresh_token"] and m["token_endpoint_auth_methods_supported"] == ["none", "client_secret_basic", "client_secret_post"] and m["authorization_response_iss_parameter_supported"], m)
+        # What a strict app does with it: the `iss` it gets back has to be the issuer it read.
+        app = App(); url = lambda **more: m["authorization_endpoint"] + "?" + app.asks(**more).split("?", 1)[1]
+        got = [where(ada.form(url(), {"answer": a}).to) for a in ["yes", "no"]]; ok(f"{path}: the same issuer with a yes and a no", "code" in got[0] and got[1]["error"] == "access_denied" and [g["iss"] for g in got] == [m["issuer"]] * 2, got)
+        ok(f"{path}: and its code works", app.take(app.swap(where(ada.form(url(), {"answer": "yes"}).to)["code"])).works())
+        b = Browser(); back = url(); r = b.get(b.get(back).to); c = http.client.HTTPConnection("127.0.0.1", IDP); u = urlsplit(r.to); c.request("GET", f"{u.path}?{u.query}"); r = b.get(R(c.getresponse()).to)
+        ok(f"{path}: also after signing in on the way", r.to == back[len(ORIGIN):] and where(b.form(r.to, {"answer": "yes"}).to)["iss"] == m["issuer"], r)
+        r = ada.form(url(), {"answer": "yes"}, origin="https://evil.example", sec_fetch_site="cross-site"); ok(f"{path}: not from another site", r.status == 403 and not r.to, r)
+    r = send("GET", "/.well-known/oauth-protected-resource"); ok("the way we point to leads to a document of that issuer", [send("GET", f"/.well-known/oauth-authorization-server{urlsplit(s).path}").json["issuer"] for s in r.json["authorization_servers"]] == r.json["authorization_servers"], r)
+    for path in ["/.well-known/openid-configuration", "/.well-known/oauth-protected-resource/x", "/.well-known/oauth-authorization-server/mcp", "/.well-known/openid-configuration/o", "/o/.well-known/openid-configuration", "/o/applications/", "/o/applications/register/", "/o/introspect/", "/o/token"]: ok(f"no {path}", send("GET", path).status == 404)
     for path in ["/mcp", "/o/token/", "/.well-known/oauth-protected-resource"]: ok(f"not at a person's address: {path}", send("GET", path, host=f"ada.{PAGES}").status == 404)
 
     # --- Registering -------------------------------------------------------------------------------------------------
@@ -188,7 +196,7 @@ def check_oauth(ada, bob):
     tick(); ok("the timer forgets apps nobody connected", one("SELECT COUNT(*) FROM oauth_clients WHERE id LIKE 'flood%'") == 0 and register().status == 201)
     n = one("SELECT COUNT(*) FROM oauth_clients")
     sql("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000) INSERT INTO oauth_clients (id, redirects, method, made_at) SELECT 'flood' || i, '[]', 'none', unixepoch() - 3700 FROM n")
-    full = register().status; tick(); ok("a full list is half empty again after an hour, without losing newer ones", full == 429 and one("SELECT COUNT(*) FROM oauth_clients") == 5000 and one("SELECT COUNT(*) FROM oauth_clients WHERE id NOT LIKE 'flood%'") == n and register().status == 201)
+    full = register().status; tick(); ok("a full list is half empty again after an hour, without losing newer ones", full == 429 and one("SELECT COUNT(*) FROM oauth_clients WHERE used_at = 0") == 5000 and one("SELECT COUNT(*) FROM oauth_clients WHERE id NOT LIKE 'flood%'") == n and register().status == 201)
     sql("DELETE FROM oauth_clients WHERE id LIKE 'flood%'")
 
     # --- Asking ------------------------------------------------------------------------------------------------------
@@ -231,7 +239,7 @@ def check_oauth(ada, bob):
     # Signed out: to sign in and back, at the stand-in for the sign-in server.
     b = Browser(); ask = App(client_name="Later", redirect_uris=["http://localhost:7/cb"]); url = ask.asks(state="s" * 1200)
     r = b.get(url); ok("signed out: first sign in", r.status == 302 and r.to == "/login/?next=" + quote(url, safe=""), r)
-    r = b.get(b.get(r.to).to if False else r.to); c = http.client.HTTPConnection("127.0.0.1", IDP); u = urlsplit(r.to); c.request("GET", f"{u.path}?{u.query}"); r = b.get(R(c.getresponse()).to)
+    r = b.get(r.to); c = http.client.HTTPConnection("127.0.0.1", IDP); u = urlsplit(r.to); c.request("GET", f"{u.path}?{u.query}"); r = b.get(R(c.getresponse()).to)
     ok("and then back to the question", r.status == 302 and r.to == url and "Connect Later to vPages?" in html.unescape(b.get(r.to).body), r)
     r = Browser().form(url, {"answer": "yes"}); ok("an answer without being signed in", r.status == 302 and r.to.startswith("/login/?next="), r)
     r = Browser().get(ask.asks(state="s" * 3000)); ok("too long to come back to", r.status == 200 and "Sign in first" in r.body, r)
@@ -259,14 +267,33 @@ def check_oauth(ada, bob):
     ok("someone else's refresh token", form("/o/token/", {"grant_type": "refresh_token", "refresh_token": old, "client_id": other.id}).status == 400 and app.works())
     r = app.renew(scope="vpages admin"); ok("more than was agreed to", r.status == 400 and r.json["error"] == "invalid_scope", r)
     r = app.renew(resource="https://evil.example/mcp"); ok("refreshing for another place", r.status == 400 and r.json["error"] == "invalid_target", r)
-    app.take(app.renew(resource=RESOURCE)); ok("refreshed", app.token != first and app.refresh != old and app.works())
-    left = one("SELECT expires_at FROM oauth_tokens WHERE hash = ?", sha(first)) - time.time(); ok("the token before works two minutes more", app.works(first) and 100 < left <= 121, left)
-    r = app.renew(old); ok("the same one again right away gives nothing, and ends nothing", r.status == 400 and app.works(), r)
-    sql("UPDATE oauth_tokens SET used_at = used_at - 60 WHERE hash = ?", sha(old)); r = app.renew(old)
-    ok("later it ends the connection", r.status == 400 and not app.works() and app.renew().status == 400, r)
+    life = lambda token: one("SELECT expires_at FROM oauth_tokens WHERE hash = ?", sha(token)) - time.time()
+    count = lambda a: one("SELECT COUNT(*) FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id WHERE t.kind = 'access' AND g.client = ?", a.id)
+    sql("UPDATE oauth_tokens SET expires_at = ? WHERE hash = ?", int(time.time()) + 100, sha(old)); r = app.renew(resource=RESOURCE); m = r.json
+    ok("refreshed: a new access token, the same refresh token", r.status == 200 and m["access_token"] != first and m["refresh_token"] == old and m["expires_in"] == 3600 and app.works(m["access_token"]), r)
+    ok("its 30 days start over", 2591990 < life(old) <= 2592000, life(old))
+    ok("the token before keeps its hour", app.works(first) and life(first) > 3500, life(first))
+    again = app.renew(); ok("the reply was lost: asking again works, and nothing ends", again.status == 200 and again.json["refresh_token"] == old and all(app.works(t) for t in [first, m["access_token"], again.json["access_token"]]), again)
     for round in range(3):
-        app = App(ada); got = together([lambda: app.renew() for _ in range(12)]); won = [r for r in got if r.status == 200]
-        ok(f"12 refreshes at once: one gets tokens, and they work {round}", len(won) == 1 and app.works(won[0].json["access_token"]) and one("SELECT COUNT(*) FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id WHERE g.client = ?", app.id) == 4, got)
+        app = App(ada); got = together([lambda: app.renew() for _ in range(12)]); tokens = {r.json.get("access_token") for r in got}
+        ok(f"12 refreshes at once all work {round}", all(r.status == 200 and r.json["refresh_token"] == app.refresh for r in got) and len(tokens) == 12 and all(app.works(t) and life(t) > 3500 for t in [app.token, *tokens]) and count(app) == 13, got)
+    r = app.renew(); ok("and once more after those", r.status == 200 and app.works(app.token))
+    # The bound: 50 with their full hour, 200 at all.
+    app = App(ada); tokens = [app.token] + [app.renew().json["access_token"] for _ in range(53)]
+    for i, t in enumerate(tokens): sql("UPDATE oauth_tokens SET made_at = made_at - ? WHERE hash = ?", 100 - i, sha(t))
+    new = app.renew().json["access_token"]; tokens.append(new); left = [life(t) for t in tokens]
+    ok("more than 50: the oldest get two minutes, the others keep their hour", all(100 < x <= 120 for x in left[:5]) and all(x > 3500 for x in left[5:]) and app.works(tokens[0]) and app.works(new), left)
+    ok("whoever held an old one just refreshes", app.renew().status == 200)
+    g = one("SELECT id FROM oauth_grants WHERE client = ?", app.id); n = int(time.time())
+    sql("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) INSERT INTO oauth_tokens SELECT 'full' || i, 'access', ?, ?, ? FROM n", 198 - count(app), g, n - 1, n + 3600)
+    got = together([lambda: app.renew() for _ in range(8)]); ok("200 and no more, also at once", sorted(r.status for r in got) == [200] * 2 + [429] * 6 and count(app) == 200 and all(r.headers["retry-after"] == "120" and r.json["error"] == "temporarily_unavailable" for r in got if r.status == 429), got)
+    ok("being told to wait ends nothing", app.works(new) and all(app.works(r.json["access_token"]) for r in got if r.status == 200))
+    sql("UPDATE oauth_tokens SET expires_at = expires_at - 121 WHERE grant_id = ? AND expires_at < ?", g, n + 200); r = app.renew(); ok("two minutes later there is room again", r.status == 200 and app.works(r.json["access_token"]), r)
+    tick(); ok("the timer forgets the old ones, and not the refresh token", count(app) < 60 and app.renew().status == 200, count(app))
+    # Whatever comes at the same moment, over is over.
+    app = App(ada); got = together([lambda: app.renew() for _ in range(6)] + [lambda: form("/o/revoke_token/", {"token": app.refresh, "client_id": app.id})] + [lambda: app.renew() for _ in range(5)])
+    ok("revoked while it is refreshed: nothing works after", app.renew().status == 400 and not any(app.works(r.json["access_token"]) for r in got if "access_token" in r.json) and count(app) == 0, got)
+    app = App(); code = app.code(ada); app.take(app.swap(code)); new = app.renew().json["access_token"]; app.swap(code); ok("a used code also ends what refreshing gave", not app.works(new) and app.renew().status == 400)
     app = App(ada); sql("UPDATE oauth_tokens SET expires_at = 1 WHERE hash = ?", sha(app.refresh)); ok("a refresh token that is too old", app.renew().status == 400)
     sql("UPDATE oauth_tokens SET expires_at = ? WHERE hash = ?", int(time.time()) - 1, sha(app.token)); ok("an access token that is too old", not app.works())
 
@@ -289,14 +316,15 @@ def check_oauth(ada, bob):
     ok("only for who is signed in", Browser().get("/_settings/mcp/").to.startswith(("/login/", "/accounts/login/")) and "/revoke/" not in bob.get("/_settings/mcp/").body)
     r = cat.form(f"/_settings/mcp/oauth/{two.id}/revoke/", {}, origin="https://evil.example", sec_fetch_site="cross-site"); ok("disconnecting from another site", r.status == 403 and two.works(), r)
     bob.form(f"/_settings/mcp/oauth/{two.id}/revoke/", {}); ok("disconnecting someone else's", two.works())
-    r = cat.form(f"/_settings/mcp/oauth/{two.id}/revoke/", {}); ok("disconnected at once", r.to == "/_settings/mcp/" and not two.works() and two.renew().status == 400 and one_.works() and cat.get("/_settings/mcp/").body.count("/revoke/") == 2, r)
+    extra = two.renew().json["access_token"]; r = cat.form(f"/_settings/mcp/oauth/{two.id}/revoke/", {}); ok("disconnected at once", r.to == "/_settings/mcp/" and not any(two.works(t) for t in [two.token, extra]) and two.renew().status == 400 and one_.works() and cat.get("/_settings/mcp/").body.count("/revoke/") == 2, r)
 
     # --- Locked out --------------------------------------------------------------------------------------------------
     dan = Person("dan"); app = App(dan); late = App(); code = late.code(dan); sql("UPDATE people SET off = 1 WHERE handle = 'dan'")
     r = late.swap(code); ok("locked out: a code", r.status == 400, r)
     ok("locked out: tokens", not app.works() and app.renew().status == 400)
+    ok("locked out: 12 refreshes at once", {r.status for r in together([app.renew for _ in range(12)])} == {400})
     r = dan.form(late.asks(), {"answer": "yes"}); ok("locked out: saying yes", "code=" not in r.to, r)
-    sql("UPDATE people SET off = 0 WHERE handle = 'dan'"); ok("and let in again", app.works())
+    sql("UPDATE people SET off = 0 WHERE handle = 'dan'"); ok("and let in again", app.works() and app.renew().status == 200)
     app = App(ada); sql("UPDATE oauth_grants SET resource = 'https://other.example/mcp' WHERE client = ?", app.id); ok("a token for another address", not app.works())
     n = one("SELECT COUNT(*) FROM oauth_grants"); sql("UPDATE oauth_grants SET code_until = 1"); tick(); ok("the timer forgets what is over, and nothing that works", 0 < one("SELECT COUNT(*) FROM oauth_grants") < n and one_.works() and not sql("SELECT 1 FROM oauth_grants WHERE ended = 1"))
 
@@ -499,21 +527,30 @@ def check_official(ada):
         async def set_tokens(self, t): self.tokens = t
         async def get_client_info(self): return self.info
         async def set_client_info(self, i): self.info = i
-    async def run(mode):
+    class FromRoot(httpx2.AsyncHTTPTransport):
+        """As at a server that doesn't say which issuer it trusts: the client then takes the document at the root."""
+        seen = []
+        async def handle_async_request(self, request):
+            if "oauth-protected-resource" in request.url.path: return httpx2.Response(404, request=request)
+            self.seen.append(request.url.path); return await super().handle_async_request(request)
+    async def run(mode, root=False):
         kept, came = Kept(), {}
         async def show(url): came.update(where(ada.form(url[len(ORIGIN):], {"answer": "yes"}).to))
         async def back(): return AuthorizationCodeResult(code=came["code"], state=came["state"], iss=came["iss"])
         auth = OAuthClientProvider(server_url=RESOURCE, client_metadata=OAuthClientMetadata(client_name="Official", redirect_uris=["http://localhost:3030/callback"]), storage=kept, redirect_handler=show, callback_handler=back)
-        async with httpx2.AsyncClient(auth=auth, timeout=60) as http:
+        async with httpx2.AsyncClient(auth=auth, timeout=60, **({"transport": FromRoot()} if root else {})) as http:
             async with mcp.Client(streamable_http_client(RESOURCE, http_client=http), mode=mode) as client:
+                if root:
+                    r = await client.call_tool("list", {}); return ok("official client, from the root document", not r.is_error and came["iss"] == ORIGIN and str(auth.context.oauth_metadata.authorization_endpoint) == f"{ORIGIN}/authorize/", (came.get("iss"), FromRoot.seen))
+                ok(f"official client, {mode}: its issuer", came["iss"] == f"{ORIGIN}/o" == str(auth.context.oauth_metadata.issuer), came)
                 tools = await client.list_tools(); ok(f"official client, {mode}: tools", len(tools.tools) == 16, tools)
                 r = await client.call_tool("publish", {"project": f"official-{mode}", "files": page("hello"), "visibility": "public"}); ok(f"official client, {mode}: publish", not r.is_error and r.structured_content["result"]["slug"] == f"official-{mode}", r)
                 r = await client.call_tool("list_versions", {"project": f"official-{mode}"}); ok(f"official client, {mode}: who did it", r.structured_content["result"]["versions"][0]["by"] == "Official", r)
                 r = await client.call_tool("delete", {"project": "nope-nope"}); ok(f"official client, {mode}: a refusal", r.is_error and "No project named" in r.content[0].text, r)
-                old = kept.tokens.access_token; sql("UPDATE oauth_tokens SET expires_at = 1 WHERE hash = ?", sha(old)); auth.context.token_expiry_time = 1
-                r = await client.call_tool("list", {}); ok(f"official client, {mode}: refreshes by itself", not r.is_error and kept.tokens.access_token != old, r)
-    for mode in ["legacy", "auto"]:
-        try: asyncio.run(asyncio.wait_for(run(mode), 60))
+                old, same = kept.tokens.access_token, kept.tokens.refresh_token; sql("UPDATE oauth_tokens SET expires_at = 1 WHERE hash = ?", sha(old)); auth.context.token_expiry_time = 1
+                r = await client.call_tool("list", {}); ok(f"official client, {mode}: refreshes by itself", not r.is_error and kept.tokens.access_token != old and kept.tokens.refresh_token == same, r)
+    for mode in ["legacy", "auto", "root"]:
+        try: asyncio.run(asyncio.wait_for(run("legacy", True) if mode == "root" else run(mode), 60))
         except BaseException as e: ok(f"official client, {mode}", False, repr(e) + repr(getattr(e, "exceptions", "")))
 
 
