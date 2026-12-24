@@ -52,6 +52,30 @@ export default {
 	},
 };
 
+// A Worker has 128 MB for everything it does at once, and a big request is in there a few times over. So only some of them
+// are taken in together, and the others wait a moment. Everyone asks again by themselves, because one request can't wake
+// another in a Worker.
+const BIG = 1_000_000;
+const BIG_AT_ONCE = 24_000_000;
+let big = 0;
+
+/** Does `work` when there is room for this request's body. Only for those that have shown a good token: a stranger could
+ * send theirs slowly and keep everyone else waiting. */
+async function inTurn(request, most, work) {
+	const size = Math.min(Number(request.headers.get("content-length") ?? most), most);
+	if (size <= BIG) return work();
+	for (let n = 0; big > 0 && big + size > BIG_AT_ONCE; n++) {
+		if (n === 250) return new Response("Too many big requests at once. Try again in a moment.\n", { status: 503, headers: { "retry-after": "5", "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
+		await new Promise((done) => setTimeout(done, 80 + Math.random() * 40));
+	}
+	big += size;
+	try {
+		return await work();
+	} finally {
+		big -= size;
+	}
+}
+
 async function respond(request, env, ctx, url, home) {
 	const { method } = request;
 	if (home && !["GET", "HEAD", "POST"].includes(method)) return plain(405, "Method Not Allowed\n");
@@ -61,7 +85,7 @@ async function respond(request, env, ctx, url, home) {
 	for (const name of [...headers.keys()]) if (name.startsWith(OWN)) headers.delete(name);
 	headers.set("x-vpages-now", seconds());
 	headers.set("x-vpages-static", version);
-	let body, response;
+	let response;
 	if (method === "POST") {
 		const picture = home && (url.pathname === "/_settings/" || url.pathname === "/_profile");
 		const mcp = home && /^\/mcp\/?$/.test(url.pathname);
@@ -70,13 +94,16 @@ async function respond(request, env, ctx, url, home) {
 			const first = await app.fetch(new Request(request.url, { method, headers: new Headers([...headers, ["x-vpages-bare", "1"]]) }), env, ctx);
 			if (first.status !== 204) response = first;
 		}
-		if (!response) {
-			body = await start(request, mcp ? MOST_MCP : home && url.pathname.startsWith("/_dev/") && env.DEV === "1" ? MOST_DEV : picture ? MOST_PICTURE : MOST);
+		const most = mcp ? MOST_MCP : home && url.pathname.startsWith("/_dev/") && env.DEV === "1" ? MOST_DEV : picture ? MOST_PICTURE : MOST;
+		const take = async () => {
+			const body = await start(request, most);
 			if (!body && !picture) return plain(413, "Too large\n");
 			if (!body) headers.set("x-vpages-over", "1");
-		}
+			return app.fetch(new Request(request.url, { method, headers, body }), env, ctx);
+		};
+		response ??= await (mcp ? inTurn(request, most, take) : take());
 	}
-	response ??= await app.fetch(new Request(request.url, { method, headers, body }), env, ctx);
+	response ??= await app.fetch(new Request(request.url, { method, headers }), env, ctx);
 	const out = new Headers(response.headers);
 	const file = out.get("x-vpages-file"), seen = out.get("x-vpages-view"), mail = out.has("x-vpages-mail");
 	for (const name of [...out.keys()]) if (name.startsWith(OWN)) out.delete(name);
@@ -156,10 +183,12 @@ async function upload(request, env, ctx, token) {
 	const begun = await inside(env, ctx, "upload", { body: token });
 	if (begun.status !== 200) return begun.status === 404 ? plain(404, "Not Found\n") : plain(500, "Internal Server Error\n");
 	const { id, key, most } = await begun.json();
-	const body = await start(request, most);
-	if (!body) return plain(400, "That file is over the per-file size cap.");
-	const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", body)).toHex();
-	await env.FILES.put(key, body, { httpMetadata: { contentType: "application/octet-stream" } });
-	const done = await inside(env, ctx, "uploaded", { body: JSON.stringify({ id, key, size: body.length, sha256: digest }) });
-	return done.status === 200 || done.status === 404 ? new Response(done.body, { status: done.status, headers: { "content-type": done.headers.get("content-type"), "cache-control": "no-store", "x-content-type-options": "nosniff" } }) : plain(500, "Internal Server Error\n");
+	return inTurn(request, most, async () => {
+		const body = await start(request, most);
+		if (!body) return plain(400, "That file is over the per-file size cap.");
+		const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", body)).toHex();
+		await env.FILES.put(key, body, { httpMetadata: { contentType: "application/octet-stream" } });
+		const done = await inside(env, ctx, "uploaded", { body: JSON.stringify({ id, key, size: body.length, sha256: digest }) });
+		return done.status === 200 || done.status === 404 ? new Response(done.body, { status: done.status, headers: { "content-type": done.headers.get("content-type"), "cache-control": "no-store", "x-content-type-options": "nosniff" } }) : plain(500, "Internal Server Error\n");
+	});
 }
