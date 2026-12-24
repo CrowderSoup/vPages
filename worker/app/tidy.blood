@@ -14,6 +14,7 @@ pub fn tidy(c: Ctx) -> artery.Response needs { Db, Files } fails { artery.Bindin
     // Used ones stay a while so that sending to one again is refused, and not taken for a mistake in the address.
     let _ = Db.run("DELETE FROM uploads WHERE expires_at < ?", [int(c.now)])?
     let _ = Db.run("DELETE FROM sessions WHERE expires_at < ?", [int(c.now)])?
+    tidy_oauth(c)?
     let gone = sweep(c)?
     fold_days(c)?
     artery.Response.text(200, "$gone")

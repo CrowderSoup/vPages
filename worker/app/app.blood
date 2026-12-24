@@ -44,6 +44,7 @@ priv fn dashboard(c: Ctx) -> artery.Response needs { Db, Files, artery.RequestDa
         }
     }
     if path.starts_with("/_dev/") { return dev(c)? }
+    if oauth_route(c)? is .Some(res) { return res }
     if c.req.method == "POST" {
         if path == "/logout/" { return logout(c)? }
         return missing_page(c)
