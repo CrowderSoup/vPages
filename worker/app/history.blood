@@ -44,13 +44,16 @@ pub fn list_versions(c: Ctx, ref: str) -> str needs { Db } fails { Refused, arte
 }
 
 /// Puts the files of an older version back, as a new version. Title, address and sharing stay as they are.
-pub fn restore(c: Ctx, ref: str, id: i64) -> Published needs { Db } fails { Refused, artery.BindingError } {
+pub fn restore(c: Ctx, ref: str, id: i64) -> Published needs { Db } fails { Refused, artery.BindingError } { restore_by(c, ref, id, "")? }
+
+/// The same, for the app named `client`.
+pub fn restore_by(c: Ctx, ref: str, id: i64, client: str) -> Published needs { Db } fails { Refused, artery.BindingError } {
     let p = owned(c.person, ref)?
     let from = version_of(p, id)?
     if id == p.current { fail Refused { why: "That version is live already." } }
     let files = files_of(id)?
     if files.len() == 0 { fail Refused { why: "That version isn't there any more." } }
-    let by = Origin { client: "", restored_from: id, restored_at: from.int("made_at") }
+    let by = Origin { client: client.clone(), restored_from: id, restored_at: from.int("made_at") }
     for _ in 0..TRIES {
         let v = write_version(c, p.id, by, files_of(p.current)?, files)?
         if switch_to(c, p, v, files.len(), .None, .None)? { return Published { id: p.id.clone(), version: v, made: false } }

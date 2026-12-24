@@ -1,15 +1,16 @@
-/// The settings page for agents that connect over MCP. The address is right; the list of who is connected is for whoever
-/// builds MCP to fill in: `connected_apps` gives its rows, and their button posts to /_settings/mcp/oauth/<id>/revoke/.
+/// The settings page for agents that connect over MCP. The button of each posts to
+/// /_settings/mcp/oauth/<id>/revoke/.
 namespace vpages
 
 @derive(artery.Template)
 @artery.html(r##"<div class="frame-settings-row"><div class="frame-settings-row-copy"><div class="frame-settings-row-label">{name}</div><p class="frame-settings-row-desc">{about}</p></div><div class="frame-settings-row-control"><form method="post" action="/_settings/mcp/oauth/{id}/revoke/"><button class="btn-sm danger" type="submit">Revoke</button></form></div></div>"##)
 pub struct ConnectedApp { pub id: str, pub name: str, pub about: str }
 
-/// Nothing yet. `about` is like "Connected Dec 3, 2026 · Last active 2 days ago".
+/// `about` is like "Connected Dec 3, 2026 · Last active Dec 21".
 pub fn connected_apps(c: Ctx) -> Vec<ConnectedApp> needs { Db } fails { artery.BindingError } {
-    let _ = c
-    []
+    let out: Vec<ConnectedApp> = []
+    for a in linked_apps(c)? { out.push(ConnectedApp { id: a.client.clone(), name: a.name.clone(), about: "Connected ${short_day(a.since)}, ${day_of(a.since)[0..4]} · Last active ${short_day(a.used)}" }) }
+    out
 }
 
 @derive(artery.Template)

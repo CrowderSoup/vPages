@@ -16,6 +16,7 @@ pub fn tidy(c: Ctx) -> artery.Response needs { Db, Files } fails { artery.Bindin
     let _ = Db.run("DELETE FROM sessions WHERE expires_at < ?", [int(c.now)])?
     let _ = Db.run("DELETE FROM waitlist_attempts WHERE at < ?", [int(c.now - 86400)])?
     let _ = Db.run("DELETE FROM outbox WHERE made_at < ?", [int(c.now - 172800)])?
+    tidy_oauth(c)?
     let gone = sweep(c)?
     fold_days(c)?
     artery.Response.text(200, "$gone")

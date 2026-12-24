@@ -11,6 +11,8 @@ const MOST = 1_000_000;
 const MOST_DEV = 30_000_000;
 /** Settings can carry a picture. It may have 2 MB; a little more gets through, so that the app can say what is wrong. */
 const MOST_PICTURE = 3_000_000;
+/** A message to /mcp: a file of 5 MB in base64, and some room. Only taken from someone with a good token. */
+const MOST_MCP = 8 * 1024 * 1024;
 const send = globalThis.fetch;
 
 // Only the sign-in server and the one that sends email are ever asked anything. They get ten seconds, and can't send us on.
@@ -53,18 +55,26 @@ async function respond(request, env, ctx, url, home) {
 	if (home && !["GET", "HEAD", "POST"].includes(method)) return plain(405, "Method Not Allowed\n");
 	// People's addresses only show things. The app says so itself, but only knows two methods.
 	if (!home && method !== "GET" && method !== "HEAD") return new Response("Method Not Allowed\n", { status: 405, headers: { allow: "GET, HEAD", "content-type": "text/plain; charset=utf-8" } });
-	let body;
-	if (method === "POST") {
-		const picture = home && (url.pathname === "/_settings/" || url.pathname === "/_profile");
-		body = await start(request, home && url.pathname.startsWith("/_dev/") && env.DEV === "1" ? MOST_DEV : picture ? MOST_PICTURE : MOST);
-		if (!body && !picture) return plain(413, "Too large\n");
-	}
 	const headers = new Headers(request.headers);
 	for (const name of [...headers.keys()]) if (name.startsWith(OWN)) headers.delete(name);
 	headers.set("x-vpages-now", seconds());
 	headers.set("x-vpages-static", version);
-	if (method === "POST" && !body) headers.set("x-vpages-over", "1");
-	const response = await app.fetch(new Request(request.url, { method, headers, body }), env, ctx);
+	let body, response;
+	if (method === "POST") {
+		const picture = home && (url.pathname === "/_settings/" || url.pathname === "/_profile");
+		const mcp = home && /^\/mcp\/?$/.test(url.pathname);
+		if (mcp) {
+			// The token is looked at before any of the body is read.
+			const first = await app.fetch(new Request(request.url, { method, headers: new Headers([...headers, ["x-vpages-bare", "1"]]) }), env, ctx);
+			if (first.status !== 204) response = first;
+		}
+		if (!response) {
+			body = await start(request, mcp ? MOST_MCP : home && url.pathname.startsWith("/_dev/") && env.DEV === "1" ? MOST_DEV : picture ? MOST_PICTURE : MOST);
+			if (!body && !picture) return plain(413, "Too large\n");
+			if (!body) headers.set("x-vpages-over", "1");
+		}
+	}
+	response ??= await app.fetch(new Request(request.url, { method, headers, body }), env, ctx);
 	const out = new Headers(response.headers);
 	const file = out.get("x-vpages-file"), seen = out.get("x-vpages-view"), mail = out.has("x-vpages-mail");
 	for (const name of [...out.keys()]) if (name.startsWith(OWN)) out.delete(name);

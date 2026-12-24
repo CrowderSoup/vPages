@@ -117,9 +117,9 @@ pub fn need_person(c: Ctx) fails { Stop } {
     fail Stop { res: go("/login/?next=${artery.url_encode("${c.req.path()}${if query.len() > 0 { "?$query" } else { "" }}")}") }
 }
 
-/// A page of the dashboard to go on to, or its start.
+/// A page of the dashboard to go on to, or its start. What an app asks at /o/authorize/ is long.
 pub fn safe_back(back: str) -> str {
-    if !back.starts_with("/") || back.starts_with("//") || back.len() > 1000 { return "/" }
+    if !back.starts_with("/") || back.starts_with("//") || back.len() > MAX_BACK { return "/" }
     for i in 0..back.len() { if back.byte(i) <= 32 || back.byte(i) >= 127 || back.byte(i) == '\\' { return "/" } }
     back.clone()
 }

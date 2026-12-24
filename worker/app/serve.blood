@@ -160,6 +160,17 @@ pub fn public_projects(c: Ctx, person: i64) -> Vec<Card> needs { Db } fails { ar
     out
 }
 
+pub fn card_json(p: Card) -> str {
+    let o = Obj.new()
+    o.text("slug", p.slug)
+    o.text("title", p.title)
+    o.text("url", p.url)
+    o.text("path", p.path)
+    o.bool("is_profile", p.is_root)
+    o.text("updated_at", iso(p.updated_at))
+    o.done()
+}
+
 /// Where their picture is, with a mark of which one it is, or "".
 pub fn picture_path(key: str) -> str { if key.len() == 0 { "" } else { "/_picture?v=${key[key.len() - 12..]}" } }
 
@@ -172,14 +183,7 @@ priv fn profile_json(c: Ctx) -> artery.Response needs { Db } fails { artery.Bind
     let chosen: str = ""
     for p in public_projects(c, r.int("id"))? {
         if p.is_root { chosen = p.slug.clone() }
-        let o = Obj.new()
-        o.text("slug", p.slug)
-        o.text("title", p.title)
-        o.text("url", p.url)
-        o.text("path", p.path)
-        o.bool("is_profile", p.is_root)
-        o.text("updated_at", iso(p.updated_at))
-        list.push(o.done())
+        list.push(card_json(p))
     }
     let o = Obj.new()
     o.text("handle", r.text("handle"))

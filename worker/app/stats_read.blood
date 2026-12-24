@@ -1,0 +1,121 @@
+/// Reading views and visits back. A day's numbers are in `hits` until it is folded and in the day_* tables after, so every
+/// question adds the two up and nothing waits for the timer. A visit is one browser on one day: those of several days are
+/// the sum of each day's. `project` is an id, or "" for all of a person's.
+namespace vpages
+
+/// Days as numbers since 1970. Both ends count.
+pub struct Range { pub start: i64, pub end: i64, pub today: i64 }
+
+pub fn Range.days(r: Range) -> i64 { r.end - r.start + 1 }
+
+/// As many days, just before.
+pub fn Range.before(r: Range) -> Range { Range { start: r.start - r.days(), end: r.start - 1, today: r.today } }
+
+pub fn day_text(day: i64) -> str { day_of(day * 86400) }
+
+/// A day written as 2026-12-23, or nothing.
+priv fn day_in(s: str) -> Option<i64> {
+    let .Some(d) = (try std.time.parse_date(s)).ok() else { return .None }
+    let n = std.time.days_from_civil(d)
+    // So that there's one way to write it, and no 31st of June.
+    if day_text(n) == s { .Some(n) } else { .None }
+}
+
+/// `key` is "7d", "30d" or "90d", up to today. `from` and `to` go before it.
+pub fn range_of(now: i64, key: str, from: str, to: str) -> Range fails { Refused } {
+    let today = now / 86400
+    if from.len() > 0 || to.len() > 0 {
+        let first = day_in(from)
+        let last: Option<i64> = if to.len() > 0 { day_in(to) } else { .Some(today) }
+        if (from.len() > 0 && first is .None) || last is .None { fail Refused { why: "from and to are dates: YYYY-MM-DD." } }
+        let .Some(start) = first else { fail Refused { why: "Pass from with to, or use range." } }
+        let end = last ?? today
+        if start > end { fail Refused { why: "from is after to." } }
+        if end > today { fail Refused { why: "to is in the future." } }
+        if start < today - KEEP_DAYS { fail Refused { why: "Stats go back $KEEP_DAYS days." } }
+        return Range { start, end, today }
+    }
+    let days: i64 = match key { "7d" => 7, "" | "30d" => 30, "90d" => 90, _ => 0 }
+    if days == 0 { fail Refused { why: "range is one of 7d, 30d, 90d." } }
+    Range { start: today - days + 1, end: today, today }
+}
+
+pub struct Numbers { pub views: i64, pub visits: i64 }
+
+pub struct Day { pub day: i64, pub views: i64, pub visits: i64 }
+
+/// The numbers of ?1's project ?2 for each day from ?3 to ?4, from both places. As SQL.
+const DAYS: str = "SELECT day, views, visits FROM day_totals WHERE person = ?1 AND project = ?2 AND day BETWEEN ?3 AND ?4 UNION ALL SELECT day, COUNT(*), COUNT(DISTINCT visitor) FROM hits WHERE person = ?1 AND (?2 = '' OR project = ?2) AND day BETWEEN ?3 AND ?4 GROUP BY day"
+
+priv fn about(who: Person, project: str, r: Range) -> Vec<artery.Value> { [int(who.id), text(project), text(day_text(r.start)), text(day_text(r.end))] }
+
+/// Every day, oldest first, those without a view too.
+pub fn daily(who: Person, project: str, r: Range) -> Vec<Day> needs { Db } fails { artery.BindingError } {
+    let out: Vec<Day> = []
+    for d in r.start..r.end + 1 { out.push(Day { day: d, views: 0, visits: 0 }) }
+    for row in Db.query("SELECT day, SUM(views) AS views, SUM(visits) AS visits FROM ($DAYS) GROUP BY day", about(who, project, r))? {
+        let at = ((day_in(row.text("day")) ?? r.start) - r.start).to_u64()
+        out[at].views = row.int("views")
+        out[at].visits = row.int("visits")
+    }
+    out
+}
+
+pub fn total(days: Vec<Day>) -> Numbers {
+    let n = Numbers { views: 0, visits: 0 }
+    for d in days { n.views += d.views; n.visits += d.visits }
+    n
+}
+
+/// The day with the most views, the later of two. Today only counts when no other day has any: it isn't over.
+pub fn busiest(days: Vec<Day>, today: i64) -> Option<Day> {
+    let best: Option<Day> = .None
+    let most: i64 = 0
+    for d in days { if d.day != today && d.views > 0 && d.views >= most { most = d.views; best = .Some(d.clone()) } }
+    if best is .None { for d in days { if d.day == today && d.views > 0 { best = .Some(d.clone()) } } }
+    best
+}
+
+/// How much more or less than before, as a JSON number: 0.25 is a quarter more. Null when there was nothing before.
+pub fn change(now: i64, before: i64) -> str {
+    if before <= 0 { return "null" }
+    let more = now >= before
+    let far: i64 = if more { now - before } else { before - now }
+    let n = (far * 2000 + before) / (before * 2)
+    let part = "${1000 + n % 1000}"
+    "${if more || n == 0 { "" } else { "-" }}${n / 1000}.${part[1..]}"
+}
+
+/// A page or a host, with its numbers.
+pub struct NameCount { pub name: str, pub views: i64, pub visits: i64 }
+
+priv fn ranked(rows: Vec<artery.Row>) -> Vec<NameCount> {
+    let out: Vec<NameCount> = []
+    for r in rows { out.push(NameCount { name: r.text("name"), views: r.int("views"), visits: r.int("visits") }) }
+    out
+}
+
+/// A project's pages with the most views.
+pub fn top_pages(who: Person, project: str, r: Range, most: i64) -> Vec<NameCount> needs { Db } fails { artery.BindingError } {
+    let q = about(who, project, r)
+    q.push(int(most))
+    ranked(Db.query("SELECT name, SUM(views) AS views, SUM(visits) AS visits FROM (SELECT d.path AS name, d.views, d.visits FROM day_pages d JOIN projects p ON p.id = d.project AND p.person = ?1 WHERE d.project = ?2 AND d.day BETWEEN ?3 AND ?4 UNION ALL SELECT path, COUNT(*), COUNT(DISTINCT visitor) FROM hits WHERE person = ?1 AND project = ?2 AND day BETWEEN ?3 AND ?4 GROUP BY day, path) GROUP BY name ORDER BY SUM(views) DESC, SUM(visits) DESC, name LIMIT ?5", q)?)
+}
+
+/// The hosts that brought the most visits. "" is a visit from nowhere we know of.
+pub fn top_referrers(who: Person, project: str, r: Range, most: i64) -> Vec<NameCount> needs { Db } fails { artery.BindingError } {
+    let q = about(who, project, r)
+    q.push(int(most))
+    ranked(Db.query("SELECT name, SUM(views) AS views, SUM(visits) AS visits FROM (SELECT host AS name, views, visits FROM day_referrers WHERE person = ?1 AND project = ?2 AND day BETWEEN ?3 AND ?4 UNION ALL SELECT referrer, COUNT(*), COUNT(DISTINCT visitor) FROM hits WHERE person = ?1 AND (?2 = '' OR project = ?2) AND referrer IS NOT NULL AND day BETWEEN ?3 AND ?4 GROUP BY day, referrer) GROUP BY name ORDER BY SUM(visits) DESC, SUM(views) DESC, CASE name WHEN '' THEN 'direct' ELSE name END LIMIT ?5", q)?)
+}
+
+pub struct ProjectNumbers { pub id: str, pub slug: str, pub title: str, pub visibility: str, pub views: i64, pub visits: i64, pub before: i64 }
+
+/// All of a person's projects, the busiest first.
+pub fn by_project(who: Person, r: Range) -> Vec<ProjectNumbers> needs { Db } fails { artery.BindingError } {
+    let out: Vec<ProjectNumbers> = []
+    for p in Db.query("SELECT p.id, p.slug, p.title, p.visibility, COALESCE(SUM(CASE WHEN n.day >= ?3 THEN n.views END), 0) AS views, COALESCE(SUM(CASE WHEN n.day >= ?3 THEN n.visits END), 0) AS visits, COALESCE(SUM(CASE WHEN n.day < ?3 THEN n.views END), 0) AS before FROM projects p LEFT JOIN (SELECT project, day, views, visits FROM day_totals WHERE person = ?1 AND project != '' AND day BETWEEN ?2 AND ?4 UNION ALL SELECT project, day, COUNT(*), COUNT(DISTINCT visitor) FROM hits WHERE person = ?1 AND day BETWEEN ?2 AND ?4 GROUP BY project, day) n ON n.project = p.id WHERE p.person = ?1 GROUP BY p.id ORDER BY 5 DESC, 6 DESC, p.slug", [int(who.id), text(day_text(r.before().start)), text(day_text(r.start)), text(day_text(r.end))])? {
+        out.push(ProjectNumbers { id: p.text("id"), slug: p.text("slug"), title: p.text("title"), visibility: p.text("visibility"), views: p.int("views"), visits: p.int("visits"), before: p.int("before") })
+    }
+    out
+}

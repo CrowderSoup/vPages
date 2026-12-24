@@ -72,6 +72,7 @@ pub fn dashboard_post(c: Ctx) -> artery.Response needs { Db, Files, artery.Reque
     if !path.ends_with("/") && path != "/_profile" { return missing_page(c) }
     if path == "/_settings/" || path == "/_profile" { return save_profile(c)? }
     if parts.len() == 4 && parts[0] == "_admin" && parts[1] == "waitlist" { return admin_post(c, form_of(c)?, std.num.parse_i64(parts[2]) ?? 0, parts[3])? }
+    if parts.len() == 5 && parts[0] == "_settings" && parts[1] == "mcp" && parts[2] == "oauth" && parts[4] == "revoke" { return revoke_app(c, parts[3])? }
     if parts.len() < 3 || parts[0] != "projects" { return missing_page(c) }
     let found: Option<Project> = find_project(c.person, parts[1]) catch {
         Refused { .. } => .None,
@@ -92,6 +93,12 @@ pub fn dashboard_post(c: Ctx) -> artery.Response needs { Db, Files, artery.Reque
     }
     if parts.len() == 5 && parts[2] == "history" { return history_post(c, p, f, std.num.parse_i64(parts[3]) ?? 0, parts[4])? }
     missing_page(c)
+}
+
+priv fn revoke_app(c: Ctx, client: str) -> artery.Response needs { Db, artery.RequestData, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let name: str = "the app"
+    for a in linked_apps(c)? { if a.client == client { name = a.name.clone() } }
+    on_to(c, "/_settings/mcp/", if disconnect_app(c, client)? { [Note { words: "Disconnected $name." }] } else { [] }, "")?
 }
 
 priv fn save_profile(c: Ctx) -> artery.Response needs { Db, Files, artery.RequestData, artery.Crypto, artery.Vars } fails { Stop, artery.BindingError } {
