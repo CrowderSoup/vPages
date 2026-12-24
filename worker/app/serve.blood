@@ -87,6 +87,8 @@ pub fn person_host(c: Ctx) -> artery.Response needs { Db, artery.RequestData, ar
         _ => {}
     }
     if path.starts_with("/_version/") { return version_file(c, path)? }
+    let only = drawing(c)
+    let version: i64 = if only is .Some(d) { d.1 } else { 0 }
     let parts = parts_of(path)
     if parts.len() == 0 { return missing() }
     let ended = path.ends_with("/")
@@ -95,14 +97,15 @@ pub fn person_host(c: Ctx) -> artery.Response needs { Db, artery.RequestData, ar
     if is_label(first) {
         let viewer = view_cookie(c, first)?
         // All of it in one question: the project, which of the files there are, and whether the reader may see it.
-        let rows = Db.query("SELECT p.id, p.person, p.visibility, (o.profile_project = p.id AND p.visibility = 'public' AND o.off = 0) AS is_root, $MAY_SEE AS may, f.path, f.key, f.size, f.sha256, f.type FROM people o JOIN projects p ON p.person = o.id AND p.slug = ?3 LEFT JOIN version_files f ON f.version = p.current AND f.path IN (?4, ?5) WHERE o.handle = ?2",
-            [int(viewer.0), text(c.handle), text(first), text(if rest.len() > 0 { rest } else { "index.html" }), text(if rest.len() > 0 { "$rest/index.html" } else { "index.html" })])?
+        let rows = Db.query("SELECT p.id, p.person, p.visibility, (o.profile_project = p.id AND p.visibility = 'public' AND o.off = 0) AS is_root, $MAY_SEE AS may, f.path, f.key, f.size, f.sha256, f.type FROM people o JOIN projects p ON p.person = o.id AND p.slug = ?3 LEFT JOIN version_files f ON f.version = CASE WHEN ?6 > 0 THEN ?6 ELSE p.current END AND f.path IN (?4, ?5) WHERE o.handle = ?2",
+            [int(viewer.0), text(c.handle), text(first), text(if rest.len() > 0 { rest } else { "index.html" }), text(if rest.len() > 0 { "$rest/index.html" } else { "index.html" }), int(version)])?
         if rows.len() > 0 {
+            if only is .Some(d) { if rows[0].text("id") != d.0 { return missing() } }
             let private = rows[0].text("visibility") == "private"
             if rows[0].int("is_root") == 1 { return onward(c, page_path_whole(rest, ended)) }
             // The cookie isn't sent without the slash.
             if rest.len() == 0 && !ended { return onward(c, "/$first/") }
-            if private {
+            if private && only is .None {
                 // Before anything is said about the file, so that nobody learns which there are.
                 if viewer.0 == 0 || viewer.1 != rows[0].text("id") { return ask_at_dashboard(c, first, "/$first${page_path_whole(rest, ended)}") }
                 if rows[0].int("may") != 1 { return missing() }
@@ -115,9 +118,10 @@ pub fn person_host(c: Ctx) -> artery.Response needs { Db, artery.RequestData, ar
     }
     // No project has this address now. One may have had it before, or it is a file of the page at the root.
     let whole = std.text.join(parts, "/")
-    let rows = Db.query("SELECT ap.slug AS now, (ap.id = o.profile_project AND ap.visibility = 'public' AND o.off = 0) AS now_root, r.id, r.person, f.path, f.key, f.size, f.sha256, f.type FROM people o LEFT JOIN aliases a ON a.person = o.id AND a.slug = ?2 LEFT JOIN projects ap ON ap.id = a.project LEFT JOIN projects r ON r.id = o.profile_project AND r.visibility = 'public' AND o.off = 0 LEFT JOIN version_files f ON f.version = r.current AND f.path IN (?3, ?4) WHERE o.handle = ?1",
-        [text(c.handle), text(first), text(whole), text("$whole/index.html")])?
+    let rows = Db.query("SELECT ap.id AS now_id, ap.slug AS now, (ap.id = o.profile_project AND ap.visibility = 'public' AND o.off = 0) AS now_root, r.id, r.person, f.path, f.key, f.size, f.sha256, f.type FROM people o LEFT JOIN aliases a ON a.person = o.id AND a.slug = ?2 LEFT JOIN projects ap ON ap.id = a.project LEFT JOIN projects r ON r.id = o.profile_project AND r.visibility = 'public' AND o.off = 0 LEFT JOIN version_files f ON f.version = CASE WHEN ?5 > 0 THEN ?5 ELSE r.current END AND f.path IN (?3, ?4) WHERE o.handle = ?1",
+        [text(c.handle), text(first), text(whole), text("$whole/index.html"), int(version)])?
     if rows.len() == 0 { return missing() }
+    if only is .Some(d) { if (if rows[0].is_null("now") { rows[0].text("id") } else { rows[0].text("now_id") }) != d.0 { return missing() } }
     if !rows[0].is_null("now") {
         let under: str = if rows[0].int("now_root") == 1 { "" } else { "/${rows[0].text("now")}" }
         return onward(c, "$under${if rest.len() == 0 { "/" } else { page_path_whole(rest, ended) }}")
@@ -135,8 +139,11 @@ priv fn page_path_whole(rest: str, ended: bool) -> str { if rest.len() == 0 { "/
 
 /// Their profile page when they chose one, or a card with their public projects.
 priv fn root(c: Ctx) -> artery.Response needs { Db, artery.RequestData } fails { artery.BindingError } {
-    let rows = Db.query("SELECT o.id AS owner, o.handle, o.display_name, o.bio, o.picture_key, p.id, p.person, f.path, f.key, f.size, f.sha256, f.type FROM people o LEFT JOIN projects p ON p.id = o.profile_project AND p.visibility = 'public' LEFT JOIN version_files f ON f.version = p.current AND f.path = 'index.html' WHERE o.handle = ? AND o.off = 0", [text(c.handle)])?
+    let only = drawing(c)
+    let rows = Db.query("SELECT o.id AS owner, o.handle, o.display_name, o.bio, o.picture_key, p.id, p.person, f.path, f.key, f.size, f.sha256, f.type FROM people o LEFT JOIN projects p ON p.id = o.profile_project AND p.visibility = 'public' LEFT JOIN version_files f ON f.version = CASE WHEN ?2 > 0 THEN ?2 ELSE p.current END AND f.path = 'index.html' WHERE o.handle = ?1 AND o.off = 0", [text(c.handle), int(if only is .Some(d) { d.1 } else { 0 })])?
     if rows.len() == 0 { return missing() }
+    // The card isn't any project's own page.
+    if only is .Some(d) { if rows[0].text("id") != d.0 { return missing() } }
     if !rows[0].is_null("path") { return answer(c, Out { row: rows[0].clone(), private: false }, "/") }
     let res = profile_card(c, rows[0], public_projects(c, rows[0].int("owner"))?)
     feed_headers(mut res)

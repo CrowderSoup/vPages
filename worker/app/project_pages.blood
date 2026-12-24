@@ -21,12 +21,12 @@ pub struct ProjectFrame { pub slug: str, pub thumb: Thumb, pub name: str, pub pr
 <div class="detail-metric"><div class="detail-metric-label">30-day views</div><div class="detail-metric-val">{views}{#if seen} {change}{/if}</div></div>
 <div class="detail-metric"><div class="detail-metric-label">30-day visits</div><div class="detail-metric-val">{visits}</div><div class="detail-metric-sub">unique browsers / day</div></div>
 <div class="detail-metric"><div class="detail-metric-label">Published bundle</div><div class="detail-metric-val">{size}</div><div class="detail-metric-sub">{files}</div></div></section>
-<div class="detail-overview-grid"><div class="browser-frame"><div class="browser-chrome"><div class="browser-dots" aria-hidden="true"><span></span><span></span><span></span></div><code class="browser-url">{bare}</code></div><div class="browser-stage">{thumb}</div></div>
+<div class="detail-overview-grid"><div class="browser-frame"><div class="browser-chrome"><div class="browser-dots" aria-hidden="true"><span></span><span></span><span></span></div><code class="browser-url">{bare}</code><form method="post" action="/projects/{slug}/preview/refresh/" class="inline-form"><button class="btn-sm quiet" type="submit" title="Queue a fresh screenshot"><svg class="i xs" aria-hidden="true"><use href="#i-refresh"/></svg> {refresh}</button></form></div><div class="browser-stage">{thumb}</div>{#if noted}<div class="browser-foot">{note}</div>{/if}</div>
 <div class="detail-side"><section class="card panel"><div class="panel-head"><h2>30-day trend</h2><a class="btn-sm quiet" href="/projects/{slug}/stats/">Full stats</a></div>
 {#if seen}<div class="detail-spark">{spark}</div>{:else}<p class="muted">No visits in the last 30 days. Views show up here as soon as someone opens it.</p>{/if}
 <div class="detail-access-note">{#if private}<strong>Private:</strong> {who}{/if}{#if is_root}<strong>Profile page:</strong> Opens at your root address. <code>/{slug}/</code> redirects there. <a href="/_settings/">Change</a>{/if}{#if listed}<strong>Public:</strong> Listed on your public profile and open to anyone with the link.{/if} <a href="/projects/{slug}/?tab=access">Manage access</a></div>
 <div class="linkrow"><code data-project-url>{url}</code><button class="btn-sm quiet" type="button" data-copy="{url}" data-project-url>Copy</button></div></section></div></div>"##)
-pub struct Overview { pub views: str, pub seen: bool, pub change: Change, pub visits: str, pub size: str, pub files: str, pub bare: str, pub thumb: Thumb, pub slug: str, pub spark: Spark, pub private: bool, pub who: str, pub is_root: bool, pub listed: bool, pub url: str }
+pub struct Overview { pub views: str, pub seen: bool, pub change: Change, pub visits: str, pub size: str, pub files: str, pub bare: str, pub refresh: str, pub noted: bool, pub note: str, pub thumb: Thumb, pub slug: str, pub spark: Spark, pub private: bool, pub who: str, pub is_root: bool, pub listed: bool, pub url: str }
 
 @derive(artery.Template)
 @artery.html(r##"<li><span class="chip plain">{email}</span><form method="post" action="/projects/{slug}/unshare/"><input type="hidden" name="email" value="{email}"><button class="btn-inline danger" type="submit" aria-label="Remove {email}">Remove</button></form></li>"##)
@@ -112,7 +112,10 @@ priv fn project_page(c: Ctx, d: Desk, p: ProjectRow) -> artery.Response needs { 
     if tab == "overview" {
         let s = span_of(c, 30)
         let n = count_views(c, p.id, s)?
-        body = artery.render(Overview { views: grouped(n.views), seen: n.views > 0, change: change_words(n.views, n.views_before), visits: grouped(n.visits), size: file_size(p.bytes), files: files_words(files), bare: bare(p.url), thumb: thumb_of(p), slug: p.slug.clone(), spark: spark(n.days), private: p.private, who: if people > 0 { "Shared with $people ${plural(people, "person", "people")}." } else { "Only you (and your MCP agents)." }, is_root: p.is_root, listed: !p.private && !p.is_root, url: p.url.clone() })
+        let state = preview_state(c, p.id)?
+        let waits = state.0 && state.1
+        let note: str = if waits { "This page is published often, so it gets a new screenshot every few hours. Refresh takes one now." } else if state.0 { "Preview capture queued. It shows up here once recent edits settle." } else if p.preview_key.len() == 0 { "No screenshot captured yet. Refresh takes one." } else { "" }
+        body = artery.render(Overview { views: grouped(n.views), seen: n.views > 0, change: change_words(n.views, n.views_before), visits: grouped(n.visits), size: file_size(p.bytes), files: files_words(files), bare: bare(p.url), refresh: if state.0 && !waits { "Queued" } else { "Refresh" }, noted: note.len() > 0, note, thumb: thumb_of(p), slug: p.slug.clone(), spark: spark(n.days), private: p.private, who: if people > 0 { "Shared with $people ${plural(people, "person", "people")}." } else { "Only you (and your MCP agents)." }, is_root: p.is_root, listed: !p.private && !p.is_root, url: p.url.clone() })
     } else if tab == "access" {
         let list: Vec<Invited> = []
         for e in emails { list.push(Invited { slug: p.slug.clone(), email: e.clone() }) }
@@ -129,15 +132,8 @@ priv fn project_page(c: Ctx, d: Desk, p: ProjectRow) -> artery.Response needs { 
     framed(c, d, PageLook { title: "${p.name()} · vPages", class: "dash detail-page", history: tab == "history" }, move whole)
 }
 
-/// The picture of a page, for its owner. Whatever draws them puts the bytes in R2 and the key in `preview_key`.
 priv fn preview_picture(c: Ctx, p: ProjectRow) -> artery.Response needs { Db, artery.RequestData } fails { artery.BindingError } {
     if p.preview_key.len() == 0 { return missing_page(c) }
     let kind = Db.query("SELECT preview_type FROM projects WHERE id = ?", [text(p.id)])?
-    let res = artery.Response { status: 200, headers: artery.Headers.new() }
-    res.headers.set("content-type", if kind.len() == 1 && kind[0].text("preview_type").starts_with("image/") { kind[0].text("preview_type") } else { "image/jpeg" })
-    res.headers.set("x-vpages-file", p.preview_key)
-    res.headers.set("content-security-policy", "default-src 'none'")
-    res.headers.set("cache-control", "private, max-age=3600")
-    res.headers.set("referrer-policy", "no-referrer")
-    res
+    picture_file(c, p.preview_key, if kind.len() == 1 { kind[0].text("preview_type") } else { "" })
 }

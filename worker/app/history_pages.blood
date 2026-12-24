@@ -61,8 +61,7 @@ pub fn history_tab(c: Ctx, p: ProjectRow) -> artery.SafeHtml needs { Db } fails 
         let live = r.int("live") == 1
         let name = r.text("name")
         any_kept = any_kept || kept
-        // Versions have no pictures of their own yet. When they do, this is where to look for one.
-        let thumb = thumb_of(ProjectRow { id: p.id.clone(), slug: p.slug.clone(), title: p.title.clone(), private: p.private, updated_at: at, bytes: 0, is_root: p.is_root, preview_key: "", url: p.url.clone() })
+        let thumb = thumb_at(p, r.text("picture_key"), "/projects/${p.slug}/history/${r.int("id")}/picture/")
         let row = VersionRow { id: r.int("id"), slug: p.slug.clone(), iso: iso(at), date: long_date(at), time: moment(at, if !is_recent && name.len() == 0 { "small" } else { "big" }), live, live_word: if live { "1" } else { "" }, thumb, by_name: !is_recent, title: if name.len() > 0 { name.clone() } else { "Version from " }, unnamed: name.len() == 0, marked: kept && is_recent, named: name.len() > 0, name, size: file_size(r.int("bytes")), restored: !r.is_null("restored_from"), from: moment(r.int("restored_at"), "small"), by: if r.text("client").len() > 0 { r.text("client") } else { "you" }, what: change_summary(r.int("number") == 1, changed.len(), added.len(), removed.len()), none: changed.len() + added.len() + removed.len() == 0, changed, added, removed, last: recent.len() == 4 && !kept, kept }
         if is_recent { recent.push(row) } else { old.push(row) }
     }
@@ -83,14 +82,15 @@ pub struct KeepPage { pub slug: str, pub id: i64 }
 @artery.html(r##"<section class="card panel narrow"><h1>Delete this version?</h1><p class="muted">It isn't one of the last five, so it goes away for good when you stop keeping it.</p><form method="post" action="/projects/{slug}/history/{id}/drop/" class="actions"><button class="btn solid-danger" type="submit">Delete it</button><a class="btn quiet" href="/projects/{slug}/?tab=history">Cancel</a></form></section>"##)
 pub struct DropPage { pub slug: str, pub id: i64 }
 
-/// /projects/<slug>/history/<id>/ shows a version, .../keep/ and .../drop/ ask before they do it. For history.js the first
+/// /projects/<slug>/history/<id>/ shows a version, .../picture/ is what it looked like, .../keep/ and .../drop/ ask before they do it. For history.js the first
 /// one only says where the version is.
 pub fn history_get(c: Ctx, d: Desk, p: ProjectRow, id: i64, what: str) -> artery.Response needs { Db, artery.RequestData, artery.Crypto, artery.Vars } fails { Refused, artery.BindingError } {
-    let rows = Db.query("SELECT made_at FROM versions WHERE id = ? AND project = ? AND number > 0 AND dropped_at = 0", [int(id), text(p.id)])?
+    let rows = Db.query("SELECT made_at, picture_key FROM versions WHERE id = ? AND project = ? AND number > 0 AND dropped_at = 0", [int(id), text(p.id)])?
     if rows.len() != 1 { return missing_page(c) }
     match what {
         "keep" => return framed(c, d, PageLook { title: "Keep a version · vPages" }, artery.render(KeepPage { slug: p.slug.clone(), id })),
         "drop" => return framed(c, d, PageLook { title: "Delete a version · vPages" }, artery.render(DropPage { slug: p.slug.clone(), id })),
+        "picture" => return if rows[0].is_null("picture_key") { missing_page(c) } else { picture_file(c, rows[0].text("picture_key"), "image/jpeg") },
         "" => {}
         _ => return missing_page(c),
     }

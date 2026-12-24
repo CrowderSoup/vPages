@@ -25,7 +25,7 @@ pub fn tidy(c: Ctx) -> artery.Response needs { Db, Files } fails { artery.Bindin
 /// Deletes the bytes nothing uses any more. Each is marked first, in the same statement that sees it isn't used, and a
 /// marked one can't be taken up by a new version. So what is deleted here is never part of a page.
 priv fn sweep(c: Ctx) -> u64 needs { Db, Files } fails { artery.BindingError } {
-    let used: str = "(EXISTS (SELECT 1 FROM version_files WHERE key = objects.key) OR EXISTS (SELECT 1 FROM uploads WHERE key = objects.key) OR EXISTS (SELECT 1 FROM people WHERE picture_key = objects.key) OR EXISTS (SELECT 1 FROM projects WHERE preview_key = objects.key))"
+    let used: str = "(EXISTS (SELECT 1 FROM version_files WHERE key = objects.key) OR EXISTS (SELECT 1 FROM uploads WHERE key = objects.key) OR EXISTS (SELECT 1 FROM people WHERE picture_key = objects.key) OR EXISTS (SELECT 1 FROM projects WHERE preview_key = objects.key) OR EXISTS (SELECT 1 FROM versions WHERE picture_key = objects.key))"
     let _ = Db.run("UPDATE objects SET gone = 1 WHERE check_at > 0 AND check_at <= ? AND gone = 0 AND NOT $used", [int(c.now)])?
     let _ = Db.run("UPDATE objects SET check_at = 0 WHERE check_at > 0 AND check_at <= ? AND gone = 0 AND $used", [int(c.now)])?
     let keys: Vec<str> = []
