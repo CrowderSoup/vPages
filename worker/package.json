@@ -5,10 +5,11 @@
 	"type": "module",
 	"scripts": {
 		"postinstall": "node tools/patch.mjs",
-		"dev": "cf d1 migrations apply 00000000-0000-4000-8000-000000000000 --local && VPAGES_DEV=1 artery dev --port 8820",
-		"build": "artery build",
+		"dev": "node tools/static.mjs && cf d1 migrations apply 00000000-0000-4000-8000-000000000000 --local && VPAGES_DEV=1 artery dev --port 8820",
+		"build": "node tools/static.mjs && artery build",
 		"test": "blood test app",
-		"check": "python3 dev/check.py"
+		"check": "python3 dev/check.py",
+		"admin": "node tools/admin.mjs"
 	},
 	"artery": { "package": "vpages", "app": "vpages.Site", "layer": "vpages.Site.Live" },
 	"devDependencies": {

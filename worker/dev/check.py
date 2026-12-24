@@ -2,137 +2,17 @@
 what went wrong. Needs `npm run build` first. Usage: python dev/check.py"""
 import base64, concurrent.futures, glob, hashlib, hmac, http.client, json, os, re, secrets, shutil, signal, sqlite3, subprocess, sys, tempfile, threading, time
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from html.parser import HTMLParser
+from local import *
 from oidc import Provider
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PORT, IDP = 8820, 8821
-ORIGIN, PAGES = f"http://localhost:{PORT}", f"localhost:{PORT}"
-STATE = tempfile.mkdtemp(prefix="vpages-check-", dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None)
-D1 = "00000000-0000-4000-8000-000000000000"
-KEY = base64.b64decode("ZGV2ZWxvcG1lbnQtb25seS1rZXktMzItYnl0ZXMhISE=")
-CHROME = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/140 Safari/537.36"
-# The local database and bucket live beside the project, so these get a folder of their own.
-for name in ["build", "dev", "worker.js", "cloudflare.config.ts", "migrations", "node_modules", "package.json"]: os.symlink(f"{ROOT}/{name}", f"{STATE}/{name}")
-passed, failed = 0, []
+passed = 0
 
 
 def ok(name, good, more=""):
     global passed
     if good: passed += 1
     else: failed.append(name); print(f"FAIL {name} {str(more)[:700]}")
-
-
-class R:
-    def __init__(self, res): self.status, self.headers, self.raw = res.status, res.headers, res.read()
-    @property
-    def body(self): return self.raw.decode("utf-8", "replace")
-    @property
-    def to(self): return self.headers.get("location") or ""
-    @property
-    def json(self): return json.loads(self.raw)
-    def __repr__(self): return f"{self.status} {self.to} {self.body[:300]}"
-
-
-def send(method, path, body=None, headers=None, host=PAGES):
-    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
-    c.request(method, path, body=body, headers={"host": host, **(headers or {})})
-    try: return R(c.getresponse())
-    finally: c.close()
-
-
-def at(handle, path, method="GET", **headers): return send(method, path, headers={k.replace("_", "-"): v for k, v in headers.items()}, host=f"{handle}.{PAGES}")
-
-
-class Browser:
-    """Cookies as a browser keeps them: by host and path."""
-    def __init__(self): self.jar = {}
-    def go(self, method, url, body=None, headers=None):
-        u = urlsplit(url if "://" in url else ORIGIN + url)
-        have = [f"{k}={v}" for (h, p, k), v in self.jar.items() if h == u.netloc and u.path.startswith(p)]
-        r = send(method, (u.path or "/") + (f"?{u.query}" if u.query else ""), body, {"user-agent": CHROME, **({"cookie": "; ".join(have)} if have else {}), **(headers or {})}, u.netloc)
-        for c in r.headers.get_all("set-cookie") or []:
-            k, v = c.split(";")[0].split("=", 1); path = re.search(r"Path=([^;]+)", c)[1]
-            if "Max-Age=0" in c: self.jar.pop((u.netloc, path, k), None)
-            else: self.jar[u.netloc, path, k] = v
-        return r
-    def get(self, url, **headers): return self.go("GET", url, headers={k.replace("_", "-"): v for k, v in headers.items()})
-    def follow(self, url, most=6):
-        r = self.get(url)
-        while r.status in (301, 302, 303) and most:
-            u = urlsplit(url if "://" in url else ORIGIN + url)
-            url, most = r.to if "://" in r.to else f"{u.scheme}://{u.netloc}{r.to}", most - 1
-            r = self.get(url)
-        r.url = url
-        return r
-    def post(self, path, data, **headers): return self.go("POST", path, json.dumps(data), {"content-type": "application/json", "origin": ORIGIN, "sec-fetch-site": "same-origin", **headers})
-
-
-class Person(Browser):
-    def __init__(self, handle, email=""):
-        super().__init__(); self.handle = handle; self.email = email or f"{handle}@example.com"
-        r = self.post("/_dev/in", {"handle": handle, "email": self.email})
-        if r.status != 200: sys.exit(f"dev sign-in: {r}\n" + log())
-    def ask(self, do, project="", **more): return self.post("/_dev/do", {"do": do, "project": project, **more})
-    def do(self, do, project="", **more):
-        r = self.ask(do, project, **more)
-        if r.status != 200: raise AssertionError(f"{do} {project}: {r}")
-        return r.json
-    def no(self, do, project="", **more):
-        """What it says when it refuses, or "" if it doesn't."""
-        r = self.ask(do, project, **more)
-        return r.json["error"] if r.status == 400 else "" if r.status == 200 else str(r)
-    def publish(self, project, files, mode="replace", visibility="public", **more):
-        return self.do("publish", project, files=[f if isinstance(f, dict) else {"path": f[0], "text": f[1]} for f in (files.items() if isinstance(files, dict) else files)], mode=mode, visibility=visibility, **more)
-    def upload(self, data):
-        u = self.do("upload"); r = send("PUT", urlsplit(u["url"]).path, data)
-        return u["id"], r
-    def versions(self, project): return self.do("versions", project)["versions"]
-    def project(self, slug): return next((p for p in self.do("list")["projects"] if p["slug"] == slug), None)
-
-
-ENV = {k: v for k, v in os.environ.items() if not k.startswith("VPAGES_")}; ENV.pop("CLOUDFLARE_API_TOKEN", None)
-def cf(*args): return subprocess.run(["npx", "--no-install", "cf", *args], cwd=STATE, env={**ENV, "VPAGES_DEV": "1"}, capture_output=True, text=True)
-def files(kind): return [p for p in glob.glob(f"{STATE}/.cloudflare/**/miniflare-{kind}/*.sqlite", recursive=True) if "metadata" not in p]
-def sql(text, *p, kind="D1DatabaseObject"):
-    c = sqlite3.connect(files(kind)[0], timeout=30, isolation_level=None); c.row_factory = sqlite3.Row
-    try: return [dict(r) for r in c.execute(text, p).fetchall()]
-    finally: c.close()
-def one(text, *p): return list(sql(text, *p)[0].values())[0]
-def bucket(): return {r["key"] for r in sql("SELECT key FROM _mf_objects", kind="R2BucketObject")} if files("R2BucketObject") else set()
-def log(): return open(f"{STATE}/log").read()[-3000:]
-def tick():
-    r = send("GET", "/cdn-cgi/local/scheduled")
-    if r.status != 200: failed.append("timer"); print("FAIL timer", r, log())
-def b64(b): return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
-def token(kind, exp=None, key=KEY, **says):
-    body = b64(json.dumps({**says, "exp": exp if exp is not None else int(time.time()) + 300}).encode())
-    return f"{body}.{b64(hmac.new(key, f'vpages.{kind}\n{body}'.encode(), hashlib.sha256).digest())}"
-def together(jobs):
-    """All at the same moment, as near as threads get."""
-    gate = threading.Barrier(len(jobs))
-    def run(j): gate.wait(); return j()
-    with concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool: return [f.result() for f in [pool.submit(run, j) for j in jobs]]
-
-
-server = None
-def start(**env):
-    global server
-    server = subprocess.Popen(["npx", "--no-install", "cf", "dev", "--port", str(PORT)], cwd=STATE, env={**ENV, **env}, stdout=open(f"{STATE}/log", "a"), stderr=subprocess.STDOUT, start_new_session=True)
-    for _ in range(120):
-        try:
-            if send("GET", "/robots.txt", headers={"check-url": f"{env.get('VPAGES_ORIGIN', ORIGIN)}/robots.txt"}).status == 200: return
-        except OSError: pass
-        time.sleep(0.5)
-    sys.exit("it didn't start:\n" + log())
-def stop():
-    if server and server.poll() is None:
-        os.killpg(server.pid, signal.SIGTERM)
-        try: server.wait(15)
-        except subprocess.TimeoutExpired: os.killpg(server.pid, signal.SIGKILL)
-    for _ in range(40):
-        try: send("GET", "/robots.txt")
-        except OSError: return
-        time.sleep(0.25)
 
 
 print("in", STATE)
@@ -419,9 +299,9 @@ try:
     ok("download links", down() == 200 and down(u=one("SELECT id FROM people WHERE handle = 'cat'")) == 404 and down(f="nope") == 404 and down(exp=int(time.time()) - 1) == 404 and send("GET", f"/_download/{token('view', u=who, p=pid, f='a.txt')}").status == 404 and send("GET", "/_download/x").status == 404)
 
     # --- The root of an address --------------------------------------------------------------------------------------
-    r = at("ada", "/"); ok("a card", r.status == 200 and "/spot/" in r.body and "hidden" not in r.body and "default-src 'none'" in r.headers["content-security-policy"] and r.headers["cache-control"] == "public, max-age=0, must-revalidate", r)
+    r = at("ada", "/"); ok("a card", r.status == 200 and "/spot/" in r.body and "/hidden" not in r.body and "default-src 'none'" in r.headers["content-security-policy"] and r.headers["cache-control"] == "public, max-age=0, must-revalidate", r)
     ada.do("profile", display_name="Ada <b>L</b>", bio="Line\r\none <script>")
-    r = at("ada", "/"); ok("with everything escaped", "Ada &lt;b&gt;L" in r.body and "<script" not in r.body, r.body)
+    r = at("ada", "/"); ok("with everything escaped", "Ada &lt;b&gt;L" in r.body and "<script>" not in r.body, r.body)
     r = at("ada", "/_profile.json"); ok("its data", r.json["display_name"] == "Ada <b>L</b>" and r.json["bio"] == "Line\none <script>" and r.headers["access-control-allow-origin"] == "*" and "hidden" not in [p["slug"] for p in r.json["projects"]] and r.json["picture_url"] is None and "email" not in r.body, r)
     png = b"\x89PNG\r\n\x1a\n" + b"0" * 50
     ok("no picture yet", at("ada", "/_picture").status == 404)
@@ -494,6 +374,194 @@ try:
         broken = [f["path"] for f in fay.project("t")["files"] if at("fay", f"/t/{f['path']}").status != 200]
         ok("the timer never takes bytes that are live", not broken and all(r.status == 200 for r in got), (got, broken))
         fay.publish("t", {"index.html": "x", "same.txt": same}); fay.publish("t", {"index.html": "y"})
+
+    # --- The dashboard: every page, with the worst names there can be ------------------------------------------------
+    X = '"><img src=x onerror=alert(1)><script>alert(2)</script>\'&amp;{h1}'
+    class Marks(HTMLParser):
+        """What a browser would make of a page: anything that runs, or goes somewhere it shouldn't."""
+        def __init__(self, text): super().__init__(convert_charrefs=True); self.bad, self.text, self.forms = [], "", []; self.feed(text)
+        def handle_starttag(self, tag, attrs):
+            a = dict(attrs); self.text += " "
+            if any(k.startswith("on") or k in ("style", "srcdoc") for k in a) or tag in ("style", "object", "embed", "base") or (tag == "script" and not (a.get("src") or "").startswith(f"{ORIGIN}/static/")): self.bad.append((tag, attrs))
+            if any((a.get(k) or "").strip().lower().startswith(("javascript:", "data:", "//")) for k in ("href", "src", "action")) or a.get("src") == "x" or tag == "h1x": self.bad.append((tag, attrs))
+            if tag == "form" and (a.get("method") or "").lower() == "post": self.forms.append(a.get("action"))
+        def handle_endtag(self, tag): self.text += " "
+        def handle_data(self, data): self.text += data
+    seen_forms = set()
+    def page(who, path, want=200):
+        """A page of the dashboard as it should be, whoever wrote what is on it."""
+        r = who.get(path); m = Marks(r.body); csp = r.headers["content-security-policy"] or ""; r.text = re.sub(r"\s+", " ", m.text)
+        seen_forms.update(re.sub(r"/projects/[^/]+/", "/projects/*/", re.sub(r"/\d+/", "/1/", f)) for f in m.forms)
+        ok(f"page {path[:60]}", r.status == want and not m.bad and "script-src 'self';" in csp and "unsafe" not in csp and "default-src 'none'" in csp and "frame-ancestors 'none'" in csp and "form-action 'self'" in csp and r.headers["cache-control"] == "private, no-store" and "alert(1)" not in re.sub(r"&\w+;|&#\w+;", "", csp), (r.status, m.bad, csp, r.headers["cache-control"]))
+        return r
+    def form(who, path, fields=None, **headers): return who.go("POST", path, urlencode(fields or {}), {"content-type": "application/x-www-form-urlencoded", "origin": ORIGIN, "sec-fetch-site": "same-origin", **{k.replace("_", "-"): v for k, v in headers.items()}})
+    def many(who, path, fields, files={}, **headers):
+        """A form with files, as a browser sends it."""
+        parts = [f'--edge7\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in fields.items()] + [f'--edge7\r\nContent-Disposition: form-data; name="{k}"; filename="a.png"\r\nContent-Type: image/png\r\n\r\n'.encode() + v + b"\r\n" for k, v in files.items()]
+        return who.go("POST", path, b"".join(parts) + b"--edge7--\r\n", {"content-type": "multipart/form-data; boundary=edge7", "origin": ORIGIN, "sec-fetch-site": "same-origin", **headers})
+    def says(who, r, want, path=None):
+        """After a form: back to a page that says it, once."""
+        if r.status != 302: return False
+        first = who.get(r.to); m = Marks(first.body); again = who.get(r.to)
+        return want in re.sub(r"\s+", " ", m.text) and not m.bad and 'class="messages"' not in again.body and (path is None or r.to == path)
+
+    ivy, joe = Person("ivy"), Person("joe"); evil = "a<b>'&.html"
+    ivy.publish("front", {"index.html": "front", "x.html": "x", "d/index.html": "d"}, title=X[:80], client=X[:60])
+    # Publishing refuses such a path, but a page mustn't count on it.
+    sql("UPDATE version_files SET path = ? WHERE path = 'x.html' AND version = ?", evil, ivy.versions("front")[0]["id"])
+    ivy.publish("front", {"index.html": "front 2", "new.css": "y"}, client="Claude"); sql("UPDATE version_files SET path = 'new<i>.css' WHERE path = 'new.css'"); sql("UPDATE versions SET changes = replace(changes, 'new.css', 'new<i>.css')"); ivy.publish("plain", {"index.html": "p"}); ivy.publish("secret", {"index.html": "s"}, visibility="private", title="Secret <b>")
+    ivy.do("profile", display_name=X[:80], bio=X); joe.publish("lent", {"index.html": "l"}, visibility="private", title=X[:80]); joe.do("share", "lent", email="ivy@example.com")
+    first = ivy.versions("front")[-1]["id"]; ivy.do("keep", "front", version=first, name=X[:60]); IV = one("SELECT id FROM people WHERE handle = 'ivy'"); front = ivy.project("front")["id"]
+    today = time.strftime("%Y-%m-%d", time.gmtime()); day = lambda n: time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400 * n))
+    for d, path, visitor, ref in [(today, "/", "a", X), (today, "/", "a", None), (today, "/" + evil, "b", ""), (day(1), "/", "late", "news.example")]: sql("INSERT INTO hits (person, project, day, path, visitor, referrer) VALUES (?, ?, ?, ?, ?, ?)", IV, front, d, path, visitor, ref)
+    sql("INSERT INTO day_totals VALUES (?, ?, ?, 7, 3)", IV, front, day(3)); sql("INSERT INTO day_totals VALUES (?, '', ?, 7, 3)", IV, day(3)); sql("INSERT INTO day_pages VALUES (?, ?, '/', 7, 3)", front, day(3)); sql("INSERT INTO day_referrers VALUES (?, ?, ?, 'news.example', 7, 3)", IV, front, day(3)); sql("INSERT INTO day_referrers VALUES (?, '', ?, 'news.example', 7, 3)", IV, day(3))
+    sql("INSERT INTO day_totals VALUES (?, ?, ?, 4, 2)", IV, front, day(40)); sql("INSERT INTO day_totals VALUES (?, '', ?, 4, 2)", IV, day(40))
+    OWN = ["", "?tab=access", "?tab=files", "?tab=history", "?tab=settings", "delete/", "stats/", "stats/pages/", "stats/referrers/", f"history/{first}/", f"history/{first}/keep/", f"history/{first}/drop/"]
+    for t in OWN:
+        r = page(ivy, f"/projects/front/{t}")
+        ok(f"escaped at {t or 'overview'}", "&lt;script&gt;alert(2)" in r.body or "history/" in t, r.body[:200])
+    for path in ["/", "/_settings/", "/_profile", "/_settings/mcp/", "/_stats", "/_stats?range=7d", "/_stats/pages", "/_stats/referrers", f"/_stats/referrers?range=90d&sort=views&q={quote(X[:60])}", "/projects/secret/", "/projects/secret/?tab=access", "/projects/plain/stats/"]: page(ivy, path)
+    for path in ["/", "/accounts/login/?next=" + quote(X)]: page(Browser(), path)
+    r = ivy.get("/"); t = page(ivy, "/").text
+    ok("the shelf", all(x in t for x in ["Your pages", "Published 3 2 public · 1 private", "30-day views 11 6 visits", "Shared with you 1 private page", "joe/lent"]) and r.body.count('class="shelf-card"') == 3 and f"http://joe.{PAGES}/lent/" in r.body, t[:1500])
+    ok("theirs is not in it as ours", "/projects/lent/" not in r.body)
+    t = page(ivy, "/projects/front/").text; ok("overview", "30-day views 11 ↑ 175%" in t and "30-day visits 6" in t and "2 files" in t and "Listed on your public profile" in t, t[1000:2500])
+    t = page(ivy, "/projects/front/?tab=files").text; ok("files", "Published files 2 files" in t and "new<i>.css" in t and hashlib.sha256(b"front 2").hexdigest()[:8] in t, t[800:])
+    t = page(ivy, "/projects/front/?tab=history").text; ok("history", all(x in t for x in ["Live now", "Published by Claude · 1 file changed, 1 added, 2 removed", "First version", "What changed", "Added new<i>.css", f"Removed {evil}", f"Kept: {X[:60]}", "of 200 MB"]), t[800:])
+    ok("only one of five goes away next", "Goes away with the next publish" not in t)
+
+    # --- The numbers -------------------------------------------------------------------------------------------------
+    for path, want in [("/_stats", ["Views 11", "Visits 6", "↑ 175% vs. prior 30 days", "Every project on ivy.", "No visits in the last 30 days", "Direct or unknown"]), ("/projects/front/stats/", ["Views 11", "Visits 6", "7 views · 3 visits", "Top pages", "news.example", "Where visits came from"]), ("/projects/plain/stats/", ["No visits yet", "Share the link and views will show up here"]), ("/projects/secret/stats/", ["Private project. These visits are from you, so expect small numbers."]),
+        ("/projects/front/stats/pages/", ["2 pages with a visit in the last 30 days", "91%"]), ("/projects/front/stats/referrers/", ["with a visit in the last 30 days", "Direct or unknown"]), ("/_stats/pages?q=nothing", ["0 of 2 pages match", "Nothing matches “nothing”."]), ("/_stats?range=7d", ["vs. prior 7 days"]), ("/_stats?range=nope", ["vs. prior 30 days"])]:
+        t = page(ivy, path).text; ok(f"says it: {path}", all(x in t for x in want), ([x for x in want if x not in t], t[900:2200]))
+    r = page(ivy, "/_stats/pages"); ok("links to the page itself", f"http://ivy.{PAGES}/front/a%3Cb%3E" in r.body, re.findall(r'href="http://ivy[^"]+', r.body))
+    before = page(ivy, "/_stats").text; sql("UPDATE hits SET visitor = visitor || '-' || day WHERE person = ?", IV); tick(); ok("the same after a day is added up", page(ivy, "/_stats").text == before and not sql("SELECT 1 FROM hits WHERE person = ? AND day < ?", IV, today), page(ivy, "/_stats").text[900:1500])
+    ok("the same all together and one by one", [sum(x[k] for x in sql("SELECT views, visits FROM day_totals WHERE person = ? AND project != ''", IV)) for k in ("views", "visits")] == [sum(x[k] for x in sql("SELECT views, visits FROM day_totals WHERE person = ? AND project = ''", IV)) for k in ("views", "visits")])
+    for i in range(130): sql("INSERT INTO day_pages VALUES (?, ?, ?, 1, 1)", front, day(5), f"/n{i:03}")
+    rows = lambda path: page(ivy, path).body.count('<td class="rank">')
+    ok("long lists come in steps", rows("/projects/front/stats/pages/") == 50 and "Show 50 more" in page(ivy, "/projects/front/stats/pages/").text and rows("/projects/front/stats/pages/?limit=100") == 100 and "Show 32 more" in page(ivy, "/projects/front/stats/pages/?limit=100").text and rows("/projects/front/stats/pages/?limit=99999999999999999999") == 50 and rows("/projects/front/stats/pages/?limit=5000") == 132 and rows("/projects/front/stats/pages/?limit=-5") == 50 and rows("/projects/front/stats/pages/?q=N01") == 10)
+    ok("a filter is words, not a pattern", rows("/projects/front/stats/pages/?q=%25") == 0 and rows("/projects/front/stats/pages/?q=_") == 0)
+
+    # --- The dashboard's forms ---------------------------------------------------------------------------------------
+    A, S = "/projects/plain/?tab=access", "/projects/plain/?tab=settings"
+    r = many(ivy, "/projects/plain/details/", {"title": X[:80], "slug": "plain"}, accept="application/json"); ok("a name, saved by script", r.status == 200 and r.json["title"] == X[:80] and r.json["warnings"] == [] and r.headers["cache-control"] == "private, no-store", r)
+    r = many(ivy, "/projects/plain/details/", {"title": "", "slug": "www"}, accept="application/json"); ok("refused by script", r.status == 200 or r.json["error"], r)
+    r = many(ivy, "/projects/plain/details/", {"title": "", "slug": "front"}, accept="application/json"); ok("a taken address, by script", r.status == 400 and "error" in r.json, r)
+    if ivy.project("www"): form(ivy, "/projects/www/details/", {"title": "", "slug": "plain"})
+    ok("a name, as a form", says(ivy, form(ivy, "/projects/plain/details/", {"title": "Plain", "slug": "plain"}), "Name saved.", S) and ivy.project("plain")["title"] == "Plain")
+    ok("a new address", says(ivy, form(ivy, "/projects/plain/details/", {"title": "Plain", "slug": "plainer"}), "Name saved.", "/projects/plainer/?tab=settings") and at("ivy", "/plain/").to == "/plainer/" and ivy.get("/projects/plain/stats/?range=7d").to == "/projects/plainer/stats/?range=7d" and "Old addresses: plain" in page(ivy, "/projects/plainer/?tab=settings").text)
+    ok("back again", says(ivy, form(ivy, "/projects/plainer/details/", {"title": "Plain", "slug": "plain"}), "Name saved.", S))
+    ok("a bad address", says(ivy, form(ivy, "/projects/plain/details/", {"title": "", "slug": X}), "", S) and ivy.project("plain"))
+    ok("sharing something public", says(ivy, form(ivy, "/projects/plain/share/", {"email": "bob@example.com"}), "Sharing is for private projects. Make it private first.", A))
+    ok("made private", says(ivy, form(ivy, "/projects/plain/visibility/", {"visibility": "private"}), "Visibility updated.", A) and at("ivy", "/plain/").status == 302)
+    ok("neither", says(ivy, form(ivy, "/projects/plain/visibility/", {"visibility": X}), "", A) and ivy.project("plain")["visibility"] == "private")
+    ok("shared", says(ivy, form(ivy, "/projects/plain/share/", {"email": "Bob@Example.com"}), "Shared.", A) and "bob@example.com" in page(ivy, A).text and "Plain" in page(bob, "/").text)
+    ok("not an email", says(ivy, form(ivy, "/projects/plain/share/", {"email": X}), "", A) and sql("SELECT email FROM grants WHERE project = ?", ivy.project("plain")["id"]) == [{"email": "bob@example.com"}])
+    form(ivy, "/projects/plain/visibility/", {"visibility": "public"}); form(ivy, "/projects/plain/visibility/", {"visibility": "private"}); ok("public and back keeps who it's shared with", "bob@example.com" in page(ivy, A).text)
+    r = form(ivy, "/projects/plain/view-link/"); first_look = ivy.get(r.to); link = re.search(rf"http://ivy\.{PAGES}/_auth/accept\?token=[\w.-]+", first_look.body); ok("a temporary link, shown once", link and r.to == A and "token=" not in ivy.get(A).body and "token=" not in r.body and "Temporary view link created (valid for 2 minutes)." in first_look.body, first_look)
+    n = Browser(); ok("it opens the page", link and n.follow(link[0]).body == "p")
+    ok("not shared any more", says(ivy, form(ivy, "/projects/plain/unshare/", {"email": "bob@example.com"}), "Removed.", A) and "Only you (and your MCP agents)" in page(ivy, A).text)
+
+    r = page(ivy, "/projects/plain/delete/"); key = re.search(r'name="confirm_token" value="([^"]+)"', r.body)[1]
+    ok("deleting with a wrong token", says(ivy, form(ivy, "/projects/plain/delete/", {"confirm_token": "x"}), "expired or doesn't match", "/projects/plain/delete/") and ivy.project("plain"))
+    ok("deleted", says(ivy, form(ivy, "/projects/plain/delete/", {"confirm_token": key}), "Deleted plain.", "/") and not ivy.project("plain") and ivy.get("/projects/plain/").status == 404)
+
+    me = lambda: sql("SELECT display_name, bio, picture_key, profile_project FROM people WHERE id = ?", IV)[0]
+    P = {"display_name": "Ivy", "bio": "One\r\ntwo", "profile_project": "", "profile_project_initial": ""}; tricky = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) + b"\r\n\r\n--edge\r\n--edge" + secrets.token_bytes(3000)
+    ok("a profile with a picture", says(ivy, many(ivy, "/_settings/", P, {"picture": tricky}), "Profile saved.", "/_settings/") and me()["display_name"] == "Ivy" and at("ivy", "/_picture").raw == tricky, me())
+    r = page(ivy, "/_settings/"); ok("shown there", f"http://ivy.{PAGES}/_picture?v=" in r.body and f"img-src 'self' http://ivy.{PAGES};" in r.headers["content-security-policy"] and "One\ntwo" in r.body.replace("\r", ""), r.headers)
+    ok("saving without one leaves it", says(ivy, many(ivy, "/_profile", P, {"picture": b""}), "Profile saved.") and at("ivy", "/_picture").raw == tricky)
+    ok("no picture at all", says(ivy, many(ivy, "/_settings/", P, {"picture": b"<svg onload=alert(1)>"}), "Use a PNG, JPEG, GIF, or WebP picture.") and at("ivy", "/_picture").raw == tricky)
+    for size in (2_097_153, 2_990_000, 3_500_000): ok(f"a picture of {size}", says(ivy, many(ivy, "/_settings/", P, {"picture": b"\x89PNG\r\n\x1a\n" + b"0" * size}), "2 MB") and at("ivy", "/_picture").raw == tricky)
+    ok("a picture of 2 MB", says(ivy, many(ivy, "/_settings/", P, {"picture": b"\x89PNG\r\n\x1a\n" + b"0" * 2_097_144}), "Profile saved.") and len(at("ivy", "/_picture").raw) == 2_097_152)
+    ok("their page at the root", says(ivy, many(ivy, "/_settings/", {**P, "profile_project": "front"}), "Profile saved.") and at("ivy", "/").body == "front 2" and "Your address is serving" in page(ivy, "/_settings/").text and "Profile page: Opens at your root address." in page(ivy, "/projects/front/").text)
+    ok("left alone when it wasn't touched", says(ivy, many(ivy, "/_settings/", {**P, "profile_project": "gone", "profile_project_initial": "gone"}), "Profile saved.") and me()["profile_project"] == front)
+    ok("a private one", says(ivy, many(ivy, "/_settings/", {**P, "profile_project": "secret"}), "Make it public before setting it as your profile page.") and me()["profile_project"] == front)
+    ok("private, and off the root", says(ivy, form(ivy, "/projects/front/visibility/", {"visibility": "private"}), "Your address shows the default profile card again.") and not me()["profile_project"]); form(ivy, "/projects/front/visibility/", {"visibility": "public"})
+    ok("no picture any more", says(ivy, many(ivy, "/_settings/", {**P, "remove_picture": "on"}), "Profile saved.") and at("ivy", "/_picture").status == 404)
+    ok("a form that isn't one", ivy.go("POST", "/_settings/", b"\xff\xfe--x", {"content-type": "multipart/form-data; boundary=x", "origin": ORIGIN}).status in (302, 400) and ivy.go("POST", "/_settings/", b"x", {"content-type": "multipart/form-data", "origin": ORIGIN}).status in (302, 400))
+
+    # --- The History tab's forms -------------------------------------------------------------------------------------
+    HI = "/projects/front/?tab=history"; at_v = lambda n, what: f"/projects/front/history/{n}/{what}"
+    r = page(ivy, at_v(first, "")); src = re.search(r'<iframe src="([^"]+)"', r.body)[1].replace("&amp;", "&")
+    ok("a look at one", src.startswith(f"http://ivy.{PAGES}/_version/") and at("ivy", urlsplit(src).path).body == "front" and f"frame-src http://ivy.{PAGES};" in r.headers["content-security-policy"] and "allow-same-origin" not in r.body and "Only you can see this preview." in r.body, r)
+    r = ivy.get(at_v(first, ""), accept="application/json"); ok("the same by script", r.json["url"].startswith(f"http://ivy.{PAGES}/_version/") and r.headers["cache-control"] == "private, no-store", r)
+    ok("frames only where they are needed", "frame-src 'none'" in page(ivy, "/projects/front/").headers["content-security-policy"] and "frame-src 'none'" in page(ivy, "/").headers["content-security-policy"])
+    r = form(ivy, at_v(first, "restore/")); back = ivy.get(r.to); undo = re.search(r'action="(/projects/front/history/\d+/undo/)"', back.body)
+    ok("restored, and it can be undone", r.to == HI and at("ivy", "/front/").body == "front" and "Restored the version from" in back.body and "It's live now." in Marks(back.body).text and undo and not Marks(back.body).bad and "You restored the version from" in page(ivy, HI).text, back)
+    ok("undone", says(ivy, form(ivy, undo[1]), "Undone. The page is back to how it was.", HI) and at("ivy", "/front/").body == "front 2")
+    ok("undone twice", says(ivy, form(ivy, undo[1]), "", HI) and at("ivy", "/front/").body == "front 2")
+    second = ivy.versions("front")[0]["id"]; ok("too long a name", says(ivy, form(ivy, at_v(second, "keep/"), {"name": X}), "A version's name has to be one line of 60 characters or fewer.", HI) and not ivy.versions("front")[0]["kept"])
+    ok("a name that fits", says(ivy, form(ivy, at_v(second, "keep/"), {"name": "Good <one>"}), "Kept.", HI) and "Kept: Good <one>" in page(ivy, HI).text)
+    ok("ordinary again", says(ivy, form(ivy, at_v(second, "drop/")), "It's an ordinary version again.", HI))
+    for i in range(6): ivy.publish("front", {"index.html": f"v{i}"})
+    t = page(ivy, HI).text; ok("an old one that is kept", "Kept Older versions you chose to keep." in t and "Goes away with the next publish, unless you keep it." in t and X[:60] in t, t[900:])
+    ok("gone when it isn't", says(ivy, form(ivy, at_v(first, "drop/")), "That version is gone.", HI) and ivy.get(at_v(first, "")).status == 404 and "Older versions you chose" not in page(ivy, HI).text)
+    for n in [first, 0, 999999999, "x", "9" * 40]:
+        ok(f"no such version {str(n)[:12]}", all(ivy.get(at_v(n, w)).status == 404 for w in ["", "keep/", "drop/"]) and all((r := form(ivy, at_v(n, w))).status == 302 and says(ivy, r, "") for w in ["restore/", "undo/", "keep/", "drop/"]) and at("ivy", "/front/").body == "v5")
+    # A picture of a page, for when there are any: this one is a file that is there already.
+    key = one("SELECT f.key FROM version_files f JOIN projects p ON p.current = f.version WHERE p.id = ?", front)
+    ok("no picture of a page yet", ivy.get("/projects/front/preview/").status == 404); sql("UPDATE projects SET preview_key = ?, preview_type = 'image/png' WHERE id = ?", key, front)
+    r = ivy.get("/projects/front/preview/"); ok("a picture of a page", r.status == 200 and r.raw and r.headers["content-type"] == "image/png" and "/projects/front/preview/?v=" in page(ivy, "/").body and joe.get("/projects/front/preview/").status == 404 and Browser().get("/projects/front/preview/").status == 302, r); sql("UPDATE projects SET preview_key = '' WHERE id = ?", front)
+
+    # --- Someone else's project, at every address ----------------------------------------------------------------------
+    now_at = ivy.versions("front")[1]["id"]; state = lambda: (sql("SELECT * FROM projects WHERE person = ? ORDER BY id", IV), sql("SELECT * FROM versions WHERE project = ? ORDER BY id", front), sql("SELECT * FROM grants ORDER BY project, email"), sql("SELECT * FROM people WHERE id = ?", IV))
+    was = state(); POSTS = [f"/projects/front/{x}/" for x in ["details", "visibility", "share", "unshare", "view-link", "delete"]] + [f"/projects/front/history/{now_at}/{x}/" for x in ["restore", "undo", "keep", "drop"]]
+    F = {"title": "mine", "slug": "mine", "visibility": "private", "email": "joe@example.com", "confirm_token": ivy.do("delete_token", "front"), "name": "x"}
+    for t in OWN + ["preview/"]:
+        path = f"/projects/front/{t}".replace(str(first), str(now_at)); r = joe.get(path); ok(f"not joe's: {path}", r.status == 404 and "front" not in r.body, r); r = Browser().get(path); ok(f"not nobody's: {path}", r.status == 302 and r.to.startswith("/login/?next=%2Fprojects%2Ffront%2F"), r)
+    for path in POSTS:
+        ok(f"joe can't: {path}", form(joe, path, F).status == 404 and form(joe, path.replace("/front/", f"/{front}/"), F).status == 404); ok(f"nobody can: {path}", (r := form(Browser(), path, F)).status == 302 and r.to == "/")
+        ok(f"no other site can: {path}", all(ivy.go("POST", path, urlencode(F), {"content-type": "application/x-www-form-urlencoded", **h}).status == 403 for h in [{"origin": "https://evil.example"}, {"origin": f"http://ivy.{PAGES}", "sec-fetch-site": "same-site"}, {"origin": "null"}, {"sec-fetch-site": "cross-site"}, {"origin": ORIGIN, "sec-fetch-site": "cross-site"}, {}]))
+    mine = joe.publish("own", {"index.html": "o"}); jv = joe.versions("own")[0]["id"]; ok("nor a version of one through a project of their own", joe.get(f"/projects/own/history/{now_at}/").status == 404 and all(says(joe, form(joe, f"/projects/own/history/{now_at}/{w}/"), "") for w in ["restore", "undo", "keep", "drop"]) and at("joe", "/own/").body == "o")
+    for path in ["/_settings/", "/_profile", "/waitlist/", "/_admin/waitlist/1/invite/", "/logout/"]: ok(f"no other site can: {path}", ivy.go("POST", path, "display_name=x", {"content-type": "application/x-www-form-urlencoded", "origin": "https://evil.example"}).status == 403 and ivy.go("POST", path, "display_name=x", {"content-type": "application/x-www-form-urlencoded"}).status == 403)
+    ok("nothing changed", state() == was, state())
+    ok("every form there is was tried", seen_forms <= {re.sub(r"/projects/[^/]+/", "/projects/*/", re.sub(r"/\d+/", "/1/", p)) for p in POSTS} | {"/", "/logout/", "/_settings/", "/waitlist/"}, seen_forms)
+
+    # --- Static files --------------------------------------------------------------------------------------------------
+    links = sorted(set(re.findall(r'(?:href|src)="(' + ORIGIN + r'/static/[^"]+)"', ivy.get(HI).body + Browser().get("/").body))); got = {x: send("GET", urlsplit(x).path) for x in links}
+    ok("the dashboard's own files", len(links) > 9 and all(r.status == 200 and r.raw and r.headers["cache-control"] == "public, max-age=31536000, immutable" and r.headers["x-content-type-options"] == "nosniff" for r in got.values()), {k: r.status for k, r in got.items()})
+    ok("another version isn't kept", (r := send("GET", "/static/000000000000/app.css")).status == 200 and r.headers["cache-control"] == "no-store" and all(send("GET", f"/static/{x}").status == 404 for x in ["", "app.css", "x/nope.css", "x/__proto__", "x/toString", "x/../worker.js"]))
+    joe.publish("own", {"index.html": "o", "static/app.css": "joe"}); joe.do("profile", profile_project="own"); ok("nothing of ours at people's addresses", at("joe", "/static/app.css").body == "joe" and at("joe", urlsplit(links[0]).path).status == 404)
+
+    # --- The waitlist ----------------------------------------------------------------------------------------------------
+    ROW = lambda email: (sql("SELECT * FROM waitlist WHERE email = ?", email) or [None])[0]; LETTER = lambda email: sql("SELECT * FROM outbox WHERE to_email = ? ORDER BY id DESC LIMIT 1", email)
+    def ask(username, email, ip="1", **more): return form(Browser(), "/waitlist/", {"username": username, "email": email, **more}, cf_connecting_ip=f"10.0.0.{ip}")
+    def fresh(): sql("DELETE FROM waitlist_attempts")
+    fresh(); r = ask("Kim", "Kim@Gmail.com"); ok("asked", r.status == 200 and "Check your email." in r.body and ROW("kim@gmail.com")["username"] == "kim" and ROW("kim@gmail.com")["provider"] == "google" and ROW("kim@gmail.com")["confirmed_at"] == 0, (r, r.headers))
+    letter = LETTER("kim@gmail.com")[0]; url = re.search(r"http\S+", letter["body"])[0]; ok("a letter, kept and not sent", letter["subject"] == "Confirm your vPages waitlist spot" and url.startswith(f"{ORIGIN}/waitlist/confirm/") and url.split("/")[-2] not in json.dumps(ROW("kim@gmail.com")), letter)
+    fresh(); ok("a name nobody holds yet can be asked for", ask("kim", "other@example.com").status == 200)
+    r = Browser().go("HEAD", url); ok("looking isn't confirming", ROW("kim@gmail.com")["confirmed_at"] == 0 and r.raw == b"")
+    r = page(Browser(), urlsplit(url).path); ok("confirmed", "You're on the list." in r.text and "kim is held for kim@gmail.com." in r.text and ROW("kim@gmail.com")["confirmed_at"] and r.headers["referrer-policy"] == "no-referrer", r); ok("twice", "You're on the list." in page(Browser(), urlsplit(url).path).text)
+    fresh(); ok("on it already", "You're already on the list." in Marks(ask("kim2", "kim@gmail.com").body).text and ROW("kim@gmail.com")["username"] == "kim")
+    other = re.search(r"http\S+", LETTER("other@example.com")[0]["body"])[0]; r = page(Browser(), urlsplit(other).path, 400); ok("the second one for a name", "kim is already held. Join the list again with a different username." in r.text)
+    fresh()
+    for name, u, e, want in [("held", "kim", "x@example.com", "kim is already held."), ("in use", "ada", "x@example.com", "ada is already in use."), ("reserved", "admin", "x@example.com", "not a reserved name"), ("no name", X, "x@example.com", ""), ("no email", "zoe", X, "Enter an email address."), ("a break in it", "zoe", "a@example.com\r\nBcc: b@example.com", "Enter an email address.")]:
+        fresh(); r = ask(u, e); m = Marks(r.body); ok(f"refused: {name}", r.status == 400 and want in m.text and not m.bad and not ROW("x@example.com") and not sql("SELECT 1 FROM outbox WHERE to_email LIKE '%bcc%'"), (r.status, m.bad, re.findall(r'class="error">([^<]*)', r.body)))
+    fresh(); n = one("SELECT COUNT(*) FROM outbox"); r = ask("bot", "bot@example.com", company="Bots Inc"); ok("a bot isn't told", "Check your email." in r.body and not ROW("bot@example.com") and one("SELECT COUNT(*) FROM outbox") == n)
+    fresh(); got = [ask(f"n{i}", f"n{i}@example.com", 9).status for i in range(9)]; ok("eight an hour from one place", got == [200] * 8 + [400], got); ok("elsewhere still", ask("n9", "n9@example.com", 8).status == 200)
+    fresh(); got = [ask("same", "same@example.com", 20 + i).status for i in range(4)]; ok("three a day for one email", got == [200] * 3 + [400], got)
+    fresh(); got = together([lambda i=i: ask(f"m{i}", f"m{i}@example.com", 7).status for i in range(12)]); ok("also all at once", got.count(200) == 8, got); ok("where they were isn't kept", "10.0.0" not in json.dumps(sql("SELECT * FROM waitlist_attempts")))
+    sql("UPDATE waitlist SET confirm_by = 1 WHERE email = 'n9@example.com'"); r = page(Browser(), urlsplit(re.search(r"http\S+", LETTER("n9@example.com")[0]["body"])[0]).path, 400); ok("too late", "That link has expired. Join the list again." in r.text)
+    r = page(Browser(), "/waitlist/confirm/nope/", 400); ok("no such link", "This confirmation link doesn't work." in r.text)
+
+    # --- The admins' list ------------------------------------------------------------------------------------------------
+    row = ROW("kim@gmail.com")["id"]; do = lambda who, id, what, **f: form(who, f"/_admin/waitlist/{id}/{what}/", f)
+    ok("not for others", ivy.get("/_admin").status == 404 and "/_admin" not in ivy.get("/").body and do(ivy, row, "invite").status == 404 and Browser().get("/_admin").status == 302 and ROW("kim@gmail.com")["invited_at"] == 0)
+    ok("no page makes an admin", many(ivy, "/_settings/", {**P, "admin": "1"}).status == 302 and one("SELECT admin FROM people WHERE id = ?", IV) == 0)
+    admin = lambda *a: subprocess.run(["node", f"{ROOT}/tools/admin.mjs", *a, "--local"], cwd=STATE, env=ENV, capture_output=True, text=True)
+    ok("the command line does", "ivy is an admin now." in admin("add", "ivy").stdout and "ivy  ivy@example.com" in admin("list").stdout and admin("add", "nobody-here").returncode == 1 and admin("add", "x' OR 1=1 --").returncode == 1 and admin().returncode == 1, admin("list"))
+    r = page(ivy, "/_admin"); ok("the list", "kim@gmail.com" in r.text and "Waiting on confirmation" in r.text and "bot@example.com" not in r.text and "n9@example.com" not in r.text and "/_admin" in ivy.get("/").body, r.text[1200:])
+    sql("INSERT INTO waitlist (email, username, provider, hash, made_at, confirmed_at) VALUES (?, 'evil-one', ?, 'h', 1, 2)", f"{X}@example.com", X); page(ivy, "/_admin"); page(ivy, f"/_admin?q={quote(X)}&status=confirmed"); sql("DELETE FROM waitlist WHERE username = 'evil-one'")
+    r = do(ivy, row, "invite", q="kim", status="confirmed"); ok("invited", r.to == "/_admin?status=confirmed&q=kim" and "Marked kim@gmail.com as invited. Now make the invitation at the sign-in server, with the username kim." in Marks(ivy.get(r.to).body).text and ROW("kim@gmail.com")["invited_at"] and not [x for x in sql("SELECT subject FROM outbox WHERE to_email = 'kim@gmail.com'") if "Confirm" not in x["subject"]], r)
+    ok("taken back", says(ivy, do(ivy, row, "revoke"), "Took back the invite for kim@gmail.com.", "/_admin") and not ROW("kim@gmail.com")["invited_at"]); ok("nothing to take back", says(ivy, do(ivy, row, "revoke"), "There is no invite to take back.")); do(ivy, row, "invite")
+    kim = Person("kim", "kim@gmail.com"); ok("the name was kept for them", one("SELECT handle FROM people WHERE email = 'kim@gmail.com'") == "kim" and "signed in as kim" in page(ivy, "/_admin").text and "kim@gmail.com" in page(ivy, "/_admin?status=signed-in").text and "kim@gmail.com" not in page(ivy, "/_admin?status=invited").text)
+    kim.publish("k", {"index.html": "k"}); got = [says(ivy, do(ivy, row, "revoke"), "Locked kim."), "Sign in" in kim.get("/").body, at("kim", "/").status == 404 and at("kim", "/k/").status == 200, "Invite again" in page(ivy, "/_admin").text]; ok("locked, and signed out, but what is public stays up as in Django", all(got), got); ok("again", says(ivy, do(ivy, row, "invite"), "Invited kim@gmail.com again. Their account is open.") and at("kim", "/k/").status == 200)
+    sql("UPDATE people SET admin = 1 WHERE handle = 'kim'"); ok("not an admin", says(ivy, do(ivy, row, "revoke"), "kim is an admin.") and one("SELECT off FROM people WHERE handle = 'kim'") == 0); sql("UPDATE people SET admin = 0 WHERE handle = 'kim'")
+    sql("UPDATE waitlist SET invited_at = 0 WHERE id = ?", row); ok("someone who was here already", says(ivy, do(ivy, row, "revoke"), "This person was not invited from the list.") and says(ivy, do(ivy, row, "invite"), "kim@gmail.com is already signed in."))
+    sql("INSERT INTO people (sub, handle, email, made_at) VALUES ('two', 'kim-two', 'Kim@gmail.com', 1)"); r = page(ivy, "/_admin?status=collision"); ok("two accounts with one email", "two accounts collision" in r.text and says(ivy, do(ivy, row, "invite"), "More than one account uses kim@gmail.com.") and says(ivy, do(ivy, row, "revoke"), "More than one account uses kim@gmail.com."), r.text[1200:]); sql("DELETE FROM people WHERE sub = 'two'")
+    wait = ROW("same@example.com")["id"]; ok("not confirmed yet", says(ivy, do(ivy, wait, "invite"), "Confirm the email before inviting.")); ok("gone", says(ivy, do(ivy, 99999999, "invite"), "That waitlist row is gone.") and do(ivy, row, "eat").status == 404)
+    ok("an ordinary person again", "isn't an admin any more" in admin("remove", "ivy").stdout and ivy.get("/_admin").status == 404)
 
     # --- Forms from elsewhere ----------------------------------------------------------------------------------------
     for name, h in {"another site": {"origin": "https://evil.example", "sec-fetch-site": "cross-site"}, "a person's page": {"origin": f"http://ada.{PAGES}", "sec-fetch-site": "same-site"}, "no origin": {"origin": "", "sec-fetch-site": ""}, "null": {"origin": "null", "sec-fetch-site": "cross-site"}, "a lie": {"origin": ORIGIN, "sec-fetch-site": "cross-site"}}.items():

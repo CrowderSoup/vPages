@@ -1,6 +1,7 @@
 // The Worker: Artery's, plus what it can't do yet. That is sending files straight from R2, taking uploads without copying
-// them through Blood, counting a view after the page is out, and the timer.
+// them through Blood, the dashboard's own static files, counting a view and sending email after the page is out, and the timer.
 import app from "./build/worker.js";
+import { files, version } from "./build/static.js";
 
 /** What this file and the app tell each other. Nobody else gets to say any of it. */
 const OWN = "x-vpages-";
@@ -8,9 +9,11 @@ const TIMEOUT = 10_000;
 /** The most a request to the dashboard may carry. Publishing with everything in one request is only there in development. */
 const MOST = 1_000_000;
 const MOST_DEV = 30_000_000;
+/** Settings can carry a picture. It may have 2 MB; a little more gets through, so that the app can say what is wrong. */
+const MOST_PICTURE = 3_000_000;
 const send = globalThis.fetch;
 
-// Only the sign-in server is ever asked anything. It gets ten seconds, and can't send us anywhere else.
+// Only the sign-in server and the one that sends email are ever asked anything. They get ten seconds, and can't send us on.
 globalThis.fetch = (input, init = {}) => send(input, { ...init, redirect: "manual", signal: AbortSignal.timeout(TIMEOUT) });
 
 const seconds = () => String(Math.floor(Date.now() / 1000));
@@ -33,12 +36,15 @@ export default {
 			return Response.redirect(url.href, 301);
 		}
 		const home = url.origin === env.APP_ORIGIN;
+		if (home && url.pathname.startsWith("/static/")) return fixed(request, url.pathname.slice(8));
 		if (home && url.pathname.startsWith("/_upload/")) return upload(request, env, ctx, url.pathname.slice(9));
 		return respond(request, env, ctx, url, home);
 	},
 	async scheduled(event, env, ctx) {
 		const done = await inside(env, ctx, "tidy");
-		if (done.status !== 200) throw new Error("tidying didn't work, see the line above");
+		// Letters that couldn't go out right away.
+		const sent = await inside(env, ctx, "mail");
+		if (done.status !== 200 || sent.status !== 200) throw new Error("the timer's work wasn't done, see the line above");
 	},
 };
 
@@ -49,15 +55,18 @@ async function respond(request, env, ctx, url, home) {
 	if (!home && method !== "GET" && method !== "HEAD") return new Response("Method Not Allowed\n", { status: 405, headers: { allow: "GET, HEAD", "content-type": "text/plain; charset=utf-8" } });
 	let body;
 	if (method === "POST") {
-		body = await start(request, home && url.pathname.startsWith("/_dev/") && env.DEV === "1" ? MOST_DEV : MOST);
-		if (!body) return plain(413, "Too large\n");
+		const picture = home && (url.pathname === "/_settings/" || url.pathname === "/_profile");
+		body = await start(request, home && url.pathname.startsWith("/_dev/") && env.DEV === "1" ? MOST_DEV : picture ? MOST_PICTURE : MOST);
+		if (!body && !picture) return plain(413, "Too large\n");
 	}
 	const headers = new Headers(request.headers);
 	for (const name of [...headers.keys()]) if (name.startsWith(OWN)) headers.delete(name);
 	headers.set("x-vpages-now", seconds());
+	headers.set("x-vpages-static", version);
+	if (method === "POST" && !body) headers.set("x-vpages-over", "1");
 	const response = await app.fetch(new Request(request.url, { method, headers, body }), env, ctx);
 	const out = new Headers(response.headers);
-	const file = out.get("x-vpages-file"), seen = out.get("x-vpages-view");
+	const file = out.get("x-vpages-file"), seen = out.get("x-vpages-view"), mail = out.has("x-vpages-mail");
 	for (const name of [...out.keys()]) if (name.startsWith(OWN)) out.delete(name);
 	let content = response.body;
 	if (file) {
@@ -73,6 +82,7 @@ async function respond(request, env, ctx, url, home) {
 		}
 	}
 	if (seen) ctx.waitUntil(count(env, ctx, request, url, seen).catch((e) => console.error(`stats: ${e}`)));
+	if (mail) ctx.waitUntil(inside(env, ctx, "mail").catch((e) => console.error(`mail: ${e}`)));
 	if (!out.has("x-content-type-options")) out.set("x-content-type-options", "nosniff");
 	if (!out.has("referrer-policy")) out.set("referrer-policy", "strict-origin-when-cross-origin");
 	if (env.APP_ORIGIN.startsWith("https:")) out.set("strict-transport-security", "max-age=63072000");
@@ -83,6 +93,18 @@ function count(env, ctx, request, url, seen) {
 	const headers = { "x-vpages-seen": seen, "x-vpages-at": url.host.slice(0, -env.PAGES_DOMAIN.length - 1), "x-vpages-ip": request.headers.get("cf-connecting-ip") ?? "" };
 	for (const name of ["user-agent", "referer"]) headers[name] = request.headers.get(name) ?? "";
 	return inside(env, ctx, "view", { headers });
+}
+
+/** The dashboard's stylesheets, scripts and fonts. People's profile cards use them from here too. */
+function fixed(request, path) {
+	if (request.method !== "GET" && request.method !== "HEAD") return plain(405, "Method Not Allowed\n");
+	const at = path.indexOf("/"), name = path.slice(at + 1);
+	if (at < 0 || !Object.hasOwn(files, name)) return plain(404, "Not Found\n");
+	const [type, bytes] = files[name];
+	// A page from before a deploy still finds its files, but then nobody keeps them.
+	const kept = path.slice(0, at) === version ? "public, max-age=31536000, immutable" : "no-store";
+	const headers = { "content-type": type, "cache-control": kept, "x-content-type-options": "nosniff", "access-control-allow-origin": "*", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox" };
+	return new Response(request.method === "HEAD" ? null : Uint8Array.fromBase64(bytes), { headers });
 }
 
 /** The body, or nothing when it is over `most` bytes. No more than that is ever held. */

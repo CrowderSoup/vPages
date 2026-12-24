@@ -38,3 +38,6 @@ pub fn unsealed(about: str, s: str) -> Option<str> needs { artery.Crypto, artery
     let key = sealing_key()?
     try { .Some(std.text.from_utf8_lossy(artery.unseal(key, std.bytes.of_str(about), raw)?)) } catch { artery.BindingError { .. } => .None }
 }
+
+/// Something to recognize again without keeping it as it is.
+pub fn hidden(about: str, what: str) -> str needs { artery.Crypto, artery.Vars } fails { artery.BindingError } { b64(artery.hmac_of(signing_key()?, std.bytes.of_str("vpages.$about\n$what"))?) }

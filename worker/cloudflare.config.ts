@@ -29,6 +29,18 @@ export default defineConfig({
 			// The OpenID Connect server people sign in at. Its secret is OIDC_CLIENT_SECRET.
 			ISSUER: bindings.text(process.env.VPAGES_ISSUER || (dev ? "http://localhost:8821" : "https://id.example.com")),
 			OIDC_CLIENT_ID: bindings.text(process.env.VPAGES_CLIENT_ID || "vpages"),
+			// What the button to sign in says after "Continue with".
+			SIGN_IN_NAME: bindings.text(process.env.VPAGES_SIGN_IN_NAME || "single sign-on"),
+			// Where an admin invites someone to that server, once they are marked as invited here. Empty shows no link.
+			INVITE_URL: bindings.text(process.env.VPAGES_INVITE_URL ?? ""),
+			// Other apps in the switcher by the logo: "Name=https://address Name=https://address".
+			APPS: bindings.text(process.env.VPAGES_APPS ?? ""),
+			// Live examples on the start page: whose address they are at, and "example=project" for those there are.
+			DEMO_URL: bindings.text(process.env.VPAGES_DEMO_URL ?? ""),
+			DEMO_PAGES: bindings.text(process.env.VPAGES_DEMO_PAGES ?? ""),
+			// Email goes out through Resend with RESEND_KEY. In development it stays in the outbox, to be read there.
+			MAIL_FROM: bindings.text(process.env.VPAGES_MAIL_FROM || "vPages <vpages@example.com>"),
+			...(dev ? { MAIL_KEPT: bindings.text("1") } : { RESEND_KEY: bindings.secret() }),
 			// SIGNING_KEY: 32 random bytes in base64. Links, cookies for private pages and unfinished sign-ins are signed or sealed with it.
 			...(dev
 				? { DEV: bindings.text("1"), SIGNING_KEY: bindings.text("ZGV2ZWxvcG1lbnQtb25seS1rZXktMzItYnl0ZXMhISE="), OIDC_CLIENT_SECRET: bindings.text("dev-secret") }

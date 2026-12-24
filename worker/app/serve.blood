@@ -237,7 +237,7 @@ pub fn handoff(c: Ctx, project: str, handle: str, slug: str, next: str, wait: i6
 }
 
 /// At the dashboard: someone wants to read a private page.
-pub fn view_page(c: Ctx) -> artery.Response needs { Db, artery.Crypto, artery.Vars } fails { Stop, artery.BindingError } {
+pub fn view_page(c: Ctx) -> artery.Response needs { Db, artery.RequestData, artery.Crypto, artery.Vars } fails { Stop, artery.BindingError } {
     need_person(c)?
     let rows = Db.query("SELECT p.id, p.slug FROM projects p JOIN people o ON o.id = p.person WHERE o.handle = ?2 AND p.slug = ?3 AND p.visibility = 'private' AND o.off = 0 AND $MAY_SEE", [int(c.person.id), text(c.req.query("handle") ?? ""), text(c.req.query("slug") ?? "")])?
     if rows.len() != 1 { return missing_page(c) }

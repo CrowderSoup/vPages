@@ -178,6 +178,12 @@ pub fn check_emails(raw: Vec<str>, owner: str) -> Vec<str> fails { Refused } {
     out
 }
 
+/// Makes it public or private. Who it is shared with stays, for when it is private again.
+pub fn switch_visibility(c: Ctx, p: Project, visibility: str) needs { Db } fails { Refused, artery.BindingError } {
+    let to = check_visibility(visibility)?
+    let _ = Db.run("UPDATE projects SET visibility = ?1, updated_at = ?2, preview_due_at = CASE WHEN ?3 = 1 THEN ?2 + $PREVIEW_WAIT ELSE preview_due_at END WHERE id = ?4 AND person = ?5", [text(to), int(c.now), int(if p.is_root && to == "private" { 1 } else { 0 }), text(p.id), int(c.person.id)])?
+}
+
 /// Sets who may see it: everyone, or the owner and `emails`.
 pub fn set_visibility(c: Ctx, ref: str, visibility: str, emails: Vec<str>) -> Obj needs { Db } fails { Refused, artery.BindingError } {
     let p = owned(c.person, ref)?
@@ -186,7 +192,7 @@ pub fn set_visibility(c: Ctx, ref: str, visibility: str, emails: Vec<str>) -> Ob
     // Whoever may no longer see it is taken off before anything else, and new people are let in last. So if this stops
     // halfway, nobody sees more than they should.
     let _ = Db.run("DELETE FROM grants WHERE project = ? AND email NOT IN (SELECT value FROM json_each(?))", [text(p.id), text(json_texts(list))])?
-    let _ = Db.run("UPDATE projects SET visibility = ?1, updated_at = ?2, preview_due_at = CASE WHEN ?3 = 1 THEN ?2 + $PREVIEW_WAIT ELSE preview_due_at END WHERE id = ?4 AND person = ?5", [text(to), int(c.now), int(if p.is_root && to == "private" { 1 } else { 0 }), text(p.id), int(c.person.id)])?
+    switch_visibility(c, p, to)?
     let _ = Db.run("INSERT OR IGNORE INTO grants (project, email) SELECT p.id, e.value FROM projects p, json_each(?2) e WHERE p.id = ?1", [text(p.id), text(json_texts(list))])?
     let o = summary(c, p.id)?
     if p.is_root && to == "private" { o.bool("profile_page_cleared", true) }

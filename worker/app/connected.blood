@@ -1,0 +1,31 @@
+/// The settings page for agents that connect over MCP. The address is right; the list of who is connected is for whoever
+/// builds MCP to fill in: `connected_apps` gives its rows, and their button posts to /_settings/mcp/oauth/<id>/revoke/.
+namespace vpages
+
+@derive(artery.Template)
+@artery.html(r##"<div class="frame-settings-row"><div class="frame-settings-row-copy"><div class="frame-settings-row-label">{name}</div><p class="frame-settings-row-desc">{about}</p></div><div class="frame-settings-row-control"><form method="post" action="/_settings/mcp/oauth/{id}/revoke/"><button class="btn-sm danger" type="submit">Revoke</button></form></div></div>"##)
+pub struct ConnectedApp { pub id: str, pub name: str, pub about: str }
+
+/// Nothing yet. `about` is like "Connected Dec 3, 2026 · Last active 2 days ago".
+pub fn connected_apps(c: Ctx) -> Vec<ConnectedApp> needs { Db } fails { artery.BindingError } {
+    let _ = c
+    []
+}
+
+@derive(artery.Template)
+@artery.html(r##"<ol><li>In your MCP client (such as <a href="https://claude.ai/customize/connectors" target="_blank" rel="noopener">Claude Connectors</a>, Cursor, Grok, Claude Code, or VS Code), add a new remote MCP server using the URL above.</li><li>Choose <strong>Sign in / OAuth</strong> with automatic dynamic registration (leave any client fields blank).</li><li>Approve access on the vPages consent screen to sign the agent in as <code>{handle}</code>.</li><li>Ask your agent to publish a page, read a file from a private page, or open a private page in a browser.</li></ol><p class="hint">Supports OAuth 2.1 + PKCE with dynamic client registration (RFC 7591) for hosted clients, desktop apps, and local loopback agents.</p>"##)
+pub struct ConnectSteps { pub handle: str }
+
+@derive(artery.Template)
+@artery.html(r##"<section class="frame-settings-section" id="connect"><div class="frame-settings-section-head"><h2>Connect an agent (MCP)</h2><p>Add vPages as a remote MCP server in any OAuth-capable client — Claude, Claude Code, Cursor, Grok, ChatGPT, VS Code, Windsurf, or your own agent.</p></div>
+<div class="frame-settings-card"><div class="frame-settings-row"><div class="frame-settings-row-copy"><div class="frame-settings-row-label"><code class="frame-settings-code">{url}</code>{#if any} <span class="frame-settings-pill frame-settings-pill-success">Connected</span>{/if}</div><p class="frame-settings-row-desc">{#if any}Connected agents can publish pages, read files directly, and open private pages via short-lived links.{:else}Supports OAuth 2.1 + PKCE with dynamic client registration (RFC 7591).{/if}</p></div><div class="frame-settings-row-control"><button class="btn-sm quiet" type="button" data-copy="{url}">Copy</button></div></div>
+<div class="frame-settings-row-stack">{#if any}<details class="mcp-steps"><summary>How to connect</summary>{steps}</details>{:else}<details class="mcp-steps" open><summary>How to connect</summary>{steps}</details>{/if}</div></div></section>
+<section class="frame-settings-section"><div class="frame-settings-section-head"><h2>Connected clients</h2><p>OAuth and MCP agents currently authorized as <code>{handle}</code>. Revoking access disconnects the agent immediately.</p></div>
+<div class="frame-settings-card">{#if any}{#each apps as a}{a}{/each}{:else}<div class="frame-settings-row"><div class="frame-settings-row-copy"><p class="frame-settings-row-desc">No connected MCP clients yet.</p></div></div>{/if}</div></section>"##)
+pub struct ConnectedPage { pub url: str, pub any: bool, pub steps: ConnectSteps, pub handle: str, pub apps: Vec<ConnectedApp> }
+
+pub fn connected_page(c: Ctx) -> artery.Response needs { Db, artery.RequestData, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let apps = connected_apps(c)?
+    let body = artery.render(ConnectedPage { url: "${c.origin}/mcp", any: apps.len() > 0, steps: ConnectSteps { handle: c.person.handle.clone() }, handle: c.person.handle.clone(), apps })
+    settings_page(c, desk_of(c)?, "mcp", "MCP & Agents", move body)
+}

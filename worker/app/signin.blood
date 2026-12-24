@@ -27,14 +27,14 @@ priv fn server() -> Server needs { artery.Fetch, artery.Vars } fails { Refused, 
     s
 }
 
-priv fn trouble(c: Ctx, why: str) -> artery.Response {
+priv fn trouble(c: Ctx, why: str) -> artery.Response needs { artery.RequestData } {
     let res = say(c, 502, "Signing in didn't work", "Nothing is wrong with your account. Try again in a moment.", "/login/", "Try again")
     res.log = "sign-in: $why"
     res
 }
 
 /// Off to the sign-in server. What has to be the same when they come back goes into a sealed cookie.
-pub fn login(c: Ctx) -> artery.Response needs { artery.Fetch, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+pub fn login(c: Ctx) -> artery.Response needs { artery.RequestData, artery.Fetch, artery.Crypto, artery.Vars } fails { artery.BindingError } {
     let back = safe_back(c.req.query("next") ?? "/")
     if c.signed_in() { return go(back) }
     let s = server() catch {
