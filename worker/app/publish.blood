@@ -1,0 +1,282 @@
+/// Publishing. The bytes and a whole new version are written first, where nobody sees them. Then one statement makes that
+/// version the live one, if everything it was based on is still so. Whoever loses that race does it again on top of
+/// what won, so a patch never takes someone else's files away. Whatever is left behind is swept up by the timer.
+namespace vpages
+
+/// How often a publish starts over when others got in between. Each time, at least one of them got through.
+const TRIES: u64 = 24
+/// Bytes that no version has taken up after this long are looked at by the timer.
+const NEW_BYTES_WAIT: i64 = 3600
+
+/// A file of a version. `upload` is the upload it came in, until the version is live.
+@derive(std.Eq)
+pub struct Entry { pub path: str, pub key: str, pub size: i64, pub sha256: str, pub kind: str, pub upload: str }
+
+/// A file someone sends: either its bytes or an upload.
+priv struct Incoming { entry: Entry, data: Vec<u8> }
+
+pub struct Changes { pub added: Vec<str>, pub changed: Vec<str>, pub removed: Vec<str> }
+
+/// What is published with it: who did it, and where it was restored from.
+pub struct Origin { pub client: str, pub restored_from: i64, pub restored_at: i64 }
+
+pub struct Publish {
+    /// An id, a slug or a former slug. A free name makes a new project.
+    pub project: str
+    /// Objects with a path and one of text, content_base64 and upload_id.
+    pub files: Vec<std.json.Value>
+    /// "replace" drops the files that aren't sent, "patch" keeps them.
+    pub mode: str = "replace"
+    /// Only counts for a new project, so that a new version never opens up a private page.
+    pub visibility: str = ""
+    pub title: Option<str> = .None
+    pub slug_to: Option<str> = .None
+    /// The name of the app that publishes, or "" for the person themselves.
+    pub client: str = ""
+}
+
+pub struct Published { pub id: str, pub version: i64, pub made: bool }
+
+pub fn changes_between(before: Vec<Entry>, after: Vec<Entry>) -> Changes {
+    let c = Changes { added: [], changed: [], removed: [] }
+    let old: Map<str, str> = Map.new()
+    for e in before { old.insert(e.path.clone(), e.sha256.clone()) }
+    let new: Map<str, str> = Map.new()
+    for e in after {
+        new.insert(e.path.clone(), "")
+        let was = old.get(e.path) ?? ""
+        if was.len() == 0 { c.added.push(e.path.clone()) } else if was != e.sha256 { c.changed.push(e.path.clone()) }
+    }
+    for e in before { if !new.contains(e.path) { c.removed.push(e.path.clone()) } }
+    c.added.sort()
+    c.changed.sort()
+    c.removed.sort()
+    c
+}
+
+/// The files after a publish: what was sent, and for a patch what was there before under other names.
+pub fn merged(before: Vec<Entry>, sent: Vec<Entry>, patch: bool) -> Vec<Entry> {
+    let out = sent.clone()
+    if !patch { return out }
+    let have: Map<str, str> = Map.new()
+    for e in sent { have.insert(e.path.clone(), "") }
+    for e in before { if !have.contains(e.path) { out.push(e.clone()) } }
+    out
+}
+
+/// What a project may be: a start page, and no more than so much.
+pub fn check_whole(files: Vec<Entry>) fails { Refused } {
+    let total: i64 = 0
+    let start = false
+    for e in files { total += e.size; if e.path == "index.html" { start = true } }
+    if !start { fail Refused { why: "A project needs an index.html at its root." } }
+    if files.len() > MAX_FILES { fail Refused { why: "A project can have at most $MAX_FILES files." } }
+    if total > MAX_PROJECT { fail Refused { why: "This project is over the per-project size cap." } }
+}
+
+priv fn read_item(v: std.json.Value) -> Incoming fails { Refused } {
+    if !(v is .Object { .. }) { fail Refused { why: "Each file must be an object with path and text, content_base64, or upload_id." } }
+    let path = clean_path(text_at(v, "path") ?? "")?
+    let given = Vec.new<str>()
+    let text = value_at(v, "text") ?? std.json.Value.Null
+    let b64 = value_at(v, "content_base64") ?? std.json.Value.Null
+    let upload = value_at(v, "upload_id") ?? std.json.Value.Null
+    if !(text is .Null) { given.push("text") }
+    if is_given(b64) { given.push("content_base64") }
+    if is_given(upload) { given.push("upload_id") }
+    if given.len() != 1 { fail Refused { why: "$path: send text, content_base64, or upload_id, and only one of them." } }
+    let entry = Entry { path: path.clone(), key: "", size: 0, sha256: "", kind: type_of(path), upload: "" }
+    let data: Vec<u8> = []
+    if given[0] == "text" {
+        let .Str { value } = text else { fail Refused { why: "$path: text must be a string. Use content_base64 or upload_id for binary files." } }
+        data = std.bytes.of_str(value)
+    } else if given[0] == "content_base64" {
+        let .Str { value } = b64 else { fail Refused { why: "$path: content_base64 must be a string." } }
+        let .Some(raw) = (try std.enc.base64_decode_vec(value, .Standard)).ok() else { fail Refused { why: "$path: content_base64 is not valid base64." } }
+        data = raw
+    } else {
+        let id: Option<str> = if upload is .Str { value } { as_id(value) } else { .None }
+        if id is .None { fail Refused { why: "$path: upload_id is not an upload." } }
+        entry.upload = id ?? ""
+    }
+    if data.len().to_i64() > MAX_FILE { fail Refused { why: "$path is over the per-file size cap." } }
+    entry.size = data.len().to_i64()
+    Incoming { entry, data }
+}
+
+priv fn is_given(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Str { value } => value.len() > 0,
+        _ => true,
+    }
+}
+
+priv fn read_items(c: Ctx, files: Vec<std.json.Value>) -> Vec<Incoming> needs { Db, artery.Crypto } fails { Refused, artery.BindingError } {
+    let out: Vec<Incoming> = []
+    let paths: Map<str, str> = Map.new()
+    let uploads: Vec<str> = []
+    for v in files {
+        let i = read_item(v)?
+        if paths.contains(i.entry.path) { fail Refused { why: "${i.entry.path} is listed more than once." } }
+        paths.insert(i.entry.path.clone(), "")
+        if i.entry.upload.len() > 0 {
+            if uploads.contains(i.entry.upload) { fail Refused { why: "${i.entry.path}: that upload is already used in this publish." } }
+            uploads.push(i.entry.upload.clone())
+        } else { i.entry.sha256 = sha256_hex(i.data)? }
+        out.push(i)
+    }
+    if uploads.len() == 0 { return out }
+    let known: Map<str, artery.Row> = Map.new()
+    for r in Db.query("SELECT id, key, size, sha256 FROM uploads WHERE id IN (SELECT value FROM json_each(?)) AND person = ? AND key IS NOT NULL AND consumed_at = 0 AND expires_at > ?", [text(json_texts(uploads)), int(c.person.id), int(c.now)])? { known.insert(r.text("id"), r.clone()) }
+    for i in 0..out.len() {
+        if out[i].entry.upload.len() == 0 { continue }
+        let .Some(r) = (try known.get(out[i].entry.upload)).ok() else { fail Refused { why: "${out[i].entry.path}: that upload is missing, expired, or has not been uploaded yet." } }
+        out[i].entry.key = r.text("key")
+        out[i].entry.size = r.int("size")
+        out[i].entry.sha256 = r.text("sha256")
+    }
+    out
+}
+
+pub fn files_of(version: i64) -> Vec<Entry> needs { Db } fails { artery.BindingError } {
+    let out: Vec<Entry> = []
+    for r in Db.query("SELECT path, key, size, sha256, type FROM version_files WHERE version = ? ORDER BY path", [int(version)])? {
+        out.push(Entry { path: r.text("path"), key: r.text("key"), size: r.int("size"), sha256: r.text("sha256"), kind: r.text("type"), upload: "" })
+    }
+    out
+}
+
+pub struct Body { pub data: Vec<u8>, pub kind: str }
+
+/// Writes bytes to R2, after a row that says they are coming. If this stops halfway, the timer finds them by it.
+pub fn keep_bytes(c: Ctx, folder: str, bodies: Vec<Body>) -> Vec<str> needs { Db, Files, artery.Crypto } fails { artery.BindingError } {
+    let keys: Vec<str> = []
+    for _ in bodies { keys.push("$folder/${new_id()?}") }
+    if keys.len() == 0 { return keys }
+    let _ = Db.run("INSERT INTO objects (key, made_at, check_at) SELECT value, ?1, ?1 + $NEW_BYTES_WAIT FROM json_each(?2)", [int(c.now), text(json_texts(keys))])?
+    for i in 0..bodies.len() { let _ = Files.put(keys[i], bodies[i].data, bodies[i].kind)? }
+    keys
+}
+
+/// What person ?1 has stored: the live version of every project and the ones they keep, with bytes that versions share
+/// counted once. Version ?2 is counted as if it was live already, in place of version ?3. As SQL.
+const STORED: str = "(SELECT COALESCE(SUM(size), 0) FROM (SELECT DISTINCT f.key, f.size FROM versions v JOIN version_files f ON f.version = v.id WHERE v.person = ?1 AND (v.id = ?2 OR (v.kept = 1 AND v.number > 0) OR (v.id != ?3 AND EXISTS (SELECT 1 FROM projects q WHERE q.current = v.id)))))"
+
+/// Everything version ?2 needs is there: all ?4 files with bytes that aren't being deleted, and its uploads still open at
+/// ?5 and still holding what was looked at.
+const WHOLE: str = "(SELECT COUNT(*) FROM version_files f JOIN objects b ON b.key = f.key AND b.gone = 0 WHERE f.version = ?2) = ?4 AND NOT EXISTS (SELECT 1 FROM version_files f LEFT JOIN uploads u ON u.id = f.upload AND u.person = ?1 AND u.key = f.key AND u.consumed_at = 0 AND u.expires_at > ?5 WHERE f.version = ?2 AND f.upload IS NOT NULL AND u.id IS NULL)"
+
+pub fn stored(who: Person) -> i64 needs { Db } fails { artery.BindingError } { Db.query("SELECT $STORED AS n", [int(who.id), int(0), int(0)])?[0].int("n") }
+
+/// Whether `version` can be kept or go live without going over what a person may store, instead of `other`.
+priv fn need_room(who: Person, version: i64, other: i64) needs { Db } fails { Refused, artery.BindingError } {
+    if Db.query("SELECT $STORED AS n", [int(who.id), int(version), int(other)])?[0].int("n") > MAX_PERSON { fail Refused { why: "This would put you over the per-user size cap." } }
+}
+
+/// Writes a version that isn't live yet, and says its id. `base` is the version it comes after.
+priv fn write_version(c: Ctx, project: str, by: Origin, before: Vec<Entry>, files: Vec<Entry>) -> i64 needs { Db } fails { artery.BindingError } {
+    let ch = changes_between(before, files)
+    let o = Obj.new()
+    o.raw("added", json_texts(ch.added))
+    o.raw("changed", json_texts(ch.changed))
+    o.raw("removed", json_texts(ch.removed))
+    let bytes: i64 = 0
+    let list: Vec<str> = []
+    for f in files {
+        bytes += f.size
+        list.push("[${quoted(f.path)},${quoted(f.key)},${f.size},${quoted(f.sha256)},${quoted(f.kind)},${if f.upload.len() > 0 { quoted(f.upload) } else { "null" }}]")
+    }
+    let made = Db.query("INSERT INTO versions (project, person, made_at, client, restored_from, restored_at, files, bytes, changes) VALUES (?1, ?2, ?3, ?4, NULLIF(?5, 0), ?6, ?7, ?8, ?9) RETURNING id", [text(project), int(c.person.id), int(c.now), text(by.client), int(by.restored_from), int(by.restored_at), int(files.len().to_i64()), int(bytes), text(o.done())])?
+    let id = made[0].int("id")
+    // Bytes that are being deleted are left out, which the count notices when it should go live.
+    let _ = Db.run("INSERT INTO version_files (version, path, key, size, sha256, type, upload) SELECT ?1, j.value ->> 0, j.value ->> 1, j.value ->> 2, j.value ->> 3, j.value ->> 4, j.value ->> 5 FROM json_each(?2) j WHERE EXISTS (SELECT 1 FROM objects WHERE key = j.value ->> 1 AND gone = 0)", [int(id), text(json_list(list))])?
+    id
+}
+
+/// Makes a version live in place of `p.current`, together with a new title or address. This one statement is the publish:
+/// the triggers in the migration do the rest within it.
+priv fn switch_to(c: Ctx, p: Project, version: i64, count: u64, title: Option<str>, slug: Option<str>) -> bool needs { Db } fails { artery.BindingError } {
+    let done = Db.query("UPDATE OR IGNORE projects SET current = ?2, updated_at = ?5, preview_due_at = ?5 + $PREVIEW_WAIT, title = COALESCE(?8, title), slug = COALESCE(?7, slug) WHERE id = ?6 AND person = ?1 AND current = ?3 AND $WHOLE AND $STORED <= $MAX_PERSON AND (?7 IS NULL OR (NOT EXISTS (SELECT 1 FROM projects x WHERE x.person = ?1 AND x.slug = ?7 AND x.id != ?6) AND NOT EXISTS (SELECT 1 FROM aliases a WHERE a.person = ?1 AND a.slug = ?7 AND a.project != ?6))) RETURNING id",
+        [int(c.person.id), int(version), int(p.current), int(count.to_i64()), int(c.now), text(p.id), maybe(slug), maybe(title)])?
+    done.len() == 1
+}
+
+/// The first version of a project makes the project. Nothing happens when the address was just taken.
+priv fn make_project(c: Ctx, id: str, slug: str, version: i64, count: u64, title: str, visibility: str) -> bool needs { Db } fails { artery.BindingError } {
+    let done = Db.query("INSERT OR IGNORE INTO projects (id, person, slug, title, visibility, current, made_at, updated_at, preview_due_at) SELECT ?6, ?1, ?7, ?8, ?9, ?2, ?5, ?5, ?5 + $PREVIEW_WAIT WHERE EXISTS (SELECT 1 FROM people WHERE id = ?1 AND off = 0) AND $WHOLE AND $STORED <= $MAX_PERSON AND NOT EXISTS (SELECT 1 FROM aliases a WHERE a.person = ?1 AND a.slug = ?7) RETURNING id",
+        [int(c.person.id), int(version), int(0), int(count.to_i64()), int(c.now), text(id), text(slug), text(title), text(visibility)])?
+    done.len() == 1
+}
+
+/// After a switch that didn't happen: says why, if it is something that trying again won't change. The version goes.
+priv fn why_not(c: Ctx, version: i64, base: i64, files: Vec<Entry>) needs { Db } fails { Refused, artery.BindingError } {
+    let used: Vec<artery.Row> = Db.query("SELECT f.path FROM version_files f LEFT JOIN uploads u ON u.id = f.upload AND u.person = ?1 AND u.key = f.key AND u.consumed_at = 0 AND u.expires_at > ?3 WHERE f.version = ?2 AND f.upload IS NOT NULL AND u.id IS NULL ORDER BY f.path LIMIT 1", [int(c.person.id), int(version), int(c.now)])?
+    let full = Db.query("SELECT $STORED AS n, (SELECT COUNT(*) FROM version_files WHERE version = ?2) AS have", [int(c.person.id), int(version), int(base)])?[0].clone()
+    let _ = Db.run("DELETE FROM versions WHERE id = ? AND number = 0", [int(version)])?
+    if used.len() > 0 { fail Refused { why: "${used[0].text("path")}: that upload is missing, expired, or has not been uploaded yet." } }
+    if full.int("n") > MAX_PERSON { fail Refused { why: "This would put you over the per-user size cap." } }
+    if full.int("have") != files.len().to_i64() { fail Refused { why: "Some of these files were just deleted. Publish them again." } }
+}
+
+const BUSY: str = "This project is being published by too many at once. Nothing changed. Try again in a moment."
+
+pub fn publish(c: Ctx, ask: Publish) -> Published needs { Db, Files, artery.Crypto } fails { Refused, artery.BindingError } {
+    if ask.mode != "replace" && ask.mode != "patch" { fail Refused { why: "mode must be 'replace' or 'patch'." } }
+    if ask.visibility.len() > 0 { let _ = check_visibility(ask.visibility)? }
+    if ask.files.len() == 0 { fail Refused { why: "files must be a non-empty list." } }
+    if ask.files.len() > MAX_FILES { fail Refused { why: "A project can have at most $MAX_FILES files." } }
+    let title: Option<str> = if ask.title is .Some(t) { .Some(check_title(t)?) } else { .None }
+    let to: Option<str> = if ask.slug_to is .Some(s) { .Some(check_slug(s)?) } else { .None }
+    let found = find_project(c.person, ask.project)?
+    if found is .None { if to is .Some(s) { if s != to_label(ask.project) { fail Refused { why: "A new project takes its address from project. Use set_project to change it later." } } } }
+    let sent = read_items(c, ask.files)?
+    let new_project = new_id()?
+    let written = false
+    // Whatever address it had when this began, the project that was meant is the one with this id.
+    let ref: str = if found is .Some(p) { p.id.clone() } else { ask.project.clone() }
+    for _ in 0..TRIES {
+        let before: Vec<Entry> = if found is .Some(p) { files_of(p.current)? } else { [] }
+        // It was published or deleted between the two questions.
+        if before.len() == 0 && found is .Some(_) { found = find_project(c.person, ref)?; continue }
+        let entries: Vec<Entry> = []
+        for i in sent { entries.push(i.entry.clone()) }
+        check_whole(merged(before, entries, ask.mode == "patch"))?
+        if found is .None && ask.visibility.len() == 0 { fail Refused { why: "A new project needs visibility: public or private." } }
+        if found is .Some(p) { if to is .Some(s) { check_free(c.person, p, s)? } }
+        if !written {
+            // Seen now, before anything is written. The switch makes sure of it.
+            let coming: i64 = 0
+            for e in entries { coming += e.size }
+            if coming > MAX_PERSON { fail Refused { why: "This would put you over the per-user size cap." } }
+            let have: Map<str, str> = Map.new()
+            for e in before { have.insert(e.sha256.clone(), e.key.clone()) }
+            let bodies: Vec<Body> = []
+            let places: Vec<u64> = []
+            for n in 0..sent.len() {
+                if sent[n].entry.upload.len() > 0 { continue }
+                if have.contains(sent[n].entry.sha256) { sent[n].entry.key = have.get(sent[n].entry.sha256) ?? ""; continue }
+                bodies.push(Body { data: std.mem.take(mut sent[n].data), kind: sent[n].entry.kind.clone() })
+                places.push(n)
+            }
+            let keys = keep_bytes(c, "pages/${if found is .Some(p) { p.id } else { new_project }}", bodies)?
+            for n in 0..keys.len() { sent[places[n]].entry.key = keys[n].clone() }
+            written = true
+            entries = []
+            for i in sent { entries.push(i.entry.clone()) }
+        }
+        let files = merged(before, entries, ask.mode == "patch")
+        let by = Origin { client: ask.client.clone(), restored_from: 0, restored_at: 0 }
+        if found is .Some(p) {
+            let v = write_version(c, p.id, by, before, files)?
+            if switch_to(c, p, v, files.len(), title, to)? { return Published { id: p.id.clone(), version: v, made: false } }
+            why_not(c, v, p.current, files)?
+        } else {
+            let v = write_version(c, new_project, by, before, files)?
+            if make_project(c, new_project, to_label(ask.project), v, files.len(), title ?? "", ask.visibility)? { return Published { id: new_project, version: v, made: true } }
+            why_not(c, v, 0, files)?
+        }
+        found = find_project(c.person, ref)?
+    }
+    fail Refused { why: BUSY }
+}
