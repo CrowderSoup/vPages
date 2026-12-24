@@ -1,0 +1,567 @@
+"""Runs vPages on this computer with an empty database, uses it as its people, their readers and an attacker would, and says
+what went wrong. Needs `npm run build` first. Usage: python dev/check.py"""
+import base64, concurrent.futures, glob, hashlib, hmac, http.client, json, os, re, secrets, shutil, signal, sqlite3, subprocess, sys, tempfile, threading, time
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from oidc import Provider
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PORT, IDP = 8820, 8821
+ORIGIN, PAGES = f"http://localhost:{PORT}", f"localhost:{PORT}"
+STATE = tempfile.mkdtemp(prefix="vpages-check-", dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None)
+D1 = "00000000-0000-4000-8000-000000000000"
+KEY = base64.b64decode("ZGV2ZWxvcG1lbnQtb25seS1rZXktMzItYnl0ZXMhISE=")
+CHROME = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/140 Safari/537.36"
+# The local database and bucket live beside the project, so these get a folder of their own.
+for name in ["build", "dev", "worker.js", "cloudflare.config.ts", "migrations", "node_modules", "package.json"]: os.symlink(f"{ROOT}/{name}", f"{STATE}/{name}")
+passed, failed = 0, []
+
+
+def ok(name, good, more=""):
+    global passed
+    if good: passed += 1
+    else: failed.append(name); print(f"FAIL {name} {str(more)[:700]}")
+
+
+class R:
+    def __init__(self, res): self.status, self.headers, self.raw = res.status, res.headers, res.read()
+    @property
+    def body(self): return self.raw.decode("utf-8", "replace")
+    @property
+    def to(self): return self.headers.get("location") or ""
+    @property
+    def json(self): return json.loads(self.raw)
+    def __repr__(self): return f"{self.status} {self.to} {self.body[:300]}"
+
+
+def send(method, path, body=None, headers=None, host=PAGES):
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+    c.request(method, path, body=body, headers={"host": host, **(headers or {})})
+    try: return R(c.getresponse())
+    finally: c.close()
+
+
+def at(handle, path, method="GET", **headers): return send(method, path, headers={k.replace("_", "-"): v for k, v in headers.items()}, host=f"{handle}.{PAGES}")
+
+
+class Browser:
+    """Cookies as a browser keeps them: by host and path."""
+    def __init__(self): self.jar = {}
+    def go(self, method, url, body=None, headers=None):
+        u = urlsplit(url if "://" in url else ORIGIN + url)
+        have = [f"{k}={v}" for (h, p, k), v in self.jar.items() if h == u.netloc and u.path.startswith(p)]
+        r = send(method, (u.path or "/") + (f"?{u.query}" if u.query else ""), body, {"user-agent": CHROME, **({"cookie": "; ".join(have)} if have else {}), **(headers or {})}, u.netloc)
+        for c in r.headers.get_all("set-cookie") or []:
+            k, v = c.split(";")[0].split("=", 1); path = re.search(r"Path=([^;]+)", c)[1]
+            if "Max-Age=0" in c: self.jar.pop((u.netloc, path, k), None)
+            else: self.jar[u.netloc, path, k] = v
+        return r
+    def get(self, url, **headers): return self.go("GET", url, headers={k.replace("_", "-"): v for k, v in headers.items()})
+    def follow(self, url, most=6):
+        r = self.get(url)
+        while r.status in (301, 302, 303) and most:
+            u = urlsplit(url if "://" in url else ORIGIN + url)
+            url, most = r.to if "://" in r.to else f"{u.scheme}://{u.netloc}{r.to}", most - 1
+            r = self.get(url)
+        r.url = url
+        return r
+    def post(self, path, data, **headers): return self.go("POST", path, json.dumps(data), {"content-type": "application/json", "origin": ORIGIN, "sec-fetch-site": "same-origin", **headers})
+
+
+class Person(Browser):
+    def __init__(self, handle, email=""):
+        super().__init__(); self.handle = handle; self.email = email or f"{handle}@example.com"
+        r = self.post("/_dev/in", {"handle": handle, "email": self.email})
+        if r.status != 200: sys.exit(f"dev sign-in: {r}\n" + log())
+    def ask(self, do, project="", **more): return self.post("/_dev/do", {"do": do, "project": project, **more})
+    def do(self, do, project="", **more):
+        r = self.ask(do, project, **more)
+        if r.status != 200: raise AssertionError(f"{do} {project}: {r}")
+        return r.json
+    def no(self, do, project="", **more):
+        """What it says when it refuses, or "" if it doesn't."""
+        r = self.ask(do, project, **more)
+        return r.json["error"] if r.status == 400 else "" if r.status == 200 else str(r)
+    def publish(self, project, files, mode="replace", visibility="public", **more):
+        return self.do("publish", project, files=[f if isinstance(f, dict) else {"path": f[0], "text": f[1]} for f in (files.items() if isinstance(files, dict) else files)], mode=mode, visibility=visibility, **more)
+    def upload(self, data):
+        u = self.do("upload"); r = send("PUT", urlsplit(u["url"]).path, data)
+        return u["id"], r
+    def versions(self, project): return self.do("versions", project)["versions"]
+    def project(self, slug): return next((p for p in self.do("list")["projects"] if p["slug"] == slug), None)
+
+
+ENV = {k: v for k, v in os.environ.items() if not k.startswith("VPAGES_")}; ENV.pop("CLOUDFLARE_API_TOKEN", None)
+def cf(*args): return subprocess.run(["npx", "--no-install", "cf", *args], cwd=STATE, env={**ENV, "VPAGES_DEV": "1"}, capture_output=True, text=True)
+def files(kind): return [p for p in glob.glob(f"{STATE}/.cloudflare/**/miniflare-{kind}/*.sqlite", recursive=True) if "metadata" not in p]
+def sql(text, *p, kind="D1DatabaseObject"):
+    c = sqlite3.connect(files(kind)[0], timeout=30, isolation_level=None); c.row_factory = sqlite3.Row
+    try: return [dict(r) for r in c.execute(text, p).fetchall()]
+    finally: c.close()
+def one(text, *p): return list(sql(text, *p)[0].values())[0]
+def bucket(): return {r["key"] for r in sql("SELECT key FROM _mf_objects", kind="R2BucketObject")} if files("R2BucketObject") else set()
+def log(): return open(f"{STATE}/log").read()[-3000:]
+def tick():
+    r = send("GET", "/cdn-cgi/local/scheduled")
+    if r.status != 200: failed.append("timer"); print("FAIL timer", r, log())
+def b64(b): return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+def token(kind, exp=None, key=KEY, **says):
+    body = b64(json.dumps({**says, "exp": exp if exp is not None else int(time.time()) + 300}).encode())
+    return f"{body}.{b64(hmac.new(key, f'vpages.{kind}\n{body}'.encode(), hashlib.sha256).digest())}"
+def together(jobs):
+    """All at the same moment, as near as threads get."""
+    gate = threading.Barrier(len(jobs))
+    def run(j): gate.wait(); return j()
+    with concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool: return [f.result() for f in [pool.submit(run, j) for j in jobs]]
+
+
+server = None
+def start(**env):
+    global server
+    server = subprocess.Popen(["npx", "--no-install", "cf", "dev", "--port", str(PORT)], cwd=STATE, env={**ENV, **env}, stdout=open(f"{STATE}/log", "a"), stderr=subprocess.STDOUT, start_new_session=True)
+    for _ in range(120):
+        try:
+            if send("GET", "/robots.txt", headers={"check-url": f"{env.get('VPAGES_ORIGIN', ORIGIN)}/robots.txt"}).status == 200: return
+        except OSError: pass
+        time.sleep(0.5)
+    sys.exit("it didn't start:\n" + log())
+def stop():
+    if server and server.poll() is None:
+        os.killpg(server.pid, signal.SIGTERM)
+        try: server.wait(15)
+        except subprocess.TimeoutExpired: os.killpg(server.pid, signal.SIGKILL)
+    for _ in range(40):
+        try: send("GET", "/robots.txt")
+        except OSError: return
+        time.sleep(0.25)
+
+
+print("in", STATE)
+idp = Provider(IDP)
+try:
+    m = cf("d1", "migrations", "apply", D1, "--local")
+    if "✅" not in m.stdout: sys.exit(m.stdout + m.stderr)
+    start(VPAGES_DEV="1", VPAGES_ISSUER=idp.issuer)
+
+    ada, bob, cat = Person("ada"), Person("bob"), Person("cat")
+    H = "<h1>hi</h1>"
+
+    # --- Publishing: what is refused, and how it is said -------------------------------------------------------------
+    for name, want, args in [
+        ("no index", "A project needs an index.html at its root.", dict(files=[{"path": "a.html", "text": "x"}])),
+        ("no files", "files must be a non-empty list.", dict(files=[])),
+        ("no visibility", "A new project needs visibility: public or private.", dict(files=[{"path": "index.html", "text": H}], visibility="")),
+        ("bad visibility", "visibility must be 'public' or 'private'.", dict(files=[{"path": "index.html", "text": H}], visibility="open")),
+        ("bad mode", "mode must be 'replace' or 'patch'.", dict(files=[{"path": "index.html", "text": H}], mode="merge")),
+        ("path up", "'../x.html' is not a safe path.", dict(files=[{"path": "../x.html", "text": H}])),
+        ("backslash", "'a\\\\b.html' is not a safe path.", dict(files=[{"path": "a\\b.html", "text": H}])),
+        ("not static", "x.php is not a static file.", dict(files=[{"path": "x.php", "text": H}])),
+        ("two sources", "index.html: send text, content_base64, or upload_id, and only one of them.", dict(files=[{"path": "index.html", "text": H, "content_base64": "aGk="}])),
+        ("no source", "index.html: send text, content_base64, or upload_id, and only one of them.", dict(files=[{"path": "index.html"}])),
+        ("bad base64", "index.html: content_base64 is not valid base64.", dict(files=[{"path": "index.html", "content_base64": "%%%"}])),
+        ("bad upload id", "index.html: upload_id is not an upload.", dict(files=[{"path": "index.html", "upload_id": "nope"}])),
+        ("unknown upload", "index.html: that upload is missing, expired, or has not been uploaded yet.", dict(files=[{"path": "index.html", "upload_id": "11111111-1111-4111-8111-111111111111"}])),
+        ("text not text", "index.html: text must be a string. Use content_base64 or upload_id for binary files.", dict(files=[{"path": "index.html", "text": 5}])),
+        ("same path twice", "index.html is listed more than once.", dict(files=[{"path": "index.html", "text": H}, {"path": "./index.html", "text": H}])),
+        ("201 files", "A project can have at most 200 files.", dict(files=[{"path": f"{i}.txt", "text": "x"} for i in range(201)])),
+        ("file too big", "index.html is over the per-file size cap.", dict(files=[{"path": "index.html", "text": "x" * (5 * 1024 * 1024 + 1)}])),
+        ("project too big", "This project is over the per-project size cap.", dict(files=[{"path": "index.html", "text": H}] + [{"path": f"{i}.txt", "text": "x" * 5242880} for i in range(4)])),
+        ("long title", "A title has to be 80 characters or fewer.", dict(files=[{"path": "index.html", "text": H}], title="x" * 81)),
+        ("another address for a new one", "A new project takes its address from project. Use set_project to change it later.", dict(files=[{"path": "index.html", "text": H}], slug="other")),
+    ]: ok(f"refused: {name}", (said := ada.no("publish", "bad", **{"visibility": "public", **args})) == want, said)
+    LABEL = "Project names are one DNS label: lowercase letters, digits, and hyphens, not a reserved name or a project id."
+    for bad in ["a.b", "-a", "www", "a/b", "", "projects"]: ok(f"refused address {bad!r}", ada.no("publish", bad, files=[{"path": "index.html", "text": H}], visibility="public") == LABEL)
+    ok("an unknown id never makes a project", ada.no("publish", "11111111-1111-4111-8111-111111111111", files=[{"path": "index.html", "text": H}], visibility="public") == "No project with that id.")
+    ok("nothing was made by any of that", ada.do("list")["projects"] == [] and one("SELECT COUNT(*) FROM versions") == 0 and not bucket(), bucket())
+
+    # --- Publishing: what works --------------------------------------------------------------------------------------
+    made = ada.publish("Hello", {"index.html": H, "style.css": "b{}", "docs/index.html": "docs", "docs/a.txt": "a"}, title="  My\n page ")
+    p = ada.project("hello")
+    ok("a new project", made["created"] and p["title"] == "My page" and p["url"] == f"http://ada.{PAGES}/hello/" and [f["path"] for f in p["files"]] == ["docs/a.txt", "docs/index.html", "index.html", "style.css"], p)
+    keys = {r["path"]: r["key"] for r in sql("SELECT path, key FROM version_files WHERE version = ?", made["version"])}
+    v2 = ada.publish("hello", {"style.css": "i{}", "new.js": "1"}, mode="patch", visibility="private", client="Claude")
+    after = {r["path"]: r["key"] for r in sql("SELECT path, key FROM version_files WHERE version = ?", v2["version"])}
+    ok("a patch keeps the rest", set(after) == set(keys) | {"new.js"} and after["index.html"] == keys["index.html"] and after["style.css"] != keys["style.css"], after)
+    ok("a publish never changes visibility", ada.project("hello")["visibility"] == "public")
+    v = ada.versions("hello")
+    ok("the list says who and what", [x["by"] for x in v] == ["Claude", "You"] and v[0]["changes"] == {"added": ["new.js"], "changed": ["style.css"], "removed": []} and v[0]["live"] and not v[1]["live"], v)
+    ada.publish("hello", {"index.html": H})
+    ok("replace drops what isn't sent", [f["path"] for f in ada.project("hello")["files"]] == ["index.html"] and ada.versions("hello")[0]["changes"]["removed"] == ["docs/a.txt", "docs/index.html", "new.js", "style.css"])
+    ok("bytes that didn't change are used again", sql("SELECT key FROM version_files WHERE version = (SELECT current FROM projects)")[0]["key"] == keys["index.html"])
+    ok("a patch that takes the start page isn't possible, one without it is refused for a new one", ada.no("publish", "fresh", files=[{"path": "a.txt", "text": "a"}], mode="patch", visibility="public") == "A project needs an index.html at its root.")
+    ada.publish("many", [("index.html", H)] + [(f"f{i}.txt", str(i)) for i in range(199)])
+    ok("200 files in one go", len(ada.project("many")["files"]) == 200 and at("ada", "/many/f198.txt").body == "198")
+    ok("a patch can't go over 200", ada.no("publish", "many", files=[{"path": "one-more.txt", "text": "x"}], mode="patch") == "A project can have at most 200 files.")
+    blob = bytes(range(256)) * 8
+    ada.publish("bin", [{"path": "index.html", "text": "é"}, {"path": "x.bin", "content_base64": base64.b64encode(blob).decode()}, {"path": "empty.txt", "text": ""}])
+    r = at("ada", "/bin/x.bin")
+    ok("bytes come back as they were", r.raw == blob and r.headers["content-type"] == "application/octet-stream" and r.headers["content-disposition"] == "attachment", r)
+    ok("an empty file", at("ada", "/bin/empty.txt").status == 200 and at("ada", "/bin/empty.txt").raw == b"")
+
+    # --- Uploads -----------------------------------------------------------------------------------------------------
+    u, r = ada.upload(b"\x00\xffbytes")
+    ok("upload", r.status == 200 and r.json == {"id": u, "bytes": 7, "sha256": hashlib.sha256(b"\x00\xffbytes").hexdigest()}, r)
+    ok("someone else's upload", bob.no("publish", "theirs", files=[{"path": "index.html", "upload_id": u}], visibility="public").endswith("that upload is missing, expired, or has not been uploaded yet."))
+    ok("one upload under two names", ada.no("publish", "up", files=[{"path": "index.html", "upload_id": u}, {"path": "b", "upload_id": u}], visibility="public") == "b: that upload is already used in this publish.")
+    ok("a refused publish leaves the upload", ada.no("publish", "up", files=[{"path": "a.html", "upload_id": u}], visibility="public") != "" and one("SELECT consumed_at FROM uploads WHERE id = ?", u) == 0)
+    ada.publish("up", [{"path": "index.html", "upload_id": u}])
+    ok("published from an upload", at("ada", "/up/").raw == b"\x00\xffbytes")
+    ok("an upload works once", ada.no("publish", "up2", files=[{"path": "index.html", "upload_id": u}], visibility="public").endswith("has not been uploaded yet."))
+    new = ada.do("upload"); path = urlsplit(new["url"]).path
+    ok("its address isn't in the database", not sql("SELECT 1 FROM uploads WHERE hash = ?", path[9:]) and new["max_bytes"] == 5242880 and new["expires_in"] == 1200)
+    ok("nothing sent yet", ada.no("publish", "up", files=[{"path": "index.html", "upload_id": new["id"]}]).endswith("has not been uploaded yet."))
+    r = send("PUT", path, b"x" * (5 * 1024 * 1024 + 1))
+    ok("an upload that is too big", r.status == 400 and r.body == "That file is over the per-file size cap.", r)
+    ok("sending again replaces it", send("PUT", path, b"one").status == 200 and send("PUT", path, b"two").status == 200)
+    ada.publish("up", [{"path": "index.html", "upload_id": new["id"]}])
+    ok("the last one counts", at("ada", "/up/").raw == b"two")
+    ok("a used address is closed", send("PUT", path, b"three").status == 404 and at("ada", "/up/").raw == b"two")
+    ok("addresses nobody gave out", send("PUT", "/_upload/" + "A" * 43, b"x").status == 404 and send("PUT", "/_upload/x", b"x").status == 404 and send("GET", path).status == 405)
+    ok("not at a person's address", at("ada", path, "PUT").status in (404, 405))
+    late, r = ada.upload(b"late"); sql("UPDATE uploads SET expires_at = 1 WHERE id = ?", late)
+    ok("an expired upload", ada.no("publish", "up", files=[{"path": "index.html", "upload_id": late}]).endswith("has not been uploaded yet."))
+    got = [cat.no("upload") for _ in range(41)]
+    ok("40 open uploads and no more", got[:40] == [""] * 40 and got[40] == "Too many unfinished uploads. Publish them or wait for them to expire.", got[38:])
+
+    # --- Everybody at once -------------------------------------------------------------------------------------------
+    got = together([lambda i=i: cat.ask("publish", "race", files=[{"path": "index.html", "text": f"v{i}"}, {"path": "who.txt", "text": f"v{i}"}], visibility="public") for i in range(12)])
+    ok("12 first publishes at once all land", [r.status for r in got] == [200] * 12, got)
+    ok("and make one project", one("SELECT COUNT(*) FROM projects WHERE slug = 'race'") == 1 and sum(r.json["created"] for r in got) == 1 and len({r.json["id"] for r in got}) == 1)
+    ok("whose files are of one publish", at("cat", "/race/").body == at("cat", "/race/who.txt").body)
+    ok("and which has 12 versions, five on the list", one("SELECT MAX(number) FROM versions v JOIN projects p ON p.id = v.project WHERE p.slug = 'race'") == 12 and [x["number"] for x in cat.versions("race")] == [12, 11, 10, 9, 8])
+    got = together([lambda i=i: cat.ask("publish", "race", files=[{"path": f"p{i}.txt", "text": f"p{i}"}], mode="patch") for i in range(12)])
+    have = {f["path"] for f in cat.project("race")["files"]}
+    ok("12 patches at once: nobody's file is lost", [r.status for r in got] == [200] * 12 and have == {"index.html", "who.txt"} | {f"p{i}.txt" for i in range(12)}, (got, have))
+    ok("every file is served", all(at("cat", f"/race/p{i}.txt").body == f"p{i}" for i in range(12)))
+    ok("versions say what each one added", all(len(x["changes"]["added"]) == 1 and not x["changes"]["removed"] for x in cat.versions("race")), cat.versions("race"))
+    seen, over = [], threading.Event()
+    def watch():
+        while not over.is_set(): seen.append(at("cat", "/race/"))
+    ws = [threading.Thread(target=watch) for _ in range(4)]; [w.start() for w in ws]
+    together([lambda i=i: cat.ask("publish", "race", files=[{"path": "index.html", "text": f"w{i}"}]) for i in range(6)]); over.set(); [w.join() for w in ws]
+    ok("readers always get a whole page meanwhile", len(seen) > 3 and all(r.status == 200 and re.fullmatch(r"[vw]\d+", r.body) for r in seen), seen)
+    # The other files give all of them time to see the upload before the first one is done with it.
+    more = [{"path": f"{n}.txt", "text": str(n)} for n in range(40)]
+    for round in range(3):
+        u, _ = bob.upload(b"once")
+        got = together([lambda i=i: bob.ask("publish", f"once{round}-{i}", files=[{"path": "index.html", "upload_id": u}, *more], visibility="public") for i in range(6)])
+        ok(f"one upload in 6 publishes at once is used once {round}", sorted(r.status for r in got) == [200] + [400] * 5 and one("SELECT COUNT(*) FROM projects WHERE slug LIKE ?", f"once{round}%") == 1, got)
+    got = together([lambda i=i: bob.ask("publish", "moved", files=[{"path": "index.html", "text": str(i)}], visibility="public") for i in range(3)] + [lambda: bob.ask("set_project", next(p["slug"] for p in bob.do("list")["projects"] if p["slug"].startswith("once")), slug="moved")])
+    ok("a rename and a new project race for one address", one("SELECT COUNT(*) FROM projects WHERE person = (SELECT id FROM people WHERE handle = 'bob') AND slug = 'moved'") == 1 and all(r.status in (200, 400) for r in got), got)
+    # A person's storage: nearly all of it is taken, and only one more fits.
+    dan = Person("dan"); dan.publish("big", {"index.html": "big"})
+    sql("UPDATE version_files SET size = ? WHERE version = (SELECT current FROM projects WHERE slug = 'big')", 200 * 1024 * 1024 - 1_500_000)
+    got = together([lambda i=i: dan.ask("publish", f"q{i}", files=[{"path": "index.html", "text": str(i) + "x" * 999_999}], visibility="public") for i in range(6)])
+    CAP = "This would put you over the per-user size cap."
+    ok("6 publishes race for room for one", sorted(r.status for r in got) == [200] + [400] * 5 and all(r.json["error"] == CAP for r in got if r.status == 400), got)
+    slug = dan.do("list")["projects"][1]["slug"]
+    old = dan.versions(slug)[0]["id"]; dan.publish(slug, {"index.html": "small"})
+    ok("versions that aren't live don't count", dan.do("versions", slug)["stored"] < 200 * 1024 * 1024 - 1_400_000)
+    got = together([lambda: dan.ask("keep", slug, version=old), lambda: dan.ask("publish", "q9", files=[{"path": "index.html", "text": "x" * 1_000_000}], visibility="public")])
+    ok("keeping and publishing race for the same room", sorted(r.status for r in got) == [200, 400] and [r for r in got if r.status == 400][0].json["error"] == CAP, got)
+
+    # --- History -----------------------------------------------------------------------------------------------------
+    eve = Person("eve")
+    ids = [eve.publish("h", {"index.html": f"v{i}", **({"extra.txt": "e"} if i == 2 else {})}, title="T")["version"] for i in range(1, 8)]
+    v = eve.versions("h")
+    ok("the last five", [x["id"] for x in v] == ids[:1:-1] and [x["live"] for x in v] == [True] + [False] * 4, v)
+    ok("one that fell off can't be restored or kept", eve.no("restore", "h", version=ids[0]) == eve.no("keep", "h", version=ids[0]) == "That version isn't there any more.")
+    ok("nor one that is live", eve.no("restore", "h", version=ids[-1]) == "That version is live already.")
+    ok("nor someone else's", bob.no("restore", "h", version=ids[3]) == "No project named 'h'." and bob.no("restore", eve.project("h")["id"], version=ids[3]) == "No project with that id.")
+    eve.do("set_project", "h", title="New title", slug="h2")
+    back = eve.do("restore", "h2", version=ids[3])["version"]
+    v, p = eve.versions("h2"), eve.project("h2")
+    ok("a restore is a new version", at("eve", "/h2/").body == "v4" and v[0]["id"] == back and v[0]["number"] == 8 and v[0]["restored_from"]["id"] == ids[3] and v[0]["can_undo"] and len(v) == 5, v)
+    ok("and only brings back files", p["title"] == "New title" and p["slug"] == "h2" and p["visibility"] == "public")
+    eve.do("undo", "h2", version=back)
+    v = eve.versions("h2")
+    ok("undo", at("eve", "/h2/").body == "v7" and [x["id"] for x in v] == ids[:1:-1] and not v[0]["can_undo"], v)
+    ok("undo works once", eve.no("undo", "h2", version=back) == "There is no restore to undo." and eve.no("undo", "h2", version=ids[-1]) == "There is no restore to undo.")
+    back = eve.do("restore", "h2", version=ids[3])["version"]; newer = eve.publish("h2", {"index.html": "v9"})["version"]
+    ok("no undo once something newer is live", eve.no("undo", "h2", version=back).startswith("Something newer is live") and at("eve", "/h2/").body == "v9")
+    ok("a name of 61 letters", eve.no("keep", "h2", version=ids[5], name="x" * 61).startswith("A version's name"))
+    eve.do("keep", "h2", version=ids[5], name="Before the redesign")
+    for i in range(6): eve.publish("h2", {"index.html": f"n{i}"})
+    v = eve.versions("h2")
+    ok("a kept one stays", len(v) == 6 and v[-1]["id"] == ids[5] and v[-1]["name"] == "Before the redesign" and v[-1]["kept"] and not v[-1]["recent"], v)
+    before = eve.do("versions", "h2")["stored"]
+    eve.do("keep", "h2", version=v[1]["id"]); ok("a kept one counts toward storage", eve.do("versions", "h2")["stored"] == before + 2)
+    ok("stop keeping one of the last five", eve.do("drop", "h2", version=v[1]["id"]) is False and len(eve.versions("h2")) == 6)
+    ok("stop keeping an old one deletes it", eve.do("drop", "h2", version=ids[5]) is True and len(eve.versions("h2")) == 5)
+    eve.publish("share", {"index.html": "same", "a.txt": "A" * 1000}); first = eve.versions("share")[0]["id"]; eve.publish("share", {"index.html": "other"}, mode="patch")
+    before = eve.do("versions", "share")["stored"]; eve.do("keep", "share", version=first)
+    ok("bytes that versions share count once", eve.do("versions", "share")["stored"] == before + 4)
+    k = eve.versions("share"); back = eve.do("restore", "share", version=first)["version"]; eve.do("keep", "share", version=back)
+    ok("a kept restore isn't undone away", eve.no("undo", "share", version=back).startswith("You keep this version"))
+    for round in range(4):
+        old = eve.versions("h2")[1]["id"]; want = sql("SELECT sha256 FROM version_files WHERE version = ?", old)[0]["sha256"]
+        got = together([lambda: eve.ask("restore", "h2", version=old)] + [lambda i=i: eve.ask("publish", "h2", files=[{"path": f"r{round}{i}.txt", "text": "r"}], mode="patch") for i in range(3)])
+        v = eve.versions("h2"); mine = next((x for x in v if x["id"] == got[0].json.get("version")), None)
+        later = [x for x in v if mine and x["number"] > mine["number"]]
+        have = {f["path"] for f in eve.project("h2")["files"]}
+        ok(f"a restore among publishes {round}", all(r.status == 200 for r in got) and mine and mine["restored_from"]["id"] == old and all(set(x["changes"]["added"]) <= have for x in later) and next(f for f in eve.project("h2")["files"] if f["path"] == "index.html")["sha256"] == want, (got, v))
+    ok("version numbers have no gaps", all(a["number"] - b["number"] == 1 for a, b in zip(eve.versions("h2"), eve.versions("h2")[1:])))
+
+    # --- Looking at one version --------------------------------------------------------------------------------------
+    eve.publish("look", {"index.html": "old", "s/index.html": "sub", "s.css": "x"}); old = eve.versions("look")[0]["id"]; eve.publish("look", {"index.html": "now"})
+    link = eve.do("version_link", "look", version=old); path = urlsplit(link).path
+    r = eve.get(link)
+    ok("an older version, for its owner", r.body == "old" and at("eve", "/look/").body == "now", r)
+    ok("in an origin of its own, never stored", r.headers["content-security-policy"].startswith("sandbox allow-scripts") and "allow-same-origin" not in r.headers["content-security-policy"] and f"frame-ancestors {ORIGIN}" in r.headers["content-security-policy"] and r.headers["cache-control"] == "private, no-store" and r.headers["referrer-policy"] == "no-referrer", r.headers)
+    ok("its other files", at("eve", path + "s.css").body == "x" and at("eve", path + "s/").body == "sub" and at("eve", path + "s").to == path + "s/" and at("eve", path[:-1]).to == path and at("eve", path + "nope").status == 404)
+    ok("only at their address, only with the key", at("ada", path).status == 404 and at("eve", path.replace("_version/", "_version/x")).status == 404 and at("eve", "/_version/").status == 404)
+    ok("someone else can't get a link", bob.no("version_link", eve.project("look")["id"], version=old) == "No project with that id.")
+    ok("other keys don't open it", all(at("eve", f"/_version/{token(k, u=one('SELECT id FROM people WHERE handle = ?', 'eve'), p=eve.project('look')['id'], v=old)}/").status == 404 for k in ["view", "handoff", "download"]))
+    ok("nor an old one", at("eve", f"/_version/{token('version', int(time.time()) - 1, u=one('SELECT id FROM people WHERE handle = ?', 'eve'), p=eve.project('look')['id'], v=old)}/").status == 404)
+    ok("not counted as a view", not sql("SELECT 1 FROM hits WHERE path LIKE '%_version%'"))
+
+    # --- Serving -----------------------------------------------------------------------------------------------------
+    ada.publish("site", {"index.html": "home", "docs/index.html": "docs", "a.css": "b{}", "page.html": "page", "x.svg": "<svg/>", "data": "raw"})
+    r = at("ada", "/site/")
+    ok("the start page", r.body == "home" and r.headers["content-type"] == "text/html; charset=utf-8" and r.headers["cache-control"] == "public, max-age=60" and r.headers["vary"] == "Host" and r.headers["content-length"] == "4" and r.headers["x-content-type-options"] == "nosniff" and r.headers["referrer-policy"] == "same-origin", r.headers)
+    ok("nothing of ours shows", not [k for k in r.headers if k.lower().startswith("x-vpages") or k.lower() == "set-cookie"])
+    ok("a slash is added", (r := at("ada", "/site?a=1&b=%0a")).status == 302 and r.to == "/site/?a=1&b=%0a" and at("ada", "/site/docs").to == "/site/docs/", r)
+    ok("folders and files", at("ada", "/site/docs/").body == "docs" and at("ada", "/site/a.css").body == "b{}" and at("ada", "/site/a.css/").status == 404 and at("ada", "/site/nope").status == 404)
+    tag = at("ada", "/site/").headers["etag"]
+    for given in [tag, f"W/{tag}", f'"x", {tag}', "*"]: ok(f"304 for {given[:12]}", (r := at("ada", "/site/", if_none_match=given)).status == 304 and r.raw == b"" and r.headers["etag"] == tag and r.headers["cache-control"] == "public, max-age=60", r)
+    ok("200 for another tag", at("ada", "/site/", if_none_match='"x"').status == 200)
+    r = at("ada", "/site/", "HEAD"); ok("HEAD", r.status == 200 and r.raw == b"" and r.headers["content-length"] == "4" and r.headers["etag"] == tag, r.headers)
+    ok("other methods", at("ada", "/site/", "POST").status == 405 and at("ada", "/site/", "DELETE").status == 405)
+    # The platform resolves dots before we see them, which only leads to other pages of the same person.
+    ok("dots stay at one address", at("ada", "/site/%2e%2e/many/f1.txt").body == "1" and at("ada", "/%2e%2e/").body == at("ada", "/").body)
+    for bad in ["/site/..%2fmany/f1.txt", "/site/docs%5c..%5ca.css", "/site/a.css%00", "/site/%2e%2e%2f%2e%2e%2fetc/passwd", "/nobody/", "/site/%E9"]:
+        r = at("ada", bad); ok(f"path trick {bad}", r.status == 404, r)
+    for bad in ["//evil.example", "//evil.example/", "/%2Fevil.example", "/%5Cevil.example", "/site//evil.example", "/%2F%2Fevil.example%2F..", "/site/%2F%2Fevil.example"]:
+        r = at("ada", bad); ok(f"never sent to another site by {bad}", not r.to.startswith("//") and "://" not in r.to and "\\" not in r.to, r)
+    ok("doubled slashes inside", at("ada", "/site//docs//").body == "docs")
+    ada.publish("inj", {"index.html": H, "a/index.html": "x"})
+    r = at("ada", "/inj/a%0d%0aset-cookie:x=1"); ok("no header can be put in", r.status == 404 and "set-cookie" not in r.headers)
+    r = at("ada", "/inj/a?x=%0d%0aset-cookie:y=1"); ok("nor by the query", r.to == "/inj/a/?x=%0d%0aset-cookie:y=1" and "set-cookie" not in r.headers, r)
+    ok("what only the Worker says can't be said by others", at("ada", "/site/", x_vpages_now="1", x_vpages_file="pages/x").body == "home")
+    for h in ["nobody", "a.b", "www"]: ok(f"no such person: {h}", at(h, "/").status == 404 and at(h, "/site/").status == 404)
+    ok("other hosts", all(send("GET", "/", host=h).status == 404 for h in ["evil.example", f"ada.localhost.evil.example:{PORT}", f"-.{PAGES}"]))
+    for path in ["/login/", "/logout/", "/projects/site/", "/_dev/in", "/_dev/do", "/_inside/tidy", "/_upload/x", "/_download/x", "/auth/view/", "/_settings/", "/admin", "/o/token", "/mcp", "/_stats", "/%6cogin/", "/login%2f", "/_dev%2Fin"]:
+        ok(f"not at a person's address: {path}", at("ada", path).status == 404 and at("ada", path, "POST").status in (404, 405), at("ada", path))
+    ok("the inside isn't reachable", all(send("POST", f"/_inside/{x}", b"", {"x-vpages-inside": "1", "x-vpages-now": "1"}).status == 404 for x in ["tidy", "view", "upload", "uploaded"]))
+
+    # --- Names and former addresses ----------------------------------------------------------------------------------
+    r = ada.do("set_project", "site", slug="place", title="Place")
+    ok("a new address", r["slug"] == "place" and r["former_slugs"] == ["site"] and r["id"] == ada.project("place")["id"], r)
+    ok("the old one leads there", at("ada", "/site/docs/?q=1").to == "/place/docs/?q=1" and at("ada", "/site").to == "/place/" and at("ada", "/site/a.css").to == "/place/a.css")
+    ok("nobody else gets it", ada.no("set_project", "hello", slug="site") == "site still opens another project." and ada.no("set_project", "hello", slug="place") == "place is already a project.")
+    ok("publishing to a former address", ada.publish("site", {"index.html": "home2"})["id"] == r["id"] and at("ada", "/place/").body == "home2" and not ada.project("site"))
+    ada.do("set_project", "place", slug="site"); ok("and back", at("ada", "/place/").to == "/site/" and ada.project("site")["former_slugs"] == ["place"])
+    ok("a publish can rename too", ada.publish("site", {"index.html": "home"}, slug="spot", title="Spot")["id"] == r["id"] and ada.project("spot")["title"] == "Spot" and at("ada", "/site/").to == "/spot/")
+    ok("a refused rename changes nothing", ada.no("publish", "spot", files=[{"path": "index.html", "text": "no"}], slug="hello") == "hello is already a project." and at("ada", "/spot/").body == "home")
+    ok("nothing to change", ada.no("set_project", "spot") == "Pass a title, a slug, or both." and ada.no("set_project", "nope", title="x") == "No project named 'nope'.")
+
+    # --- Private pages -----------------------------------------------------------------------------------------------
+    ada.publish("priv", {"index.html": "secret", "docs/index.html": "deep", "a.txt": "a"}, visibility="private")
+    ada.publish("priv2", {"index.html": "secret2"}, visibility="private")
+    PRIV = f"http://ada.{PAGES}/priv/"
+    r = at("ada", "/priv/docs/")
+    ok("a stranger is sent to the dashboard", r.status == 302 and r.to == f"{ORIGIN}/auth/view/?handle=ada&slug=priv&next=%2Fpriv%2Fdocs%2F" and r.headers["cache-control"] == "private, no-store", r)
+    ok("and learns nothing about files", at("ada", "/priv/nope").status == at("ada", "/priv/a.txt").status == 302 and "etag" not in r.headers and at("ada", "/priv/", if_none_match="*").status == 302)
+    ok("the dashboard's cookie means nothing there", at("ada", "/priv/", cookie="; ".join(f"{k}={v}" for (_, _, k), v in ada.jar.items())).status == 302)
+    r = Browser().follow(PRIV); ok("signed out, it ends at signing in", r.url.startswith(idp.issuer) or "/login/" in r.url or r.status in (200, 404), r.url)
+    r = ada.follow(PRIV + "docs/")
+    ok("its owner gets there", r.body == "deep" and r.url == PRIV + "docs/", (r, r.url))
+    ok("private headers", r.headers["cache-control"] == "private, no-cache" and r.headers["referrer-policy"] == "no-referrer" and r.headers["cross-origin-resource-policy"] == "same-origin" and "vary" not in r.headers, r.headers)
+    view = ada.jar[f"ada.{PAGES}", "/priv/", "vpages_view"]
+    ok("the cookie is for that project only", at("ada", "/priv2/", cookie=f"vpages_view={view}").status == 302 and at("bob", "/priv/", cookie=f"vpages_view={view}").status == 404)
+    ok("someone not invited", bob.follow(PRIV).status == 404 and bob.get(f"/auth/view/?handle=ada&slug=priv").status == 404 and bob.get("/auth/view/?handle=ada&slug=nope").body == bob.get("/auth/view/?handle=ada&slug=priv").body)
+    ada.do("share", "priv", email=" Bob@Example.com ")
+    ok("someone invited", bob.follow(PRIV).body == "secret" and [p["slug"] for p in bob.do("list")["shared"]] == ["priv"] and "allowlist" not in bob.do("list")["shared"][0])
+    ok("with a 304 too", bob.get(PRIV, if_none_match=bob.get(PRIV).headers["etag"]).status == 304)
+    ada.do("unshare", "priv", email="bob@example.com")
+    ok("access that is taken away ends at once", bob.get(PRIV).status == 404 and bob.get(PRIV, if_none_match="*").status == 404)
+    ada.do("share", "priv", email="bob@example.com"); sql("UPDATE people SET off = 1 WHERE handle = 'bob'")
+    ok("also for someone locked out", bob.get(PRIV).status == 404 and bob.get("/").body.count("Sign in") == 1)
+    sql("UPDATE people SET off = 0 WHERE handle = 'bob'"); ok("and is back after", bob.get(PRIV).body == "secret")
+    who, pid, pid2 = one("SELECT id FROM people WHERE handle = 'ada'"), ada.project("priv")["id"], ada.project("priv2")["id"]
+    says = dict(u=who, p=pid, h="ada", s="priv")
+    look = lambda t: at("ada", "/priv/", cookie=f"vpages_view={t}").status
+    ok("a cookie made the same way works, so what follows says something", look(token("view", **says)) == 200)
+    body, mac = view.split(".")
+    for name, bad in {"expired": token("view", int(time.time()) - 1, **says), "another key": token("view", key=b"x" * 32, **says), "another purpose": token("handoff", **says), "another project": token("view", **{**says, "p": pid2}), "another person's address": token("view", **{**says, "h": "bob"}), "nobody": token("view", **{**says, "u": 0}), "cut": view[:-1], "changed": f"{b64(json.dumps({**says, 'exp': 9999999999}).encode())}.{mac}", "no mac": f"{body}.", "empty": ".", "text for a number": token("view", **{**says, "u": str(who)}), "junk": "a.b.c"}.items():
+        ok(f"cookie: {name}", look(bad) == 302, look(bad))
+    ok("a cookie of someone without access", look(token("view", **{**says, "u": one("SELECT id FROM people WHERE handle = 'cat'")})) == 404)
+    accept = lambda t, h="ada": at(h, f"/_auth/accept?token={t}")
+    hand = dict(u=who, p=pid, h="ada", n="/priv/a.txt", lasts=3600)
+    r = accept(token("handoff", **hand)); c = r.headers["set-cookie"] or ""
+    ok("handing over", r.to == "/priv/a.txt" and all(x in c for x in ["Path=/priv/;", "Max-Age=3600", "HttpOnly", "SameSite=Lax"]) and "Domain" not in c and r.headers["cache-control"] == "private, no-store", (r, c))
+    for name, t, h in [("expired", token("handoff", int(time.time()) - 1, **hand), "ada"), ("at another address", token("handoff", **hand), "bob"), ("another purpose", token("view", **hand), "ada"), ("no access", token("handoff", **{**hand, "u": one("SELECT id FROM people WHERE handle = 'cat'")}), "ada"), ("nothing", "", "ada")]: ok(f"handing over: {name}", accept(t, h).status == 404 and not accept(t, h).headers["set-cookie"])
+    for n in ["https://evil.example/", "//evil.example", "/priv2/", "/priv/../x", "/priv/\r\nx: y"]: ok(f"handing over never leaves: {n!r}", accept(token("handoff", **{**hand, "n": n})).to == "/priv/")
+    ok("nor from the dashboard", all(parse_qs(urlsplit(ada.get(f"/auth/view/?handle=ada&slug=priv&next={quote(n)}").to).query) and ada.follow(f"/auth/view/?handle=ada&slug=priv&next={quote(n)}").url == PRIV for n in ["https://evil.example/", "/priv//evil.example"]))
+    ada.do("set_project", "priv", slug="hidden")
+    ok("after a rename the old cookie is for nothing, and the way there still works", at("ada", "/priv/a.txt").to == "/hidden/a.txt" and at("ada", "/hidden/", cookie=f"vpages_view={view}").status == 302 and ada.follow(PRIV).body == "secret")
+    link = ada.do("view_link", "hidden", path="docs/", seconds=60)
+    ok("a view link", link["requires_auth"] and link["expires_in"] == 60 and link["session_seconds"] == 3600 and link["target_url"] == f"http://ada.{PAGES}/hidden/docs/" and Browser().follow(link["url"]).body == "deep", link)
+    ok("its limits", all(ada.no("view_link", "hidden", seconds=s) == "expires_in must be between 10 and 600 seconds." for s in [9, 601]) and ada.no("view_link", "hidden", path="../x") == "'../x' is not a safe path inside hidden.")
+    ok("not for strangers", cat.no("view_link", pid) == "No project with that id." and cat.no("view_link", "ada/hidden") == "No project named 'ada/hidden'." and bob.do("view_link", "hidden")["owner"] == "ada")
+    ok("a public one needs no key", (l := cat.do("view_link", "ada/spot"))["url"] == f"http://ada.{PAGES}/spot/" and not l["requires_auth"])
+    r = ada.do("set_visibility", "hidden", visibility="private", allowlist=["x@example.com", "X@example.com", "ada@example.com"])
+    ok("setting the list replaces it", r["allowlist"] == ["x@example.com"] and bob.get(f"http://ada.{PAGES}/hidden/").status in (302, 404), r)
+    ok("bad emails", ada.no("set_visibility", "hidden", visibility="private", allowlist=["a@b.com\nbcc: x@y.com"]).endswith("is not an email address.") and ada.no("share", "hidden", email="ada@example.com") == "Enter the email address of the person you want to share with.")
+    ok("50 people at most", ada.no("set_visibility", "hidden", visibility="private", allowlist=[f"p{i}@example.com" for i in range(51)]) == "A project can be shared with at most 50 people.")
+    ada.do("set_visibility", "hidden", visibility="private", allowlist=[f"p{i}@example.com" for i in range(50)])
+    ok("also one by one", ada.no("share", "hidden", email="one@example.com") == "A project can be shared with at most 50 people.")
+
+    # --- Reading and downloading -------------------------------------------------------------------------------------
+    r = ada.do("read", "hidden", path="/a.txt"); ok("read a file", r["text"] == "a" and r["encoding"] == "utf-8" and not r["truncated"], r)
+    ada.publish("wide", {"index.html": "é" * 1000}); r = ada.do("read", "wide", most=11)
+    ok("a long one is cut between letters", r["truncated"] and r["text"] == "é" * 5 and r["download_url"].startswith(f"{ORIGIN}/_download/"), r)
+    d = send("GET", urlsplit(r["download_url"]).path)
+    ok("and can be downloaded", d.body == "é" * 1000 and d.headers["content-type"] == "application/octet-stream" and d.headers["content-disposition"] == 'attachment; filename="index.html"' and "sandbox" in d.headers["content-security-policy"] and d.headers["cache-control"] == "private, no-store", d.headers)
+    r = ada.do("read", "bin", path="x.bin"); ok("a binary one is a link", r["encoding"] == "binary" and r["text"] is None and send("GET", urlsplit(r["download_url"]).path).raw == blob, r)
+    r = ada.do("read", "bin", path="x.bin", base64=True); ok("or base64", base64.b64decode(r["content_base64"]) == blob)
+    ok("a missing one says what there is", ada.no("read", "bin", path="nope") == "No file 'nope' in ada/bin. Available: empty.txt, index.html, x.bin.", ada.no("read", "bin", path="nope"))
+    down = lambda **k: send("GET", f"/_download/{token('download', **{**dict(u=who, p=pid, f='a.txt'), **k})}").status
+    ok("download links", down() == 200 and down(u=one("SELECT id FROM people WHERE handle = 'cat'")) == 404 and down(f="nope") == 404 and down(exp=int(time.time()) - 1) == 404 and send("GET", f"/_download/{token('view', u=who, p=pid, f='a.txt')}").status == 404 and send("GET", "/_download/x").status == 404)
+
+    # --- The root of an address --------------------------------------------------------------------------------------
+    r = at("ada", "/"); ok("a card", r.status == 200 and "/spot/" in r.body and "hidden" not in r.body and "default-src 'none'" in r.headers["content-security-policy"] and r.headers["cache-control"] == "public, max-age=0, must-revalidate", r)
+    ada.do("profile", display_name="Ada <b>L</b>", bio="Line\r\none <script>")
+    r = at("ada", "/"); ok("with everything escaped", "Ada &lt;b&gt;L" in r.body and "<script" not in r.body, r.body)
+    r = at("ada", "/_profile.json"); ok("its data", r.json["display_name"] == "Ada <b>L</b>" and r.json["bio"] == "Line\none <script>" and r.headers["access-control-allow-origin"] == "*" and "hidden" not in [p["slug"] for p in r.json["projects"]] and r.json["picture_url"] is None and "email" not in r.body, r)
+    png = b"\x89PNG\r\n\x1a\n" + b"0" * 50
+    ok("no picture yet", at("ada", "/_picture").status == 404)
+    ada.do("profile", picture=base64.b64encode(png).decode()); r = at("ada", "/_picture")
+    ok("a picture", r.raw == png and r.headers["content-type"] == "image/png" and r.headers["content-security-policy"] == "default-src 'none'" and at("ada", "/_profile.json").json["picture_url"].startswith("/_picture?v="), r.headers)
+    ok("not every file is a picture", ada.no("profile", picture=base64.b64encode(b"<svg onload=alert(1)>").decode()) == "Use a PNG, JPEG, GIF, or WebP picture.")
+    ada.publish("me", {"index.html": "me", "about/index.html": "about", "spot/index.html": "covered", "me.css": "m"})
+    ok("a private one can't be the root", ada.no("profile", profile_project="hidden") == "hidden is private. Make it public before setting it as your profile page." and bob.no("profile", profile_project=ada.project("me")["id"]) == "No project with that id.")
+    ada.do("profile", profile_project="me")
+    ok("their own page at the root", at("ada", "/").body == "me" and at("ada", "/about/").body == "about" and at("ada", "/about?x=1").to == "/about/?x=1" and at("ada", "/me.css").body == "m" and at("ada", "/nope").status == 404)
+    ok("its old address leads there", at("ada", "/me/").to == "/" and at("ada", "/me/about/?x=1").to == "/about/?x=1" and ada.project("me")["url"] == f"http://ada.{PAGES}/")
+    ok("other projects come first", at("ada", "/spot/").body == "home" and ada.do("hidden", "spot") == ["/spot/ on your profile page is hidden by the project at /spot/. Rename one of them to reach both."])
+    ok("made private, it isn't the root any more", ada.do("set_visibility", "me", visibility="private").get("profile_page_cleared") and "Ada" in at("ada", "/").body and at("ada", "/about/").status == 404)
+    ada.do("set_visibility", "me", visibility="public"); ok("nor after", at("ada", "/").body != "me")
+    ada.do("profile", profile_project="me"); sql("UPDATE people SET off = 1 WHERE handle = 'ada'")
+    ok("someone locked out has no root", at("ada", "/").status == 404 and at("ada", "/_profile.json").status == 404 and at("ada", "/about/").status == 404); sql("UPDATE people SET off = 0 WHERE handle = 'ada'")
+
+    # --- Deleting ----------------------------------------------------------------------------------------------------
+    t = ada.do("delete_token", "me"); AGAIN = "confirm_token is expired or doesn't match this project. Ask again to get a fresh one."
+    ok("a token for another project", ada.no("delete", "many", token=t) == AGAIN and ada.no("delete", "many", token="") == AGAIN and ada.no("delete", "many", token=token("delete", int(time.time()) - 1, u=who, p=ada.project("many")["id"])) == AGAIN)
+    gone = ada.project("me")["id"]; ok("deleted", ada.do("delete", "me", token=t)["deleted"] and at("ada", "/me/").status == 404 and "Ada" in at("ada", "/").body)
+    ok("with all its versions", one("SELECT COUNT(*) FROM versions WHERE project = ?", gone) == 0)
+
+    # --- Views -------------------------------------------------------------------------------------------------------
+    fay = Person("fay"); fay.publish("s", {"index.html": "s", "d/index.html": "d", "a.css": "a"}); fid = fay.project("s")["id"]
+    hits = lambda: sql("SELECT path, visitor, referrer FROM hits WHERE project = ? ORDER BY id", fid)
+    def counted(n):
+        for _ in range(40):
+            if len(hits()) >= n: break
+            time.sleep(0.05)
+        return len(hits())
+    tag = at("fay", "/s/").headers["etag"]
+    for h, path in [(dict(user_agent=CHROME), "/s/"), (dict(user_agent=CHROME, referer="https://www.news.example/x"), "/s/d/"), (dict(user_agent=CHROME + " other", if_none_match=tag, referer=f"http://fay.{PAGES}/s/"), "/s/")]: at("fay", path, **h)
+    ok("three views", counted(3) == 3 and [(x["path"], x["referrer"]) for x in sorted(hits(), key=lambda x: (x["path"], x["referrer"] or "~"))] == [("/", ""), ("/", None), ("/d/", "news.example")] and len({x["visitor"] for x in hits()}) == 2, hits())
+    for h, path in [(dict(user_agent="Googlebot"), "/s/"), ({}, "/s/"), (dict(user_agent=CHROME, sec_purpose="prefetch"), "/s/"), (dict(user_agent=CHROME), "/s/a.css"), (dict(user_agent=CHROME), "/s/nope"), (dict(user_agent=CHROME), "/s")]: at("fay", path, **h)
+    at("fay", "/s/", "HEAD", user_agent=CHROME); at("fay", "/s/", user_agent=CHROME, x_vpages_view="1&x&%2F"); ok("nothing else is", counted(5) == 4, hits())
+    ok("nobody can be recognized", "127.0.0.1" not in json.dumps(sql("SELECT * FROM hits")) and "Chrome" not in json.dumps(sql("SELECT * FROM hits")))
+    sql("UPDATE hits SET day = '2026-12-01'"); sql("INSERT INTO salts VALUES ('2026-12-01', 'x')"); sql("INSERT INTO day_totals VALUES (?, '', '2025-01-01', 1, 1)", who); tick()
+    total = sql("SELECT project, views, visits FROM day_totals WHERE person = (SELECT id FROM people WHERE handle = 'fay') ORDER BY project")
+    ok("a day that is over is added up", [(x["views"], x["visits"]) for x in total] == [(4, 2), (4, 2)] and hits() == [] and not sql("SELECT 1 FROM salts WHERE day = '2026-12-01'") and not sql("SELECT 1 FROM day_totals WHERE day = '2025-01-01'"), total)
+    ok("its pages and where they came from", {(x["path"], x["views"]) for x in sql("SELECT * FROM day_pages WHERE project = ?", fid)} == {("/", 3), ("/d/", 1)} and {(x["host"], x["views"]) for x in sql("SELECT * FROM day_referrers WHERE project = ?", fid)} == {("", 2), ("news.example", 1)}, sql("SELECT * FROM day_referrers WHERE project = ?", fid))
+    sql("INSERT INTO hits (person, project, day, path, visitor, referrer) SELECT person, id, '2026-12-01', '/', 'late', NULL FROM projects WHERE id = ?", fid); tick()
+    ok("a late one is added on", one("SELECT views FROM day_totals WHERE project = ?", fid) == 5)
+
+    # --- What the timer clears away ----------------------------------------------------------------------------------
+    sql("UPDATE objects SET check_at = 1 WHERE check_at > 0"); tick()
+    used = {r["key"] for r in sql("SELECT key FROM version_files UNION SELECT key FROM uploads WHERE key IS NOT NULL UNION SELECT picture_key FROM people WHERE picture_key IS NOT NULL")}
+    for _ in range(3): tick()
+    ok("what is used stays, the rest goes", bucket() == used == {r["key"] for r in sql("SELECT key FROM objects")}, (len(bucket()), len(used), len(sql("SELECT key FROM objects"))))
+    fay.publish("t", {"index.html": "t1", "gone.txt": "gone"}); lost = one("SELECT f.key FROM version_files f JOIN projects p ON p.current = f.version WHERE p.slug = 't' AND f.path = 'gone.txt'"); live = one("SELECT current FROM projects WHERE slug = 't'")
+    sql("UPDATE objects SET check_at = 0 WHERE key = ?", lost)
+    for i in range(5): fay.publish("t", {"index.html": f"t{i + 2}"})
+    tick(); ok("a version that fell off stays an hour", one("SELECT COUNT(*) FROM versions WHERE id = ?", live) == 1 and lost in bucket())
+    sql("UPDATE versions SET dropped_at = 1 WHERE id = ?", live); tick()
+    due = one("SELECT check_at FROM objects WHERE key = ?", lost)
+    ok("then goes, and its bytes wait 15 minutes", one("SELECT COUNT(*) FROM versions WHERE id = ?", live) == 0 and lost in bucket() and 880 < due - time.time() <= 901, due - time.time())
+    sql("UPDATE objects SET check_at = 1 WHERE key = ?", lost); tick(); ok("then they go too", lost not in bucket() and at("fay", "/t/").body == "t6")
+    # A publish that stopped halfway: bytes and a version are there, the switch never came.
+    sql("INSERT INTO objects (key, made_at, check_at) VALUES ('pages/crash', 1, 1)"); pid = fay.project("t")["id"]
+    sql("INSERT INTO versions (project, person, made_at, files, bytes, changes) SELECT id, person, 1, 1, 1, '{}' FROM projects WHERE id = ?", pid); left = one("SELECT MAX(id) FROM versions")
+    sql("INSERT INTO version_files VALUES (?, 'index.html', 'pages/crash', 1, 'x', 'text/html', NULL)", left)
+    ok("a crash changes nothing", at("fay", "/t/").body == "t6" and len(fay.versions("t")) == 5 and fay.do("versions", "t")["stored"] < 100)
+    tick(); sql("UPDATE objects SET check_at = 1 WHERE key = 'pages/crash'"); tick(); ok("and is cleared away", not sql("SELECT 1 FROM versions WHERE id = ?", left) and not sql("SELECT 1 FROM objects WHERE key = 'pages/crash'"))
+    # The timer and a publish that takes the same bytes up again.
+    same = "again" * 100; fay.publish("t", {"index.html": "x", "same.txt": same}); fay.publish("t", {"index.html": "y"})
+    for _ in range(5):
+        old = next(x["id"] for x in fay.versions("t") if any(f == "same.txt" for f in x["changes"]["added"]))
+        sql("UPDATE objects SET check_at = 1")
+        got = together([lambda: fay.ask("restore", "t", version=old), lambda: send("GET", "/cdn-cgi/local/scheduled"), lambda: fay.ask("publish", "t", files=[{"path": "index.html", "text": "z"}], mode="replace")])
+        broken = [f["path"] for f in fay.project("t")["files"] if at("fay", f"/t/{f['path']}").status != 200]
+        ok("the timer never takes bytes that are live", not broken and all(r.status == 200 for r in got), (got, broken))
+        fay.publish("t", {"index.html": "x", "same.txt": same}); fay.publish("t", {"index.html": "y"})
+
+    # --- Forms from elsewhere ----------------------------------------------------------------------------------------
+    for name, h in {"another site": {"origin": "https://evil.example", "sec-fetch-site": "cross-site"}, "a person's page": {"origin": f"http://ada.{PAGES}", "sec-fetch-site": "same-site"}, "no origin": {"origin": "", "sec-fetch-site": ""}, "null": {"origin": "null", "sec-fetch-site": "cross-site"}, "a lie": {"origin": ORIGIN, "sec-fetch-site": "cross-site"}}.items():
+        ok(f"a form from {name}", ada.post("/_dev/do", {"do": "list"}, **h).status == 403 and ada.post("/logout/", {}, **h).status == 403)
+    ok("still signed in", "Signed in as ada" in ada.get("/").body and "<form" in ada.get("/").body)
+    r = send("POST", "/_dev/do", b"{}", {"origin": ORIGIN}); ok("a form without being signed in", r.status == 302 and r.to == "/", r)
+    ok("a request that is too large", send("POST", "/logout/", b"x" * 1_000_001, {"origin": ORIGIN}).status == 413)
+    old = dict(ada.jar); r = ada.post("/logout/", {}); ok("signed out", r.to == "/" and "Sign in" in ada.get("/").body)
+    ada.jar = old; ok("and the old cookie is dead", "Sign in" in ada.get("/").body)
+
+    # --- Signing in --------------------------------------------------------------------------------------------------
+    def go(b, path="/login/?next=/_x%3Fa=1"):
+        """Through the sign-in server and back, to where it says to go on."""
+        r = b.get(path); q = urlsplit(r.to); h = http.client.HTTPConnection("127.0.0.1", IDP); h.request("GET", f"{q.path}?{q.query}"); back = R(h.getresponse()).to
+        return back, b.get(back) if back else r
+    n = Browser(); r = n.get("/login/?next=/_x"); q = parse_qs(urlsplit(r.to).query)
+    ok("off to sign in", r.to.startswith(idp.issuer + "/authorize?") and q["code_challenge_method"] == ["S256"] and len(q["state"][0]) == len(q["nonce"][0]) == 43 and q["redirect_uri"] == [f"{ORIGIN}/login/callback"] and q["scope"] == ["openid profile email"], r)
+    c = r.headers["set-cookie"]; ok("what it remembers is sealed", "HttpOnly" in c and "SameSite=Lax" in c and q["state"][0] not in c, c)
+    back, r = go(n); ok("signed in", r.to == "/_x?a=1" and "Signed in as ada-" in n.get("/").body, (r, n.get("/").body))
+    a = sql("SELECT * FROM people WHERE sub = 'sub-ada'")[0]; want = f"ada-{hashlib.sha256(b'sub-ada').hexdigest()[:6]}"
+    ok("a taken name gets a tail, and mail and name come along", a["handle"] == want and a["email"] == "ada@example.com" and a["name"] == "Ada Lovelace", a)
+    s = n.jar[urlsplit(ORIGIN).netloc, "/", "vpages"]; ok("the session is only kept as a hash", not sql("SELECT 1 FROM sessions WHERE hash = ?", s) and sql("SELECT 1 FROM sessions WHERE hash = ?", b64(hashlib.sha256(s.encode()).digest())))
+    ok("the way back works once", n.get(back).status == 400)
+    idp.person.update(preferred_username="other", name="Ada L", email="new@example.com"); go(Browser())
+    a = sql("SELECT * FROM people WHERE sub = 'sub-ada'")[0]; ok("later sign-ins bring a new email, never another handle", a["handle"] == want and a["email"] == "new@example.com" and one("SELECT COUNT(*) FROM people WHERE sub = 'sub-ada'") == 1, a)
+    idp.person.update(email="victim@example.com", email_verified=False); go(Browser()); ok("an email that isn't confirmed doesn't count", one("SELECT email FROM people WHERE sub = 'sub-ada'") == "new@example.com")
+    idp.person = {"sub": "sub-2", "preferred_username": "www", "name": "W", "email": "ada@example.com", "email_verified": True}; _, r = go(m := Browser())
+    ok("the same email is still someone else", one("SELECT COUNT(*) FROM people WHERE email = 'ada@example.com'") == 2 and one("SELECT handle FROM people WHERE sub = 'sub-2'").startswith("user-"), r)
+    sql("INSERT INTO waitlist (email, username, provider, made_at, confirmed_at) VALUES ('held@example.com', 'held', 'x', 1, 1)")
+    idp.person = {"sub": "sub-3", "preferred_username": "held", "email": "not@example.com", "email_verified": True}; go(Browser()); ok("a name the waitlist holds", one("SELECT handle FROM people WHERE sub = 'sub-3'").startswith("held-"))
+    idp.person = {"sub": "sub-4", "preferred_username": "held", "email": "Held@example.com", "email_verified": True}; go(Browser()); ok("goes to who it is held for", one("SELECT handle FROM people WHERE sub = 'sub-4'") == "held")
+    idp.person = {"sub": "sub-5", "preferred_username": "Grace.H", "email": "g@example.com", "email_verified": True}; bs = [Browser() for _ in range(6)]
+    got = together([lambda b=b: go(b)[1] for b in bs]); ok("a first sign-in in 6 windows is one person", one("SELECT COUNT(*) FROM people WHERE sub = 'sub-5'") == 1 and all(r.status == 302 for r in got), got)
+    sql("UPDATE people SET off = 1 WHERE sub = 'sub-5'"); b = Browser(); _, r = go(b); ok("locked out", r.status == 403 and "locked" in r.body and "Sign in" in b.get("/").body, r)
+    idp.person = {"sub": "sub-6", "preferred_username": "zed", "email": "z@example.com", "email_verified": True}
+    now = int(time.time())
+    for name, wrong in {"another key": {"key": 1}, "alg none": {"head": {"alg": "none"}}, "alg HS256": {"head": {"alg": "HS256"}}, "an unknown kid": {"head": {"kid": "two"}}, "nonce": {"claims": {"nonce": "x"}}, "no nonce": {"claims": {"nonce": None}}, "aud": {"claims": {"aud": "other"}}, "aud list without azp": {"claims": {"aud": ["vpages", "other"]}}, "azp": {"claims": {"azp": "other"}}, "iss": {"claims": {"iss": "https://evil.example"}}, "expired": {"claims": {"exp": now - 120}}, "no exp": {"claims": {"exp": None}}, "from the future": {"claims": {"iat": now + 3600}}, "no sub": {"claims": {"sub": None}}, "userinfo of someone else": {"userinfo": {"sub": "sub-ada"}}, "issuer in discovery": {"issuer": "https://evil.example"}}.items():
+        idp.wrong = wrong; b = Browser(); _, r = go(b)
+        ok(f"ID token: {name}", r.status == 502 and "Sign in" in b.get("/").body and "vpages" not in [k for _, _, k in b.jar] and not sql("SELECT 1 FROM people WHERE sub = 'sub-6'"), r)
+    idp.wrong = {}; b = Browser(); back, _ = go(b); code = parse_qs(urlsplit(back).query)
+    b = Browser(); b.get("/login/"); r = b.get(back); ok("someone else's way back", r.status == 400 and "Sign in" in b.get("/").body, r)
+    b = Browser(); ok("without the cookie", b.get(back).status == 400 and b.get("/login/callback").status == 400)
+    b = Browser(); st = parse_qs(urlsplit(b.get("/login/").to).query)["state"][0]; ok("stopped there", b.get(f"/login/callback?error=access_denied&state={st}").status == 403)
+    b = Browser(); st = parse_qs(urlsplit(b.get("/login/").to).query)["state"][0]; ok("another server's answer", b.get(f"/login/callback?code=x&state={st}&iss=https%3A%2F%2Fevil.example").status == 502)
+    b = Browser(); st = parse_qs(urlsplit(b.get("/login/").to).query)["state"][0]; ok("a made-up code", b.get(f"/login/callback?code=x&state={st}").status == 502)
+    for n in ["https://evil.example/", "//evil.example/", "/\\evil.example", "/a\r\nx: y"]: ok(f"signing in never leads to {n!r}", go(Browser(), f"/login/?next={quote(n)}")[1].to == "/")
+    b = Browser(); r = b.get(f"/auth/view/?handle=ada&slug=hidden"); ok("asked to sign in, and back after", r.to == "/login/?next=%2Fauth%2Fview%2F%3Fhandle%3Dada%26slug%3Dhidden" and go(b, r.to)[1].to == "/auth/view/?handle=ada&slug=hidden", r)
+
+    # --- As it is online ---------------------------------------------------------------------------------------------
+    # DEV is on, but the address isn't this computer: https cookies, and no doors for developing.
+    stop(); WEB = "https://vpages.test"; start(VPAGES_DEV="1", VPAGES_ENTRY="./dev/as_https.js", VPAGES_ORIGIN=WEB, VPAGES_PAGES_DOMAIN="pages.test", VPAGES_ISSUER=idp.issuer, VPAGES_NO_DOMAIN="1")
+    web = lambda url, method="GET", body=None, **h: send(method, "/", body, {"check-url": url, "user-agent": CHROME, **{k.replace("_", "-"): v for k, v in h.items()}})
+    for path in ["/_dev/in", "/_dev/do"]: ok(f"no {path} with DEV on another address", web(WEB + path, "POST", b'{"handle":"ada"}', origin=WEB, sec_fetch_site="same-origin").status == 404 and web(WEB + path).status == 404)
+    r = web(f"{WEB}/login/"); c = r.headers["set-cookie"] or ""; ok("sign-in cookie", c.startswith("__Host-vpages_trip=") and "Secure" in c and "Path=/;" in c and "Domain" not in c, r)
+    q = urlsplit(r.to); h = http.client.HTTPConnection("127.0.0.1", IDP); h.request("GET", f"{q.path}?{q.query}"); r = web(R(h.getresponse()).to, cookie=c.split(";")[0])
+    c = next((x for x in r.headers.get_all("set-cookie") or [] if x.startswith("__Host-vpages=")), ""); ok("session cookie", all(x in c for x in ["Secure", "HttpOnly", "SameSite=Lax", "Path=/;"]) and "Domain" not in c, (r, r.headers))
+    r = web(WEB + "/", cookie=c.split(";")[0]); ok("signed in with it", "Signed in as zed" in r.body and "https://zed.pages.test/" in r.body and r.headers["strict-transport-security"], r)
+    ok("not without the prefix", "Sign in" in web(WEB + "/", cookie=c.split(";")[0].replace("__Host-", "")).body)
+    r = web("https://ada.pages.test/_auth/accept?token=" + token("handoff", u=who, p=pid2, h="ada", n="/priv2/", lasts=600)); ok("the cookie for private pages is Secure", "; Secure" in (r.headers["set-cookie"] or ""), r)
+    ok("plain http goes to https", web("http://ada.pages.test/spot/?a=1").to == "https://ada.pages.test/spot/?a=1" and web("http://vpages.test/logout/", "POST", b"x").status == 403)
+    ok("pages over https", web("https://ada.pages.test/spot/").body == "home" and web("https://pages.test/").status == 404 and web("https://vpages.test.evil.example/").status == 404)
+    # And on this computer, but without DEV.
+    stop(); open(f"{STATE}/.env", "w").write(f"SIGNING_KEY={base64.b64encode(KEY).decode()}\nOIDC_CLIENT_SECRET=dev-secret\n")
+    start(VPAGES_ORIGIN=ORIGIN, VPAGES_PAGES_DOMAIN=PAGES, VPAGES_ISSUER=idp.issuer)
+    ok("no doors for developing without DEV", all(send("POST", p, b'{"handle":"ada"}', {"origin": ORIGIN, "sec-fetch-site": "same-origin"}).status == 404 for p in ["/_dev/in", "/_dev/do"]) and at("ada", "/spot/").body == "home")
+    _, r = go(b := Browser()); ok("signing in works there", r.status == 302 and "Signed in as zed" in b.get("/").body, r)
+finally:
+    stop(); idp.close()
+    shutil.rmtree(STATE, ignore_errors=True) if not failed else print("left for a look:", STATE)
+print(f"{passed} passed, {len(failed)} failed")
+sys.exit(1 if failed else 0)

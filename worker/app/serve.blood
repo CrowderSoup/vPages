@@ -62,7 +62,9 @@ priv fn paths_in(rows: Vec<artery.Row>) -> Vec<str> {
     out
 }
 
+/// The row of a file. "" is none: a row without a file reads as "" too.
 priv fn row_with(rows: Vec<artery.Row>, path: str) -> Option<artery.Row> {
+    if path.len() == 0 { return .None }
     for r in rows { if r.text("path") == path { return .Some(r.clone()) } }
     .None
 }
