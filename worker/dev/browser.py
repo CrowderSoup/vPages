@@ -42,12 +42,21 @@ def fill(sam, lee):
     sql("UPDATE people SET admin = 1 WHERE handle = 'sam'")
 
 
-def history(sam):
-    """The mockup's example: five recent versions and an old one that is kept."""
+def draw():
+    """Has the timer take the pictures that are due, now."""
+    sql("UPDATE projects SET preview_due_at = 1, preview_free_at = 0 WHERE preview_due_at > 0")
+    while sql("SELECT 1 FROM projects WHERE preview_due_at = 1"): tick()
+
+
+def history(sam, pictures=False):
+    """The mockup's example: five recent versions and an old one that is kept. With pictures of all but one."""
     if sam.project("trip"): sam.do("delete", "trip", token=sam.do("delete_token", "trip"))
     page = lambda n, color: html("Oregon coast trip", color, f"Plan number {n}.")
     sam.publish("trip", {"index.html": page(1, "#dcebf0"), "style.css": "a{}"}, title="Oregon coast trip", visibility="private", client="Claude"); sam.do("keep", "trip", version=sam.versions("trip")[0]["id"], name="Before the redesign")
-    for n, more in enumerate([{}, {"data.json": "{}"}, {"style.css": "b{}"}, {"data.json": "[1]"}, {}], 2): sam.publish("trip", {"index.html": page(n, f"#{'fde' if n % 2 else 'edf'}"), **more}, mode="patch", client="Claude")
+    if pictures: draw()
+    for n, more in enumerate([{}, {"data.json": "{}"}, {"style.css": "b{}"}, {"data.json": "[1]"}, {}], 2):
+        sam.publish("trip", {"index.html": page(n, f"#{'fde' if n % 2 else 'edf'}"), **more}, mode="patch", client="Claude")
+        if pictures and n != 4: draw()
     for v, ago in zip(sam.versions("trip"), [2 * 3600, 9 * 3600, 26 * 3600, 3 * 86400, 4 * 86400, 10 * 86400]): sql("UPDATE versions SET made_at = ? WHERE id = ?", NOW - ago, v["id"])
 
 
@@ -89,6 +98,9 @@ def look_around(browser, sam, size):
     for name, path in [("your-pages", "/"), ("project-overview", "/projects/garden/"), ("project-overview-private", "/projects/budget/"), ("project-access-public", "/projects/garden/?tab=access"), ("project-access-private", "/projects/budget/?tab=access"), ("project-files", "/projects/trip/?tab=files"), ("project-history", "/projects/trip/?tab=history"), ("project-history-one-version", "/projects/garden/?tab=history"), ("project-settings", "/projects/garden/?tab=settings"), ("project-delete", "/projects/garden/delete/"),
         ("settings-profile", "/_settings/"), ("settings-connected-apps", "/_settings/mcp/"), ("admin-waitlist", "/_admin"), ("stats-all", "/_stats"), ("stats-all-7-days", "/_stats?range=7d"), ("stats-all-90-days", "/_stats?range=90d"), ("stats-project", "/projects/garden/stats/"), ("stats-project-private-empty", "/projects/trip/stats/"), ("stats-list-pages", "/_stats/pages"), ("stats-list-referrers", "/projects/garden/stats/referrers/"), ("stats-list-nothing", "/_stats/pages?q=zzz")]:
         p.goto(ORIGIN + path); shot(p, name, size)
+    p.goto(ORIGIN + "/"); step(f"pictures of pages {size}", loaded(p, ".shelf-thumb img") == 4); p.goto(ORIGIN + "/projects/trip/?tab=history"); step(f"and of versions {size}", loaded(p, ".ver-thumb img") == 5 and p.locator(".ver-thumb .preview-fallback").count() == 1)
+    p.goto(ORIGIN + "/projects/garden/"); p.click(".browser-chrome button"); p.wait_for_selector("text=Preview refresh queued."); step(f"a new one is queued {size}", p.locator(".browser-chrome button").inner_text().strip() == "Queued"); shot(p, "project-overview-queued", size)
+    was = p.locator(".browser-stage img").get_attribute("src"); draw(); p.goto(ORIGIN + "/projects/garden/"); step(f"and there {size}", loaded(p, ".browser-stage img") == 1 and p.locator(".browser-stage img").get_attribute("src") != was and p.locator(".browser-foot").count() == 0)
     step(f"the chart's tooltip {size}", chart(p))
     if size == "phone":
         p.goto(ORIGIN + "/"); p.click("[data-browse-open]"); p.wait_for_timeout(400); shot(p, "browse-sheet", size, False)
@@ -101,6 +113,13 @@ def look_around(browser, sam, size):
     p.goto(f"http://sam.{PAGES}/"); shot(p, "profile-card", size)
     step(f"the card is styled {size}", p.evaluate("document.fonts.check('16px \"Plus Jakarta Sans\"') && getComputedStyle(document.querySelector('.card')).borderRadius !== '0px'"))
     c.close()
+
+
+def loaded(p, where):
+    """How many of these pictures really are there."""
+    for i in p.locator(where).all(): i.scroll_into_view_if_needed()
+    p.wait_for_timeout(300)
+    return p.locator(where).evaluate_all("all => all.filter(i => i.complete && i.naturalWidth == 1200).length")
 
 
 def chart(p):
@@ -184,17 +203,17 @@ print("in", STATE)
 try:
     m = cf("d1", "migrations", "apply", D1, "--local")
     if "✅" not in m.stdout: sys.exit(m.stdout + m.stderr)
-    start(VPAGES_DEV="1", VPAGES_SIGN_IN_NAME="Example account", VPAGES_INVITE_URL="https://id.example.com/people", VPAGES_APPS="vTodo=https://vtodo.example.com/ vJournal=https://vjournal.example.com/", VPAGES_DEMO_URL="https://demo.pages.example.com/", VPAGES_DEMO_PAGES="strava=running nature-bingo=bingo")
-    sam, lee = Person("sam"), Person("lee"); fill(sam, lee)
+    start_chrome(); start(VPAGES_DEV="1", VPAGES_ENTRY="./dev/fake_web.js", VPAGES_SIGN_IN_NAME="Example account", VPAGES_INVITE_URL="https://id.example.com/people", VPAGES_APPS="vTodo=https://vtodo.example.com/ vJournal=https://vjournal.example.com/", VPAGES_DEMO_URL="https://demo.pages.example.com/", VPAGES_DEMO_PAGES="strava=running nature-bingo=bingo")
+    sam, lee = Person("sam"), Person("lee"); fill(sam, lee); draw()
     with sync_playwright() as pw:
         b = pw.chromium.launch(channel="chrome")
         for size in SIZES:
-            history(sam); look_around(b, sam, size); the_history(b, sam, size); the_rest(b, sam, lee, size)
+            history(sam, pictures=True); look_around(b, sam, size); the_history(b, sam, size); the_rest(b, sam, lee, size)
         without_scripts(b, sam); b.close()
 except Exception:
     import traceback
     problems.append("".join(x for x in traceback.format_exc().splitlines(True) if "browser.py" in x or "rror" in x)[:1500])
 finally:
-    stop(); shutil.rmtree(STATE, ignore_errors=True)
+    stop(); stop_chrome(); shutil.rmtree(STATE, ignore_errors=True)
 print(f"{steps} steps, {len(os.listdir(OUT))} pictures, {len(problems)} problems", *problems, sep="\n")
 sys.exit(1 if problems else 0)

@@ -506,7 +506,7 @@ try:
 
     # --- Someone else's project, at every address ----------------------------------------------------------------------
     now_at = ivy.versions("front")[1]["id"]; state = lambda: (sql("SELECT * FROM projects WHERE person = ? ORDER BY id", IV), sql("SELECT * FROM versions WHERE project = ? ORDER BY id", front), sql("SELECT * FROM grants ORDER BY project, email"), sql("SELECT * FROM people WHERE id = ?", IV))
-    was = state(); POSTS = [f"/projects/front/{x}/" for x in ["details", "visibility", "share", "unshare", "view-link", "delete"]] + [f"/projects/front/history/{now_at}/{x}/" for x in ["restore", "undo", "keep", "drop"]]
+    was = state(); POSTS = [f"/projects/front/{x}/" for x in ["details", "visibility", "share", "unshare", "view-link", "delete", "preview/refresh"]] + [f"/projects/front/history/{now_at}/{x}/" for x in ["restore", "undo", "keep", "drop"]]
     F = {"title": "mine", "slug": "mine", "visibility": "private", "email": "joe@example.com", "confirm_token": ivy.do("delete_token", "front"), "name": "x"}
     for t in OWN + ["preview/"]:
         path = f"/projects/front/{t}".replace(str(first), str(now_at)); r = joe.get(path); ok(f"not joe's: {path}", r.status == 404 and "front" not in r.body, r); r = Browser().get(path); ok(f"not nobody's: {path}", r.status == 302 and r.to.startswith("/login/?next=%2Fprojects%2Ffront%2F"), r)
@@ -624,7 +624,7 @@ try:
     r = gus.ask("publish", "never", files=[{"path": "index.html", "text": "FAIL THIS PUT"}, {"path": "a.txt", "text": "a"}], visibility="public")
     ok("also the first one of a project", r.status == 500 and not gus.project("never") and at("gus", "/never/").status == 404, r)
     ok("and nothing changed", at("gus", "/fast/").body == "one" and at("gus", "/fast/f100.txt").body == "n100" and (gus.do("versions", "fast"), one("SELECT updated_at FROM projects WHERE slug = 'fast'")) == before)
-    sql("UPDATE objects SET check_at = 1 WHERE check_at > 0")
+    sql("UPDATE projects SET preview_due_at = 0"); sql("UPDATE objects SET check_at = 1 WHERE check_at > 0")
     for _ in range(8): tick()
     ok("what was written of them is cleared away", bucket() == {r["key"] for r in sql("SELECT key FROM objects")} and at("gus", "/fast/f7.txt").body == "n7", len(bucket()))
     gus.publish("fast", {"index.html": "two"}, mode="patch"); ok("and publishing goes on", at("gus", "/fast/").body == "two")

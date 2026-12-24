@@ -2,7 +2,7 @@
 
 The new vPages: one Worker written in Blood with [Artery](https://github.com/matthewp/artery), a D1 database and a private R2 bucket. The Django app next to this folder is what it has to behave like, and still the one that runs.
 
-It has publishing, versions, serving, private pages, uploads, sign-in, and the dashboard with History, stats and the waitlist. MCP is built on its own branch. Pictures of pages and moving the data over come next.
+It has publishing, versions, serving, private pages, uploads, sign-in, pictures of pages, and the dashboard with History, stats and the waitlist. MCP is built on its own branch. Moving the data over comes next.
 
 ## Commands
 
@@ -13,10 +13,14 @@ npm ci
 npm run build
 npm test                  # unit tests
 python dev/check.py       # everything else: its own server on 8820, with an empty database in a temporary folder
+python dev/check_pictures.py  # pictures of pages, also of pages that try to misuse the browser; needs playwright and Chrome
 python dev/browser.py OUT  # clicks through the dashboard in Chrome, with pictures of every page in OUT
 python dev/oidc.py &      # a stand-in for the sign-in server, on 8821
+node dev/chrome.mjs &     # a stand-in for Browser Run, on 8822, with the Chrome that is installed
 npm run dev               # http://localhost:8820, and http://<handle>.localhost:8820
 ```
+
+The checks use the same ports, so run them one after another.
 
 `cf dev` doesn't run the timer by itself. `curl http://localhost:8820/cdn-cgi/local/scheduled` does it once.
 
@@ -46,16 +50,29 @@ Don't let Cloudflare cache people's pages (no Workers Cache, no cache rule): who
 
 Stopping anywhere before 3 changes nothing for readers. The timer deletes what is left behind after an hour, and bytes 15 minutes after the last thing that used them is gone.
 
+## Pictures of pages
+
+Each version has its own picture, and a project shows its live version's. The timer takes them in [Browser Run](https://developers.cloudflare.com/browser-run/), up to four a minute, each in a browser of its own that is closed right after.
+
+- **When:** 30 seconds after the last publish. A page can have eight right after another, then one every three hours, so one that is published every hour costs eight a day. Refresh takes one anyway: 20 at once for a person, then one every three minutes. Restoring a version takes its picture along.
+- **If it fails:** again after 5 and after 20 minutes, then not until the next publish. When there is no browser to be had, that doesn't count.
+- **What the page sees:** itself at its real address. `previews.js` answers for that address with the files of that one version, so there is no cookie and no view. Other requests go out only to public https sites. Not to the dashboard, anyone else's pages, other projects, addresses in numbers, or names that lead to a private address. Names are looked up at `cloudflare-dns.com`.
+- **What it can't do:** open windows, download, use sockets or service workers, or go somewhere else. If it leaves its own files there is no picture.
+
+Browser Run is billed by the time browsers are open, and needs no setting besides the binding.
+
 ## Where things are
 
 - `worker.js`: sends files from R2, takes uploads, serves `static/`, counts views and sends email after the answer, the timer
 - `app/app.blood`: routes; `context.blood`: whose address it is and who is signed in
 - `publish.blood`, `history.blood`, `projects.blood`, `uploads.blood`, `profile.blood`: what the dashboard and MCP call
 - `serve.blood`: people's addresses, private pages, older versions, downloads
+- `previews.js`: takes the pictures; `previews.blood`: when, and whose they are
 - `signin.blood`, `tokens.blood`, `stats.blood`, `tidy.blood`
 - `shell.blood`: the frame around a page, its policy, and what was just done; `frame.blood`: its markup
 - `pages.blood`, `project_pages.blood`, `history_pages.blood`, `landing.blood`, `connected.blood`: the pages; `forms.blood`: what their forms do
 - `stats_data.blood`, `stats_pages.blood`, `charts.blood`; `waitlist.blood`, `mail.blood`
 - `dev.blood`: the doors for developing
+- `dev/`: the checks and their stand-ins: `oidc.py`, `chrome.mjs`, `fake_web.js` and others
 - `static/`: the vSuite theme, scripts and pictures. `tools/static.mjs` puts them in the Worker, which serves them only at the dashboard's address, so that they never hide a file of someone's
 - `patches/`: WebCrypto, HMAC and several R2 writes at once for the pinned Artery

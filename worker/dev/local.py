@@ -10,7 +10,7 @@ D1 = "00000000-0000-4000-8000-000000000000"
 KEY = base64.b64decode("ZGV2ZWxvcG1lbnQtb25seS1rZXktMzItYnl0ZXMhISE=")
 CHROME = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/140 Safari/537.36"
 # The local database and bucket live beside the project, so these get a folder of their own.
-for name in ["build", "dev", "worker.js", "cloudflare.config.ts", "migrations", "node_modules", "package.json"]: os.symlink(f"{ROOT}/{name}", f"{STATE}/{name}")
+for name in ["build", "dev", "worker.js", "previews.js", "cloudflare.config.ts", "migrations", "node_modules", "package.json"]: os.symlink(f"{ROOT}/{name}", f"{STATE}/{name}")
 failed = []
 
 
@@ -104,6 +104,19 @@ def together(jobs):
     gate = threading.Barrier(len(jobs))
     def run(j): gate.wait(); return j()
     with concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool: return [f.result() for f in [pool.submit(run, j) for j in jobs]]
+
+
+chrome = None
+def start_chrome():
+    """The browser that takes pictures, for the timer."""
+    global chrome
+    chrome = subprocess.Popen(["node", f"{ROOT}/dev/chrome.mjs"], env={**ENV, "TMPDIR": STATE}, stdout=subprocess.PIPE, text=True, start_new_session=True)
+    if "Chrome at" not in chrome.stdout.readline(): sys.exit("dev/chrome.mjs didn't start")
+def stop_chrome():
+    if chrome and chrome.poll() is None:
+        chrome.terminate()
+        try: chrome.wait(15)
+        except subprocess.TimeoutExpired: chrome.kill()
 
 
 server = None
