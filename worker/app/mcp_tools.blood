@@ -251,7 +251,7 @@ pub fn call_tool(c: Ctx, client: str, name: str, args: std.json.Value) -> ToolSa
         ToolSaid { json: "{\"content\":[{\"type\":\"text\",\"text\":${quoted(data)}}],\"structuredContent\":{\"result\":$data},\"isError\":false", log: "" }
     } catch {
         Refused { why } => trouble_with("Error executing tool $name: $why", ""),
-        artery.BindingError { binding, reason } => trouble_with("Error executing tool $name: something went wrong at vPages. Try again in a moment.", "$binding: $reason"),
+        artery.BindingError { binding, reason } => fail artery.BindingError { binding: binding.clone(), reason: reason.clone() },
     }
     said
 }

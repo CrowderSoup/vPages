@@ -27,7 +27,12 @@ priv fn respond(req: artery.Request) -> artery.Response needs { Db, Files, arter
         if c.handle.len() > 0 { person_host(c)? } else { dashboard(c)? }
     } catch {
         Stop { res } => res.clone(),
-        artery.BindingError { binding, reason } => artery.Response.server_error("$binding: $reason"),
+        artery.BindingError { binding, reason } => {
+            let res = artery.Response.text(503, "Service Unavailable\n")
+            res.headers.set("retry-after", "5")
+            res.log = "$binding: $reason"
+            res
+        },
     }
 }
 

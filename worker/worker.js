@@ -136,10 +136,16 @@ async function respond(request, env, ctx, url, home) {
 		await content?.cancel();
 		content = null;
 		if (method === "GET") {
-			const found = await env.FILES.get(file);
+			let found;
+			try {
+				found = await env.FILES.get(file);
+			} catch (e) {
+				console.error(`FILES: ${file} could not be read:`, e?.message ?? e);
+				return plain(503, "Service Unavailable\n");
+			}
 			if (!found) {
 				console.error(`FILES: ${file} is missing`);
-				return plain(500, "Internal Server Error\n");
+				return plain(503, "Service Unavailable\n");
 			}
 			content = found.body;
 		}
@@ -208,14 +214,20 @@ async function upload(request, env, ctx, token) {
 	if (request.method !== "PUT" && request.method !== "POST") return plain(405, "Method Not Allowed\n");
 	if (!/^[\w-]{43}$/.test(token)) return plain(404, "Not Found\n");
 	const begun = await inside(env, ctx, "upload", { body: token });
-	if (begun.status !== 200) return begun.status === 404 ? plain(404, "Not Found\n") : plain(500, "Internal Server Error\n");
+	if (begun.status !== 200) return begun.status === 404 ? plain(404, "Not Found\n") : plain(begun.status === 503 ? 503 : 500, begun.status === 503 ? "Service Unavailable\n" : "Internal Server Error\n");
 	const { id, key, most } = await begun.json();
 	return inTurn(request, most, async () => {
 		const body = await start(request, most);
 		if (!body) return plain(400, "That file is over the per-file size cap.");
 		const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", body)).toHex();
-		await env.FILES.put(key, body, { httpMetadata: { contentType: "application/octet-stream" } });
+		try {
+			await env.FILES.put(key, body, { httpMetadata: { contentType: "application/octet-stream" } });
+		} catch (e) {
+			console.error(`FILES: upload ${id} could not be written:`, e?.message ?? e);
+			return plain(503, "Service Unavailable\n");
+		}
 		const done = await inside(env, ctx, "uploaded", { body: JSON.stringify({ id, key, size: body.length, sha256: digest }) });
-		return done.status === 200 || done.status === 404 ? new Response(done.body, { status: done.status, headers: { "content-type": done.headers.get("content-type"), "cache-control": "no-store", "x-content-type-options": "nosniff" } }) : plain(500, "Internal Server Error\n");
+		if (done.status === 200 || done.status === 404) return new Response(done.body, { status: done.status, headers: { "content-type": done.headers.get("content-type"), "cache-control": "no-store", "x-content-type-options": "nosniff" } });
+		return plain(done.status === 503 ? 503 : 500, done.status === 503 ? "Service Unavailable\n" : "Internal Server Error\n");
 	});
 }

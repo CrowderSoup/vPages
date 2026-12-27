@@ -622,7 +622,7 @@ try:
     before = (gus.do("versions", "fast"), one("SELECT updated_at FROM projects WHERE slug = 'fast'"))
     for n, bad in enumerate(["f0.txt", "f100.txt", "f198.txt"]):
         r = gus.ask("publish", "fast", files=[{"path": p, "text": "FAIL THIS PUT" if p == bad else f"new{n} {t}"} for p, t in many.items()], mode="replace")
-        ok(f"a write that fails, {bad}, fails the publish", r.status == 500 and "on purpose" not in r.body, r)
+        ok(f"a write that fails, {bad}, fails the publish", r.status == 503 and "on purpose" not in r.body, r)
     r = gus.ask("publish", "never", files=[{"path": "index.html", "text": "FAIL THIS PUT"}, {"path": "a.txt", "text": "a"}], visibility="public")
     ok("also the first one of a project", r.status == 500 and not gus.project("never") and at("gus", "/never/").status == 404, r)
     ok("and nothing changed", at("gus", "/fast/").body == "one" and at("gus", "/fast/f100.txt").body == "n100" and (gus.do("versions", "fast"), one("SELECT updated_at FROM projects WHERE slug = 'fast'")) == before)
