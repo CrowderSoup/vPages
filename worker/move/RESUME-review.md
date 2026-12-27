@@ -1,0 +1,25 @@
+# Review of 2026-12-27: where the fixes stand
+
+Findings are in `vSuite-blood/reviews/2026-12-27.md`.
+
+| | State | Where |
+|---|---|---|
+| M1 | fixed, commit 072c238 | `open` needs `--old-export`, runs `export.py` against the live old database itself, and refuses unless that is read-only and unchanged |
+| M6 | fixed, commit c14a5d3 | `back.py`: changed waitlist rows go back too |
+| M17 | fixed, commit c14a5d3 | `back.py`: all dates and the preview of a project are planned and verified |
+| M11 | runbook b583784, code c14a5d3 | `README.md`, "Going back"; `back.py --apply` refuses while the old role is read-only, before it copies anything |
+| M13 | runbook, commit b583784 | `README.md`, "When a newer export has to replace a load": another empty D1 and bucket. No reset command |
+| M15 | fixed: `restore.py` b583784, `move.py` 072c238 | rows end at a newline only |
+| M3 | runbook, commit b583784 | `README.md`, step 7 |
+| M16 | half fixed, commit eb2436c | `app/tidy.blood`: sessions, waitlist attempts, outbox, OAuth and the day's stats go on while the clean-up of objects refuses |
+
+Proofs: `move/rehearse.py` (the whole way there and back, 36 checks) passes on c14a5d3 and again on eb2436c; with the old `move.py` and `back.py` 6 checks fail, for
+M1 (twice), M6 (twice), M11 and M17. `dev/check_cleanup.py`, `move/check_sequences.py`, `check_guard.py`, `check_load_safety.py` and `check_cf_shapes.py`
+pass on eb2436c; without the fixes the first fails for M16 and the last twice for M15. `dev/check_export.py` (nightly export and restore) passes on eb2436c.
+
+Open:
+
+- `move/check_move.py`, the long check, was adapted to the new `open` but NOT run: there was no time left for a long one. Run it first.
+- M16, the other half: objects of a project with more than 100 files (or over 10% of all) still wait forever, and the timer reports a failure every minute. The limit is a rule in `RULES.md`, so Aaron has to say how somebody confirms such a deletion (the backup has `confirm-missing` for the same thing).
+- M1 can't see a session that was connected before the role became read-only and never ended. The runbook ends them, and has you try to publish.
+- M? mapped email addresses that `back.py` writes to the old server: not looked at.
