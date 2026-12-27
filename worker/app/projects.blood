@@ -189,11 +189,9 @@ pub fn set_visibility(c: Ctx, ref: str, visibility: str, emails: Vec<str>) -> Ob
     let p = owned(c.person, ref)?
     let to = check_visibility(visibility)?
     let list = check_emails(emails, c.person.email)?
-    // Whoever may no longer see it is taken off before anything else, and new people are let in last. So if this stops
-    // halfway, nobody sees more than they should.
-    let _ = Db.run("DELETE FROM grants WHERE project = ? AND email NOT IN (SELECT value FROM json_each(?))", [text(p.id), text(json_texts(list))])?
-    switch_visibility(c, p, to)?
-    let _ = Db.run("INSERT OR IGNORE INTO grants (project, email) SELECT p.id, e.value FROM projects p, json_each(?2) e WHERE p.id = ?1", [text(p.id), text(json_texts(list))])?
+    // One INSERT statement does the project, profile root and allowlist together in its trigger.
+    let done = Db.query("INSERT INTO visibility_changes (project, visibility, emails, changed_at) SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM projects WHERE id = ?1 AND person = ?5) RETURNING id", [text(p.id), text(to), text(json_texts(list)), int(c.now), int(c.person.id)])?
+    if done.len() != 1 { fail Refused { why: "That project was just deleted." } }
     let o = summary(c, p.id)?
     if p.is_root && to == "private" { o.bool("profile_page_cleared", true) }
     o
