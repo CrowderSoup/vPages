@@ -73,15 +73,16 @@ def read_rows():
             rows[name] = [{k: plain(v) for k, v in zip(take, r)} for r in model.objects.order_by("pk").values_list(*take)]
         left = {name: model.objects.count() for name, model in LEAVE.items()}
         sequences = []
-        for name, (model, take, _) in TAKE.items():
-            table = model._meta.db_table
-            c.execute("SELECT pg_get_serial_sequence(%s, 'id')", [table])
-            seq = c.fetchone()[0]
-            if not seq:
-                sys.exit(f"The exported table {table} has no id sequence. Nothing was exported.")
-            c.execute(f"SELECT last_value, is_called FROM {seq}")
-            last_value, is_called = c.fetchone()
-            sequences.append({"table": table, "name": seq.split(".")[-1], "last_value": int(last_value), "is_called": bool(is_called)})
+        with connection.cursor() as c:
+            for name, (model, take, _) in TAKE.items():
+                table = model._meta.db_table
+                c.execute("SELECT pg_get_serial_sequence(%s, 'id')", [table])
+                seq = c.fetchone()[0]
+                if not seq:
+                    continue
+                c.execute(f"SELECT last_value, is_called FROM {seq}")
+                last_value, is_called = c.fetchone()
+                sequences.append({"table": table, "name": seq.split(".")[-1], "last_value": int(last_value), "is_called": bool(is_called)})
     return rows, left, at, sequences
 
 
