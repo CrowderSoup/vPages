@@ -41,8 +41,26 @@ async function openState(env) {
 	}
 }
 
+function nonempty(v) { return typeof v === "string" && v.trim().length > 0; }
+function signingKeyOk(v) {
+	if (!nonempty(v)) return false;
+	try { return atob(v).length >= 32; } catch { return false; }
+}
+function requireSettings(env) {
+	const missing = [];
+	for (const k of ["APP_ORIGIN", "PAGES_DOMAIN", "ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "MAIL_FROM"]) if (!nonempty(env[k])) missing.push(k);
+	if (!signingKeyOk(env.SIGNING_KEY)) missing.push("SIGNING_KEY (32 random bytes in base64)");
+	if (!env.DB) missing.push("DB");
+	if (!env.FILES) missing.push("FILES");
+	const origin = String(env.APP_ORIGIN ?? "");
+	const local = origin.startsWith("http://localhost") || origin.startsWith("http://127.0.0.1");
+	if (!local && !nonempty(env.RESEND_KEY) && String(env.MAIL_KEPT ?? "") !== "1") missing.push("RESEND_KEY");
+	if (missing.length) throw new Error("vPages refuses to start without settings: " + missing.join(", "));
+}
+
 export default {
 	async fetch(request, env, ctx) {
+		requireSettings(env);
 		const state = await openState(env);
 		if (state !== "open") {
 			return new Response(JSON.stringify({ error: { code: "unavailable", message: state === "closed" ? "vPages is closed" : "vPages is not open yet" } }) + "\n", {
@@ -67,6 +85,7 @@ export default {
 		return respond(request, env, ctx, url, home);
 	},
 	async scheduled(event, env, ctx) {
+		requireSettings(env);
 		if ((await openState(env)) !== "open") return;
 		const done = await inside(env, ctx, "tidy");
 		// Letters that couldn't go out right away.
