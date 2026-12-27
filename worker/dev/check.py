@@ -632,7 +632,7 @@ try:
 
     # --- As it is online ---------------------------------------------------------------------------------------------
     # DEV is on, but the address isn't this computer: https cookies, and no doors for developing.
-    stop(); WEB = "https://vpages.test"; start(VPAGES_DEV="1", VPAGES_ENTRY="./dev/as_https.js", VPAGES_ORIGIN=WEB, VPAGES_PAGES_DOMAIN="pages.test", VPAGES_ISSUER=idp.issuer, VPAGES_NO_DOMAIN="1")
+    stop(); WEB = "https://vpages.test"; start(VPAGES_DEV="1", VPAGES_ENTRY="./dev/as_https.js", VPAGES_ORIGIN=WEB, VPAGES_PAGES_DOMAIN="pages.test", VPAGES_ISSUER=idp.issuer, VPAGES_NO_DOMAIN="1", VPAGES_OLD_HOME="temporary")
     web = lambda url, method="GET", body=None, **h: send(method, "/", body, {"check-url": url, "user-agent": CHROME, **{k.replace("_", "-"): v for k, v in h.items()}})
     for path in ["/_dev/in", "/_dev/do"]: ok(f"no {path} with DEV on another address", web(WEB + path, "POST", b'{"handle":"ada"}', origin=WEB, sec_fetch_site="same-origin").status == 404 and web(WEB + path).status == 404)
     r = web(f"{WEB}/login/"); c = r.headers["set-cookie"] or ""; ok("sign-in cookie", c.startswith("__Host-vpages_trip=") and "Secure" in c and "Path=/;" in c and "Domain" not in c, r)
@@ -642,7 +642,10 @@ try:
     ok("not without the prefix", "Sign in" in web(WEB + "/", cookie=c.split(";")[0].replace("__Host-", "")).body)
     r = web("https://ada.pages.test/_auth/accept?token=" + token("handoff", u=who, p=pid2, h="ada", n="/priv2/", lasts=600)); ok("the cookie for private pages is Secure", "; Secure" in (r.headers["set-cookie"] or ""), r)
     ok("plain http goes to https", web("http://ada.pages.test/spot/?a=1").to == "https://ada.pages.test/spot/?a=1" and web("http://vpages.test/logout/", "POST", b"x").status == 403)
-    ok("pages over https", web("https://ada.pages.test/spot/").body == "home" and web("https://pages.test/").status == 404 and web("https://vpages.test.evil.example/").status == 404)
+    ok("pages over https", web("https://ada.pages.test/spot/").body == "home" and web("https://vpages.test.evil.example/").status == 404)
+    for path in ["/", "/projects/a%20b/?x=1&y=%2F", "/mcp", "//evil.example/"]:
+        for scheme in ["https", "http"]:
+            for method in ["GET", "POST"]: r = web(f"{scheme}://pages.test{path}", method, b"x" if method == "POST" else None); ok(f"the old address of the dashboard: {scheme} {method} {path}", r.status == 307 and r.to == WEB + path and not r.headers["set-cookie"], r)
     # And on this computer, but without DEV.
     stop(); open(f"{STATE}/.env", "w").write(f"SIGNING_KEY={base64.b64encode(KEY).decode()}\nOIDC_CLIENT_SECRET=dev-secret\n")
     start(VPAGES_ORIGIN=ORIGIN, VPAGES_PAGES_DOMAIN=PAGES, VPAGES_ISSUER=idp.issuer)

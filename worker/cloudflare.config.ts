@@ -14,7 +14,7 @@ export default defineConfig({
 		compatibilityDate: "2026-12-01",
 		// Checks put something in front of it, to look like https.
 		entrypoint: process.env.VPAGES_ENTRY || "./worker.js",
-		...(online ? { domains: [new URL(origin).hostname] } : {}),
+		...(online ? { domains: [...new Set([new URL(origin).hostname, ...(process.env.VPAGES_OLD_HOME ? [pages] : [])])] } : {}),
 		workersDev: false,
 		previewUrls: false,
 		// Publishing asks the database several things, one after the other, so it is done next to it.
@@ -28,6 +28,8 @@ export default defineConfig({
 			BROWSER: bindings.browser(),
 			APP_ORIGIN: bindings.text(origin),
 			PAGES_DOMAIN: bindings.text(pages),
+			// "temporary" or "permanent": the bare pages domain sends everyone on to the dashboard.
+			OLD_HOME: bindings.text(process.env.VPAGES_OLD_HOME ?? ""),
 			// The OpenID Connect server people sign in at. Its secret is OIDC_CLIENT_SECRET.
 			ISSUER: bindings.text(process.env.VPAGES_ISSUER || (dev ? "http://localhost:8821" : "https://id.example.com")),
 			OIDC_CLIENT_ID: bindings.text(process.env.VPAGES_CLIENT_ID || "vpages"),

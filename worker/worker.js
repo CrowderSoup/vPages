@@ -32,6 +32,10 @@ function inside(env, ctx, path, { body, headers } = {}) {
 export default {
 	async fetch(request, env, ctx) {
 		const url = new URL(request.url);
+		// The dashboard used to be at the bare domain of people's pages. 307 and 308 keep the method and the body.
+		if (env.OLD_HOME && url.host === env.PAGES_DOMAIN && url.origin !== env.APP_ORIGIN) {
+			return new Response(null, { status: env.OLD_HOME === "permanent" ? 308 : 307, headers: { location: env.APP_ORIGIN + url.pathname + url.search, "cache-control": "no-store" } });
+		}
 		if (env.APP_ORIGIN.startsWith("https:") && url.protocol === "http:") {
 			// Nothing but a look is taken over plain http.
 			if (request.method !== "GET" && request.method !== "HEAD") return plain(403, "Use https.\n");

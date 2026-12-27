@@ -56,6 +56,7 @@ Before: rehearse all of it with another database, bucket and address. Have the m
 4. `verify --remote`, without `--old` and `--new`: rows, files, storage, counters. Go on only if it ends with "Everything is the same."
 5. Deploy the Worker with this database and bucket, and move the names to it.
 6. `verify --only-pages --old https://vpages.site --old-at <IP of the old server> --new https://vpages.site`: every address, at both. Before anyone publishes, or what they changed shows up as a difference.
+   When the dashboard moves to a name of its own (`VPAGES_ORIGIN=https://pages.crowder.cloud`), set `VPAGES_OLD_HOME=temporary`, look at `https://vpages.site/projects/`, and make it `permanent` only once the old server is gone.
 7. Sign in, publish something, look at a private page and at the stats.
 
 To go back: point the names at the old server again, then `ALTER ROLE ... IN DATABASE ... RESET default_transaction_read_only;` (in a session that began with `SET default_transaction_read_only = off;`) and end the connections as above. What was published on the new one in the meantime isn't on the old one. Leave the old one as it is, read-only, until nobody wants to go back.
