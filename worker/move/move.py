@@ -421,6 +421,8 @@ def load(a):
     have, known = to.objects(), {o["key"]: o for o in plan["objects"]}
     strange = [k for k in have if k not in known]
     if strange: refuse(a, "The bucket has something else in it than this move.", strange)
+    changed = [f"{o['key']}: the bucket already has {have[o['key']][0]} bytes with MD5 {have[o['key']][1]}, and this move needs {o['size']} with {o['md5']}; refusing to overwrite it" for o in plan["objects"] if o["key"] in have and have[o["key"]] != (o["size"], o["md5"])]
+    if changed: refuse(a, "The bucket has different bytes at a key this move names.", changed)
     print(f"looked at what is there: {sum(map(len, rows.values()))} rows, {len(have)} objects ({time.time() - began:.1f} s)", flush=True)
 
     keys = {t: {tuple(r[plan["tables"][t]["columns"].index(k)] for k in plan["tables"][t]["key"]) for r in rows[t]} for t in TABLES}
@@ -437,7 +439,7 @@ def load(a):
         return n
     first = [b for b in plan["batches"] if b["parts"][0][0] == "objects"]
     began, n = time.time(), run(first)
-    missing = [o for o in plan["objects"] if have.get(o["key"]) != (o["size"], o["md5"])]
+    missing = [o for o in plan["objects"] if o["key"] not in have]
     done = 0
     for _ in together(lambda o: to.put(o["key"], os.path.abspath(f"{a.plan}/bytes/{o['sha256']}")), missing, a.at_once):
         done += 1
