@@ -5,6 +5,18 @@ HERE = os.path.dirname(os.path.abspath(__file__)); WORKER = os.path.dirname(HERE
 sys.path.insert(0, f"{WORKER}/dev")
 import local
 
+SEQUENCES = [
+  {"table": "users_user", "name": "users_user_id_seq", "last_value": 2, "is_called": False},
+  {"table": "pages_projectalias", "name": "pages_projectalias_id_seq", "last_value": 2, "is_called": False},
+  {"table": "pages_projectfile", "name": "pages_projectfile_id_seq", "last_value": 2, "is_called": False},
+  {"table": "pages_projectgrant", "name": "pages_projectgrant_id_seq", "last_value": 2, "is_called": False},
+  {"table": "waitlist_waitlistentry", "name": "waitlist_waitlistentry_id_seq", "last_value": 2, "is_called": False},
+  {"table": "stats_hit", "name": "stats_hit_id_seq", "last_value": 2, "is_called": False},
+  {"table": "stats_daytotal", "name": "stats_daytotal_id_seq", "last_value": 2, "is_called": False},
+  {"table": "stats_daypage", "name": "stats_daypage_id_seq", "last_value": 2, "is_called": False},
+  {"table": "stats_dayreferrer", "name": "stats_dayreferrer_id_seq", "last_value": 2, "is_called": False}
+]
+
 failed = []
 def ok(name, good, more=""):
     if good: print("PASS " + name)
@@ -21,9 +33,10 @@ def make_export(folder, key="pages/11111111-1111-4111-8111-111111111111/key1"):
         "grants": [], "waitlist": [], "day_totals": [], "day_pages": [], "day_referrers": [], "hits": [],
     }
     for name, value in rows.items(): json.dump(value, open(f"{folder}/{name}.json", "w"))
+    json.dump(SEQUENCES, open(f"{folder}/sequences.json", "w"))
     json.dump({"format": 1, "at": "2026-12-26T00:00:00+00:00", "public_url": local.ORIGIN, "admins": [],
                "counts": {k: len(v) for k, v in rows.items()}, "left_out": {}, "missing": [],
-               "objects": {key: {"sha256": sha, "size": len(data)}}}, open(f"{folder}/export.json", "w"))
+               "objects": {key: {"sha256": sha, "size": len(data)}}, "sequences": 9}, open(f"{folder}/export.json", "w"))
     return data
 
 def run(args):

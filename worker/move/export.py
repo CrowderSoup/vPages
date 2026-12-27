@@ -72,7 +72,17 @@ def read_rows():
             take = take.split()
             rows[name] = [{k: plain(v) for k, v in zip(take, r)} for r in model.objects.order_by("pk").values_list(*take)]
         left = {name: model.objects.count() for name, model in LEAVE.items()}
-    return rows, left, at
+        sequences = []
+        for name, (model, take, _) in TAKE.items():
+            table = model._meta.db_table
+            c.execute("SELECT pg_get_serial_sequence(%s, 'id')", [table])
+            seq = c.fetchone()[0]
+            if not seq:
+                sys.exit(f"The exported table {table} has no id sequence. Nothing was exported.")
+            c.execute(f"SELECT last_value, is_called FROM {seq}")
+            last_value, is_called = c.fetchone()
+            sequences.append({"table": table, "name": seq.split(".")[-1], "last_value": int(last_value), "is_called": bool(is_called)})
+    return rows, left, at, sequences
 
 
 def fetch(key):
@@ -87,7 +97,7 @@ def main():
         new = {f.attname for f in model._meta.concrete_fields} - set(take.split()) - set(leave.split())
         if new: sys.exit(f"{model.__name__} has columns this doesn't know: {', '.join(sorted(new))}. Nothing was exported.")
     began = time.time()
-    rows, left, at = read_rows()
+    rows, left, at, sequences = read_rows()
     connection.close()
     say(f"rows: {', '.join(f'{len(v)} {k}' for k, v in rows.items())} ({time.time() - began:.1f} s)")
 
@@ -110,9 +120,10 @@ def main():
                     if sha in written: continue
                     add(f"bytes/{sha}", data); written.add(sha); size += len(data)
         for name, list_ in rows.items(): add(f"{name}.json", json.dumps(list_, ensure_ascii=False, indent=0).encode())
+        add("sequences.json", json.dumps(sequences, ensure_ascii=False, indent=1).encode())
         # Last, so that a tar without it is one that was cut off.
         add("export.json", json.dumps({"format": 1, "at": at.isoformat(), "public_url": settings.PUBLIC_URL, "admins": sorted(settings.ADMIN_HANDLES),
-            "counts": {k: len(v) for k, v in rows.items()}, "left_out": left, "objects": objects, "missing": missing}, ensure_ascii=False, indent=1).encode())
+            "counts": {k: len(v) for k, v in rows.items()}, "left_out": left, "objects": objects, "missing": missing, "sequences": len(sequences)}, ensure_ascii=False, indent=1).encode())
     out.close()
     say(f"files: {len(objects)} read, {len(written)} different ones, {size} bytes ({time.time() - began:.1f} s in all)")
     say(f"left out: {', '.join(f'{v} {k}' for k, v in left.items())}; and all sessions, passwords and connected apps")

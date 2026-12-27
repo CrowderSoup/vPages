@@ -20,7 +20,11 @@ MOVED = "Moved from the old vPages"
 MOST_SQL = 90_000
 ROWS_AT_ONCE = 4000
 # In the order that references allow. Objects come first: a row is there before its bytes, and both before a page needs them.
-TABLES = ["objects", "people", "versions", "version_files", "projects", "aliases", "grants", "hits", "day_totals", "day_pages", "day_referrers", "waitlist"]
+TABLES = ["objects", "people", "versions", "version_files", "projects", "aliases", "grants", "hits", "day_totals", "day_pages", "day_referrers", "waitlist", "source_sequences"]
+# Every moved old table has a Postgres id sequence; these three back ids that still exist in the new schema.
+SEQUENCE_TABLES = {"users_user": "people", "waitlist_waitlistentry": "waitlist", "stats_hit": "hits"}
+OLD_SEQUENCE_TABLES = ["users_user", "pages_projectalias", "pages_projectfile", "pages_projectgrant", "waitlist_waitlistentry", "stats_hit", "stats_daytotal", "stats_daypage", "stats_dayreferrer"]
+def seq_target(seq): return int(seq["last_value"]) - (0 if seq["is_called"] else 1)
 
 
 def stop(text, code=2): print(text, file=sys.stderr); sys.exit(code)
@@ -61,6 +65,11 @@ class Export:
         for name, n in self.about["counts"].items():
             if len(self.rows[name]) != n: stop(f"{name}.json has {len(self.rows[name])} rows and should have {n}.")
         self.objects, self.lost = self.about["objects"], {m["key"]: m for m in self.about["missing"]}
+        seq_path = f"{folder}/sequences.json"
+        if not os.path.exists(seq_path): stop("The export has no sequences.json; refusing without the old database's sequences.")
+        self.sequences = read(seq_path)
+        if not isinstance(self.sequences, list) or self.about.get("sequences") != len(self.sequences):
+            stop("The export's sequence list is missing or doesn't match its count.")
 
 
 # --- build -------------------------------------------------------------------------------------------------------------
@@ -101,6 +110,26 @@ def build(a):
     own_folder(a.plan, "the plan"); os.mkdir(f"{a.plan}/sql")
     r, handle = e.rows, {p["id"]: p["handle"] for p in e.rows["people"]}
     where = {p["id"]: f"{handle[p['owner_id']]}/{p['slug']}" for p in r["projects"]}
+    seqs = e.sequences
+    seen_seq = {}
+    for q in seqs:
+        if not isinstance(q, dict) or set(q) != {"table", "name", "last_value", "is_called"} or not isinstance(q["table"], str) or not isinstance(q["name"], str) or not isinstance(q["last_value"], int) or isinstance(q["last_value"], bool) or q["last_value"] < 1 or not isinstance(q["is_called"], bool):
+            stop("The export's sequence list has a malformed entry.", 1)
+        if q["table"] in seen_seq: stop(f"The export has more than one sequence for {q['table']}.", 1)
+        seen_seq[q["table"]] = q
+    missing_seq = [t for t in OLD_SEQUENCE_TABLES if t not in seen_seq]
+    extra_seq = [t for t in seen_seq if t not in OLD_SEQUENCE_TABLES]
+    if missing_seq: stop("The export is missing the sequence for: " + ", ".join(missing_seq), 1)
+    if extra_seq: stop("The export has unknown sequences for: " + ", ".join(extra_seq), 1)
+    row_top = {
+        "users_user": max((x["id"] for x in r["people"]), default=0),
+        "waitlist_waitlistentry": max((x["id"] for x in r["waitlist"]), default=0),
+        "stats_hit": max((x["id"] for x in r["hits"]), default=0),
+    }
+    for old_table, new_table in SEQUENCE_TABLES.items():
+        target = seq_target(seen_seq[old_table])
+        if target < 0 or target < row_top[old_table]:
+            stop(f"The sequence for {old_table} ({new_table}) is lower than the highest id {row_top[old_table]}; refusing.", 1)
 
     # Files that are lost, or aren't what the database says. Neither is decided here.
     lost, altered = [], []
@@ -162,6 +191,7 @@ def build(a):
     # The same SHA-256 of the link that was sent, which is written in hex there and in base64 here.
     for w in r["waitlist"]: add("waitlist", id=w["id"], email=address(w["email"]), username=w["preferred_username"], provider=w["provider"], hash=base64.urlsafe_b64encode(bytes.fromhex(w["token_hash"])).rstrip(b"=").decode(), made_at=secs(w["created_at"]),
         confirmed_at=secs(w["confirmed_at"]), confirm_by=secs(w["confirm_expires_at"]), invited_at=secs(w["invited_at"]))
+    for q in seqs: add("source_sequences", name=q["name"], table_name=q["table"], last_value=q["last_value"], is_called=1 if q["is_called"] else 0)
 
     keys = {t: [c[1] for c in sorted(db.execute(f"PRAGMA table_info({t})"), key=lambda c: c[5]) if c[5]] for t in TABLES}
     batches, text, parts = [], "", []
@@ -206,7 +236,7 @@ def build(a):
         with open(to, "rb") as f: data = f.read()
         if hashlib.sha256(data).hexdigest() != o["sha256"]: stop(f"bytes/{o['sha256']} was changed since the export.")
         objects.append({"key": key, **o, "md5": hashlib.md5(data).hexdigest()})
-    write(f"{a.plan}/plan.json", {"format": 1, "export_at": e.about["at"], "tables": done, "batches": batches, "objects": objects, "stored": stored(done), "lost": lost, "altered": altered})
+    write(f"{a.plan}/plan.json", {"format": 1, "export_at": e.about["at"], "tables": done, "batches": batches, "objects": objects, "stored": stored(done), "lost": lost, "altered": altered, "sequences": seqs})
 
     print("rows: " + ", ".join(f"{len(done[t]['rows'])} {t}" for t in TABLES))
     print(f"{len(batches)} pieces of SQL, {len(objects)} objects of {sum(o['size'] for o in objects)} bytes ({time.time() - began:.1f} s)")
@@ -454,6 +484,31 @@ def close_app(a):
     print(f"Closed vPages at {now}; the Worker answers 503 again and its jobs do nothing.")
 
 
+def apply_sequences(a, to, plan):
+    seqs = plan.get("sequences")
+    if not isinstance(seqs, list) or not seqs:
+        stop("The plan has no old sequences; build it again from an export that has them.", 1)
+    by = {q["table"]: q for q in seqs if isinstance(q, dict) and "table" in q}
+    for old_table, new_table in SEQUENCE_TABLES.items():
+        q = by.get(old_table)
+        if q is None: stop(f"The plan is missing the sequence for {old_table} ({new_table}).", 1)
+        target = seq_target(q)
+        top = to.sql(f"SELECT COALESCE(MAX(id), 0) FROM {new_table}")[0][0]
+        if target < top:
+            stop(f"The sequence for {old_table} ({new_table}) is lower than the highest id {top}; refusing.", 1)
+        got = to.sql(f"SELECT seq FROM sqlite_sequence WHERE name = {literal(new_table)}")
+        if target == 0:
+            if got and got[0][0] != 0: to.sql(f"UPDATE sqlite_sequence SET seq = 0 WHERE name = {literal(new_table)}")
+            continue
+        if got:
+            if got[0][0] != target: to.sql(f"UPDATE sqlite_sequence SET seq = {target} WHERE name = {literal(new_table)}")
+        else:
+            to.sql(f"INSERT INTO sqlite_sequence (name, seq) VALUES ({literal(new_table)}, {target})")
+        got = to.sql(f"SELECT seq FROM sqlite_sequence WHERE name = {literal(new_table)}")
+        if not got or got[0][0] != target:
+            stop(f"Could not set the {new_table} sequence to {target}.", 2)
+
+
 def load(a):
     plan, to, began = plan_of(a.plan), Target(a), time.time()
     refuse_if_opened(to, "load")
@@ -490,6 +545,7 @@ def load(a):
     print(f"files: {len(missing)} sent, {len(known) - len(missing)} were there ({time.time() - began:.1f} s)", flush=True)
     began = time.time(); n += run([b for b in plan["batches"] if b not in first])
     print(f"rows: {n} of {len(plan['batches'])} pieces of SQL were needed ({time.time() - began:.1f} s)")
+    apply_sequences(a, to, plan)
     print("Loaded. Now verify it.")
 
 
@@ -645,6 +701,9 @@ def verify(a):
     if bool(a.old) != bool(a.new) or (a.only_pages and not a.old): stop("Comparing pages needs --old and --new.")
     found, words = [], []
     def said(ok, text): words.append(f"{'ok  ' if ok else 'DIFF'} {text}")
+    if plan.get("sequences") != e.sequences:
+        found.append(("sequence", "", "the plan's sequences differ from the export's"))
+        said(False, "sequences: the plan differs from the export")
     if not a.only_pages:
         to = Target(a); refuse_if_opened(to, "verify"); rows, wrong = read_target(to, plan)
         found += [("tables", "", w) for w in wrong]
@@ -655,8 +714,28 @@ def verify(a):
             for t in TABLES:
                 n = sum(x[0] == t for x in d); said(not n, f"{t}: {len(rows[t])} of {len(plan['tables'][t]['rows'])} rows{f', {n} differences' if n else ', every field the same'}")
             high = dict(map(tuple, to.sql("SELECT name, seq FROM sqlite_sequence")))
-            for t in ("people", "versions"):
-                top = max([r[plan["tables"][t]["columns"].index("id")] for r in rows[t]], default=0); ok = high.get(t, 0) >= top
+            by_seq = {q["table"]: q for q in plan.get("sequences", []) if isinstance(q, dict) and "table" in q}
+            for old_table, new_table in SEQUENCE_TABLES.items():
+                q = by_seq.get(old_table)
+                if q is None:
+                    found.append(("counter", old_table, "sequence is missing from the plan"))
+                    said(False, f"{new_table}: sequence {old_table} is missing")
+                    continue
+                target = seq_target(q)
+                top = max([r[plan["tables"][new_table]["columns"].index("id")] for r in rows[new_table]], default=0)
+                got_seq = high.get(new_table)
+                if got_seq is None and target == 0: got_seq = 0
+                if target < top:
+                    found.append(("counter", new_table, f"sequence {target} is lower than the highest id, {top}"))
+                    said(False, f"{new_table}: sequence {target} is below the highest id {top}")
+                elif got_seq is None or got_seq != target:
+                    found.append(("counter", new_table, f"{got_seq} is {got_seq!r}, expected {target} from {old_table}"))
+                    said(False, f"{new_table}: sequence is {got_seq!r}, expected {target} from {old_table}")
+                else:
+                    said(True, f"{new_table}: next id continues from {old_table} ({target})")
+            for t in ("versions",):
+                top = max([r[plan["tables"][t]["columns"].index("id")] for r in rows[t]], default=0)
+                ok = high.get(t, 0) >= top
                 if not ok: found.append(("counter", t, f"{high.get(t, 0)} is below the highest id, {top}"))
                 said(ok, f"{t}: the next id is above the highest")
             print(f"  rows compared ({time.time() - began:.1f} s)", flush=True); began = time.time()
