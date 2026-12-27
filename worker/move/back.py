@@ -52,6 +52,27 @@ def dt(sec):
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
+def when(t):
+    return int(t.timestamp()) if t else 0
+
+# What is compared of a project and of someone on the waitlist, the same way to plan and to verify. The new side has whole seconds.
+def old_project(p):
+    return {"owner_id": p.owner_id, "slug": p.slug, "title": p.title, "visibility": p.visibility, "preview_key": p.preview_key or "",
+            "preview_content_type": p.preview_content_type or "", "created_at": when(p.created_at), "updated_at": when(p.updated_at),
+            "preview_updated_at": when(p.preview_updated_at), "preview_due_at": when(p.preview_due_at)}
+
+def new_project(p):
+    return {"owner_id": p["person"], "slug": p["slug"], "title": p["title"], "visibility": p["visibility"], "preview_key": p["preview_key"] or "",
+            "preview_content_type": p["preview_type"] or "", "created_at": p["made_at"], "updated_at": p["updated_at"],
+            "preview_updated_at": p["preview_at"] or 0, "preview_due_at": p["preview_due_at"] or 0}
+
+def old_waiting(w):
+    return (w.email, w.preferred_username, w.provider, w.token_hash, when(w.created_at), when(w.confirmed_at), when(w.confirm_expires_at), when(w.invited_at))
+
+def new_waiting(w):
+    raw = base64.urlsafe_b64decode(w["hash"] + "=" * (-len(w["hash"]) % 4)).hex() if w["hash"] else ""
+    return (w["email"], w["username"], w["provider"], raw, w["made_at"], w["confirmed_at"], w["confirm_by"], w["invited_at"])
+
 def read_new(a):
     to = move.Target(a)
     g = move.guard_of(to)
@@ -159,9 +180,7 @@ def plan(a):
             del_projects.append(old_by_slug)  # old row at this address belongs to a project deleted since
         if old is None: add_projects.append(p)
         else:
-            if any([old.owner_id != p["person"], old.slug != p["slug"], old.title != p["title"], old.visibility != p["visibility"],
-                    (old.preview_key or "") != (p["preview_key"] or ""), (old.preview_content_type or "") != (p["preview_type"] or "")]):
-                upd_projects.append((old, p))
+            if old_project(old) != new_project(p): upd_projects.append((old, p))
     for pid, old in old_projects.items():
         if pid not in projects and old not in del_projects: del_projects.append(old)
     add_files, upd_files, del_files = [], [], []
@@ -190,7 +209,7 @@ def plan(a):
     for key, old in old_grants.items():
         if key not in want_grants: del_grants.append(old)
     # Waitlist and stats rows are new/changed only; old rows not in the new state are mirrored too.
-    wait_add = [w for w in rows["waitlist"] if w["id"] not in old_waitlist]
+    wait_add = [w for w in rows["waitlist"] if w["id"] not in old_waitlist or old_waiting(old_waitlist[w["id"]]) != new_waiting(w)]
     wait_del = [w.id for w in old_waitlist.values() if w.id not in {x["id"] for x in rows["waitlist"]}]
     hits_add = [h for h in rows["hits"] if h["id"] not in old_hits]
     hits_del = [h.id for h in old_hits.values() if h.id not in {x["id"] for x in rows["hits"]}]
@@ -330,8 +349,9 @@ def verify(p):
     for p in rows["projects"]:
         old = old_projects.get(p["id"])
         if old is None: continue
-        for k, v in [("owner_id", p["person"]), ("slug", p["slug"]), ("title", p["title"]), ("visibility", p["visibility"])]:
-            if getattr(old, k) != v: problems.append(f"project {p['id']} {k} is {getattr(old, k)!r}, expected {v!r}")
+        got = old_project(old)
+        for k, v in new_project(p).items():
+            if got[k] != v: problems.append(f"project {p['id']} {k} is {got[k]!r}, expected {v!r}")
     for p in rows["people"]:
         old = User.objects.filter(pk=p["id"]).first()
         if old is None: problems.append(f"old Postgres missing person {p['id']}"); continue
@@ -365,12 +385,7 @@ def verify(p):
     for w in rows["waitlist"]:
         ow = old_wait.get(w["id"])
         if ow is None: continue
-        raw = base64.urlsafe_b64decode(w["hash"] + "=" * (-len(w["hash"]) % 4)).hex() if w["hash"] else ""
-        got = (ow.email, ow.preferred_username, ow.provider, ow.token_hash, int(ow.created_at.timestamp()) if ow.created_at else 0,
-               int(ow.confirmed_at.timestamp()) if ow.confirmed_at else 0, int(ow.confirm_expires_at.timestamp()) if ow.confirm_expires_at else 0,
-               int(ow.invited_at.timestamp()) if ow.invited_at else 0)
-        want = (w["email"], w["username"], w["provider"], raw, w["made_at"], w["confirmed_at"], w["confirm_by"], w["invited_at"])
-        if got != want: problems.append(f"old Postgres waitlist row {ow.id} differs from new")
+        if old_waiting(ow) != new_waiting(w): problems.append(f"old Postgres waitlist row {ow.id} differs from new")
     old_hits = sorted((h.id, h.owner_id, str(h.project_id), h.day.isoformat(), h.path, h.visitor, h.referrer) for h in Hit.objects.all())
     want_hits = sorted((h["id"], h["person"], h["project"], h["day"], h["path"], h["visitor"], h["referrer"]) for h in rows["hits"])
     if old_hits != want_hits: problems.append("old Postgres hits differ from new")
@@ -398,6 +413,11 @@ def main():
     ap.add_argument("--d1"); ap.add_argument("--bucket"); ap.add_argument("--state", default=f"{WORKER}/.cloudflare/state")
     g = ap.add_mutually_exclusive_group(); g.add_argument("--apply", action="store_true"); g.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(); os.umask(0o077)
+    if a.apply:
+        # The move left the old database read-only. Say so before anything is copied.
+        with connection.cursor() as c:
+            c.execute("SELECT current_setting('default_transaction_read_only')")
+            if c.fetchone()[0] != "off": stop("the old database is still read-only; stop the old app and reset its role first (README.md). Nothing was changed", 1)
     p = plan(a)
     summary = (f"copy {len(p['copies'])} objects; people +{len(p['add_people'])} ~{len(p['upd_people'])}; "
                f"projects +{len(p['add_projects'])} ~{len(p['upd_projects'])} -{len(p['del_projects'])}; "
