@@ -33,7 +33,9 @@ def main():
 
         # 1. More than 100 due objects: stop and report, delete nothing.
         for i in range(101): due(f"pages/bulk-{i}")
+        sql("INSERT INTO waitlist_attempts (ip, at) VALUES ('192.0.2.1', 1)")
         r = tick()
+        ok("M16 what isn't about objects is still cleared away then", one("SELECT COUNT(*) FROM waitlist_attempts WHERE at = 1") == 0)
         ok("more than 100 due objects stops the clean-up with failure and deletes nothing",
            r.status != 200 and all(sql("SELECT 1 FROM objects WHERE key = ?", k) for k in [key] + [f"pages/bulk-{i}" for i in range(101)])
            and not gone_rows() and key in bucket(), (r.status, len(sql("SELECT 1 FROM objects")), len(gone_rows()), key in bucket()))

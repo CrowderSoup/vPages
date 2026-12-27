@@ -17,17 +17,19 @@ pub fn tidy(c: Ctx) -> artery.Response needs { Db, Files } fails { artery.Bindin
     if g.len() != 1 || g[0].text("opened_at").len() == 0 || g[0].text("closed_at").len() > 0 {
         return artery.Response.text(200, "0")
     }
-    // Object clean-up first: if it refuses or fails, nothing older is deleted either.
-    let gone = sweep(c)?
-    let _ = Db.run("DELETE FROM versions WHERE number = 0 AND made_at < ?", [int(c.now - LEFT_AFTER)])?
-    let _ = Db.run("DELETE FROM versions WHERE dropped_at > 0 AND dropped_at < ? AND kept = 0 AND id NOT IN (SELECT current FROM projects)", [int(c.now - LEFT_AFTER)])?
-    // Used ones stay a while so that sending to one again is refused, and not taken for a mistake in the address.
-    let _ = Db.run("DELETE FROM uploads WHERE expires_at < ?", [int(c.now)])?
+    // What has nothing to do with objects comes first, so that it goes on when the clean-up of objects refuses, as it does
+    // for as long as a large deleted project waits for someone to look.
     let _ = Db.run("DELETE FROM sessions WHERE expires_at < ?", [int(c.now)])?
     let _ = Db.run("DELETE FROM waitlist_attempts WHERE at < ?", [int(c.now - 86400)])?
     let _ = Db.run("DELETE FROM outbox WHERE made_at < ?", [int(c.now - 172800)])?
     tidy_oauth(c)?
     fold_days(c)?
+    // Then objects: if that refuses or fails, no version or upload that names one is deleted either.
+    let gone = sweep(c)?
+    let _ = Db.run("DELETE FROM versions WHERE number = 0 AND made_at < ?", [int(c.now - LEFT_AFTER)])?
+    let _ = Db.run("DELETE FROM versions WHERE dropped_at > 0 AND dropped_at < ? AND kept = 0 AND id NOT IN (SELECT current FROM projects)", [int(c.now - LEFT_AFTER)])?
+    // Used ones stay a while so that sending to one again is refused, and not taken for a mistake in the address.
+    let _ = Db.run("DELETE FROM uploads WHERE expires_at < ?", [int(c.now)])?
     artery.Response.text(200, "$gone")
 }
 
