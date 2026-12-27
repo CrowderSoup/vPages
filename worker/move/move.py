@@ -235,6 +235,17 @@ def stored(tables):
 
 # --- the place it goes to ----------------------------------------------------------------------------------------------
 
+def parse_cf_json(raw, what):
+    if not isinstance(raw, (bytes, bytearray)):
+        raise Failed(f"{what}: output is not bytes")
+    if not raw.strip():
+        raise Failed(f"{what}: no output (refusing to treat it as no rows)")
+    try: text = raw.decode("utf-8")
+    except UnicodeDecodeError as e: raise Failed(f"{what}: output is not UTF-8: {e}")
+    try: return json.loads(text)
+    except Exception as e: raise Failed(f"{what}: output is not one JSON document: {e}")
+
+
 class Failed(Exception): pass
 
 
@@ -270,8 +281,18 @@ class Target:
 
     def sql(self, text):
         out, _ = self.cf("d1", "raw", self.d1, "--sql", text)
-        got = json.loads(out)
-        if not all(x.get("success") for x in got): raise Failed("d1: a statement didn't succeed")
+        got = parse_cf_json(out, "cf d1 raw")
+        if not isinstance(got, list) or not got:
+            raise Failed("cf d1 raw: expected a non-empty array of result objects")
+        for item in got:
+            if not isinstance(item, dict) or item.get("success") is not True:
+                raise Failed("cf d1 raw: a statement did not answer with success true")
+            res = item.get("results")
+            if not isinstance(res, dict) or not isinstance(res.get("rows"), list):
+                raise Failed("cf d1 raw: result has no rows array")
+            for row in res["rows"]:
+                if not isinstance(row, list):
+                    raise Failed("cf d1 raw: a row is not an array")
         # Of several statements the local one only gives the last one's rows, so nothing here asks for more than that.
         return got[-1]["results"]["rows"]
 
@@ -291,12 +312,34 @@ class Target:
         out, cursor = {}, None
         while True:
             body, note = self.cf("r2", "objects", "list", "--bucket-name", self.bucket, "--per-page", "1000", *(["--cursor", cursor] if cursor else []))
-            text = body.decode()
-            for o in json.loads(text[text.index("["):] if not text.startswith("[") else text): out[o["key"]] = (o["size"], o["etag"].strip('"'))
-            more = re.search(r'"cursor":\s*"([^"]+)"', note.decode() + text.split("\n[")[0])
-            if not more: return out
-            if more[1] == cursor: raise Failed("r2: the list doesn't end")
-            cursor = more[1]
+            page = parse_cf_json(body, "cf r2 objects list")
+            if not isinstance(page, list):
+                raise Failed("cf r2 objects list: output is not a JSON array")
+            for o in page:
+                if not isinstance(o, dict):
+                    raise Failed("cf r2 objects list: an object entry is not an object")
+                key, size, etag = o.get("key"), o.get("size"), o.get("etag")
+                if not isinstance(key, str) or not key or not isinstance(size, int) or isinstance(size, bool) or size < 0 or not isinstance(etag, str):
+                    raise Failed("cf r2 objects list: an object entry is missing key, size or etag")
+                out[key] = (size, etag.strip('"'))
+            note_text = note.decode("utf-8", "replace") if isinstance(note, (bytes, bytearray)) else str(note)
+            lines = [line.strip() for line in note_text.splitlines() if line.strip().startswith("result_info:")]
+            if len(lines) != 1:
+                raise Failed("cf r2 objects list: result_info is missing or repeated")
+            try: info = json.loads(lines[0][len("result_info:"):].strip())
+            except Exception as e: raise Failed(f"cf r2 objects list: result_info is not JSON: {e}")
+            if not isinstance(info, dict): raise Failed("cf r2 objects list: result_info is not an object")
+            trunc = info.get("is_truncated")
+            if isinstance(trunc, bool): truncated = trunc
+            elif isinstance(trunc, str) and trunc.lower() in ("true", "false"): truncated = trunc.lower() == "true"
+            else: raise Failed("cf r2 objects list: result_info has no true/false is_truncated")
+            if not truncated: return out
+            nxt = info.get("cursor") or info.get("next_cursor")
+            if not isinstance(nxt, str) or not nxt:
+                raise Failed("cf r2 objects list: truncated result has no cursor")
+            if nxt == cursor:
+                raise Failed("cf r2 objects list: a repeated cursor does not make progress")
+            cursor = nxt
 
     # `cf` takes no empty file, but it does take no text.
     def put(self, key, path): self.cf("r2", "objects", "put", key, "--bucket-name", self.bucket, *(["--file", path] if os.path.getsize(path) else ["--body", ""]), "--content-type", "application/octet-stream")

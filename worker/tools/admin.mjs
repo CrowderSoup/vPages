@@ -22,10 +22,18 @@ async function ask(sql) {
 		try { return db.prepare(sql).all(); } finally { db.close(); }
 	}
 	const r = spawnSync("npx", ["--no-install", "cf", "d1", "query", id, "--sql", sql], { encoding: "utf8" });
+	if (r.error) die("cf d1 query failed: " + r.error.message);
 	if (r.status !== 0) die(r.stderr || r.stdout);
-	const out = JSON.parse(r.stdout.slice(r.stdout.search(/[[{]/)));
-	const first = Array.isArray(out) ? out[0] : (out.result?.[0] ?? out);
-	return first?.results ?? [];
+	if (typeof r.stdout !== "string" || !r.stdout.trim()) die("cf d1 query returned no output (refusing to treat it as no rows)");
+	let out;
+	try { out = JSON.parse(r.stdout); } catch (e) { die("cf d1 query output is not one JSON document: " + (e?.message ?? e)); }
+	if (!Array.isArray(out) || out.length !== 1) die("cf d1 query output has an unexpected shape (expected one result item)");
+	const first = out[0];
+	if (!first || typeof first !== "object" || Array.isArray(first)) die("cf d1 query result item is not an object");
+	if (first.success !== true) die("cf d1 query result was not successful");
+	if (!Array.isArray(first.results)) die("cf d1 query output has no results array");
+	for (const row of first.results) if (!row || typeof row !== "object" || Array.isArray(row)) die("cf d1 query output row is not an object");
+	return first.results;
 }
 
 if (what === "list" && !handle) {
