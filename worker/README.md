@@ -18,6 +18,8 @@ python dev/browser.py OUT  # clicks through the dashboard in Chrome, with pictur
 python dev/check_mcp.py   # MCP and OAuth, on 8830. With the `mcp` package it runs the official client too
 VPAGES_CHECK_PORT=8840 python dev/check.py   # any of the three on another port, and the one after it
 python move/check_move.py  # the move from the Django app, with made-up data. Needs docker and the Django app's Python
+python move/rehearse.py   # one full rehearsal: move, open, publish/delete, close, back and compare
+python dev/check_cleanup.py  # clean-up bounds, errors, rechecks and age (also check_storage/atomic/secrets/export)
 python dev/oidc.py &      # a stand-in for the sign-in server, on 8821
 node dev/chrome.mjs &     # a stand-in for Browser Run, on 8822, with the Chrome that is installed
 npm run dev               # http://localhost:8820, and http://<handle>.localhost:8820
@@ -36,7 +38,7 @@ All come from the environment when it is deployed: see `deploy.env.sample`. Thre
 
 - `RESEND_KEY`: sends email through [Resend](https://resend.com). `VPAGES_MAIL_FROM` has to be at a domain it may send for.
 
-Admins see the waitlist and invite people. No page can make someone an admin: once they have signed in, use `npm run admin -- add <handle>` with `deploy.env` loaded. Inviting only marks someone here. The invitation itself is made at the sign-in server, which `VPAGES_INVITE_URL` leads to.
+Admins see the waitlist and invite people. No page can make someone an admin: once they have signed in, use `npm run admin -- add <handle>` with `deploy.env` loaded. An account without an email, or one whose sign-in has to be linked by hand, can be linked with `npm run admin -- link <handle> <sub>`. Inviting only marks someone here. The invitation itself is made at the sign-in server, which `VPAGES_INVITE_URL` leads to.
 
 In development no email is sent. It stays in the `outbox` table, readable.
 
@@ -51,7 +53,13 @@ Don't let Cloudflare cache people's pages (no Workers Cache, no cache rule): who
 3. One `UPDATE` makes it live, if the version it was based on is still the live one, its uploads are unused, every file is there and there is room for it. Triggers in the migration do what belongs to that within the same statement: number it, use up its uploads, push the sixth version off the list, remember a former address.
 4. If someone else was first, it starts again at 2 on top of theirs, so a patch never loses another's files.
 
-Stopping anywhere before 3 changes nothing for readers. The timer deletes what is left behind after an hour, and bytes 15 minutes after the last thing that used them is gone.
+Stopping anywhere before 3 changes nothing for readers. The timer deletes what is left behind after an hour (never anything younger than a day), and bytes at least a day old after the last thing that used them is gone. Clean-up only touches listed prefixes, stops above 100 objects or 10%, rechecks before deleting, and never touches `exports/`.
+
+## Moving, opening and exports
+
+Before the move is finalized `/` answers 503 with `Retry-After`, and the timer, clean-up and nightly export do nothing. `move/move.py open` runs full verification itself and writes the marker; `close` puts it back to 503 and jobs off before going back with `move/back.py`. `move/check_move.py` and `move/rehearse.py` cover the move, open, new writes, close, way back and live page comparison.
+
+The scheduled export at 03:00 UTC writes `exports/` in the bucket in `common/backup/FORMAT.md`. `move/restore.py` restores it into an empty D1 and the Worker serves the same pages and permissions byte for byte (`dev/check_export.py` checks this with `common/backup/check_export.py`).
 
 ## Apps
 
@@ -80,7 +88,7 @@ Browser Run is billed by the time browsers are open, and needs no setting beside
 - `oauth.blood`: registering, codes and tokens; `oauth_consent.blood`: the question, and connected apps
 - `stats_read.blood`: reading views and visits back
 - `previews.js`: takes the pictures; `previews.blood`: when, and whose they are
-- `signin.blood`, `tokens.blood`, `stats.blood`, `tidy.blood`
+- `signin.blood`, `tokens.blood`, `stats.blood`, `tidy.blood`, `export.blood`
 - `shell.blood`: the frame around a page, its policy, and what was just done; `frame.blood`: its markup
 - `pages.blood`, `project_pages.blood`, `history_pages.blood`, `landing.blood`, `connected.blood`: the pages; `forms.blood`: what their forms do
 - `stats_data.blood`, `stats_pages.blood`, `charts.blood`; `waitlist.blood`, `mail.blood`

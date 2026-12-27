@@ -441,7 +441,11 @@ def guard_of(to):
 
 
 def refuse_if_opened(to, what):
-    g = guard_of(to)
+    try: g = guard_of(to)
+    except Failed as e:
+        # A database without the guard migration is reported by read_target with the other missing tables.
+        if "no such table" in str(e): return
+        raise
     if g is not None and g[0]:
         stop(f"The new vPages has been opened for use at {g[0]}; refusing to {what} again. No force option exists.", 1)
 
@@ -729,7 +733,7 @@ def verify(a):
                     found.append(("counter", new_table, f"sequence {target} is lower than the highest id, {top}"))
                     said(False, f"{new_table}: sequence {target} is below the highest id {top}")
                 elif got_seq is None or got_seq != target:
-                    found.append(("counter", new_table, f"{got_seq} is {got_seq!r}, expected {target} from {old_table}"))
+                    found.append(("counter", new_table, f"sequence is {got_seq!r}, expected {target} from {old_table}"))
                     said(False, f"{new_table}: sequence is {got_seq!r}, expected {target} from {old_table}")
                 else:
                     said(True, f"{new_table}: next id continues from {old_table} ({target})")

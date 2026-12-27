@@ -202,10 +202,11 @@ def timing():
     json.dump({h: {"sub": f"dev:{h}"} for h in ["ann", "bob", "cat", "dan", "eve"]}, open(f"{T}/who.json", "w"))
     b = move("build", f"{T}/export", f"{T}/who.json", f"{T}/plan"); print(b.all); empty()
     l = move("load", f"{T}/plan", *HERE_LOCAL); print(l.all); again = move("load", f"{T}/plan", *HERE_LOCAL); print(again.all)
+    v0 = verify("plan", "export", "who.json"); op = move("open", f"{T}/plan", f"{T}/export", f"{T}/who.json", *HERE_LOCAL)
     local.start(VPAGES_DEV="1")
-    with old_site(): v = verify("plan", "export", "who.json", *SITES)
-    print(v.all)
-    for name, r in [("export", e), ("unpack", u), ("build", b), ("load", l), ("load again", again), ("verify", v)]: ok(name, r.returncode == 0, getattr(r, "all", "")); print(f"{name:<11}{r.took:6.1f} s")
+    with old_site(): v = verify("plan", "export", "who.json", *SITES, "--only-pages")
+    print(v0.all + op.all + v.all)
+    for name, r in [("export", e), ("unpack", u), ("build", b), ("load", l), ("load again", again), ("verify", v0), ("open", op), ("verify pages", v)]: ok(name, r.returncode == 0, getattr(r, "all", "")); print(f"{name:<11}{r.took:6.1f} s")
 
 
 def everything():
@@ -283,32 +284,47 @@ def everything():
     r = move("load", f"{T}/plan", *HERE_LOCAL); print(r.stdout); ok("load goes on", r.returncode == 0, r.all)
     r = move("load", f"{T}/plan", *HERE_LOCAL); ok("loading again does nothing", r.returncode == 0 and "files: 0 sent" in r.stdout and "rows: 0 of" in r.stdout, r.all)
 
-    # --- verify --------------------------------------------------------------------------------------------------------
+    # --- verify, mismatches and load refusals before opening --------------------------------------------
+    r = verify("plan", "export", "who.json"); print(r.stdout); ok("verify", r.returncode == 0, r.all + why())
+    ok("it says nothing personal", "example.com" not in r.stdout and "ann" not in r.stdout.replace("planned", ""), r.stdout)
+    ok("the old one still wasn't written to", dump() == before and store_files() == files)
+    find = lambda path: local.one("SELECT f.key FROM version_files f JOIN versions v ON v.id = f.version JOIN projects p ON p.id = v.project WHERE p.slug = 'front' AND f.path = ?", path)
+    key = find("index.html"); good = open(f"{T}/store/{keys['index.html']}", "rb").read(); one = bytes([good[0] ^ 1]) + good[1:]
+    open(f"{T}/one", "wb").write(one); open(f"{T}/good", "wb").write(good); put = lambda f: move_put(key, f)
+    def notices(name, change, back, say, *more):
+        change(); r = verify("plan", "export", "who.json", *more); text = why(); back()
+        ok(f"notices {name}", r.returncode == 1 and say in text, r.all + text)
+    notices("one byte", lambda: put("one"), lambda: put("good"), key)
+    sql = lambda *x: lambda: local.sql(*x)
+    notices("one row", sql("UPDATE day_totals SET views = views + 1 WHERE person = 2 AND project = '' AND day = (SELECT MIN(day) FROM day_totals)"), sql("UPDATE day_totals SET views = views - 1 WHERE person = 2 AND project = '' AND day = (SELECT MIN(day) FROM day_totals)"), "day_totals")
+    notices("one share that is gone", sql("DELETE FROM grants WHERE email = 'reader7@example.com'"), sql("INSERT INTO grants SELECT id, 'reader7@example.com' FROM projects WHERE slug = 'secret'"), "reader7@example.com")
+    for x in ["INSERT INTO grants SELECT id, 'stranger@example.com' FROM projects WHERE slug = 'secret'", "UPDATE projects SET title = title || ' ' WHERE slug = 'big'", "UPDATE projects SET visibility = 'public' WHERE slug = 'secret'", "UPDATE sqlite_sequence SET seq = 1 WHERE name = 'people'"]: local.sql(x)
+    r = verify("plan", "export", "who.json"); text = why()
+    ok("notices all of several things", r.returncode == 1 and all(x in text for x in ["stranger@example.com", "title is", "visibility is", "people: sequence is", "users_user"]), r.all + text)
+    for x in ["DELETE FROM grants WHERE email = 'stranger@example.com'", "UPDATE projects SET title = 'Two hundred' WHERE slug = 'big'", "UPDATE projects SET visibility = 'private' WHERE slug = 'secret'", "UPDATE sqlite_sequence SET seq = (SELECT last_value + CASE WHEN is_called = 1 THEN 1 ELSE 0 END FROM source_sequences WHERE table_name = 'users_user') WHERE name = 'people'"]: local.sql(x)
+    r = verify("plan", "export", "who.json"); ok("and it is all right again", r.returncode == 0, r.all + why())
+
+    # --- somewhere else's data, before open ------------------------------------------------------------
+    def refused(name, change, back, say):
+        change(); was = local.sql("SELECT * FROM grants ORDER BY project, email"); r = move("load", f"{T}/plan", *HERE_LOCAL); text = open(f"{T}/plan/refused.txt").read()
+        ok(f"load refuses {name}", r.returncode == 1 and say in text and "Nothing was written" in r.stderr and local.sql("SELECT * FROM grants ORDER BY project, email") == was, r.all + text); back()
+    refused("a person of someone else's", sql("INSERT INTO people (id, handle, made_at) VALUES (6, 'stranger', 1)"), sql("DELETE FROM people WHERE id = 6"), "isn't from this move")
+    refused("a row that changed", sql("UPDATE people SET bio = 'new' WHERE handle = 'dan'"), sql("UPDATE people SET bio = '' WHERE handle = 'dan'"), "bio")
+    refused("a table the move leaves empty", sql("INSERT INTO sessions VALUES ('x', 2, 1, 1, 1)"), sql("DELETE FROM sessions"), "sessions")
+    refused("a bucket with something else in it", lambda: move_put("pages/other/thing", "good"), lambda: local.cf("r2", "objects", "delete", "pages/other/thing", "--bucket-name", "vpages-files", "--local", "--force"), "pages/other/thing")
+
+    # --- open explicitly, then compare the live pages and page-level changes ---------------------------
+    op = move("open", f"{T}/plan", f"{T}/export", f"{T}/who.json", *HERE_LOCAL)
+    ok("open runs verification itself and writes the open marker", op.returncode == 0 and "Opened vPages" in op.stdout, op.all)
+    r = move("load", f"{T}/plan", *HERE_LOCAL)
+    ok("load refuses after open", r.returncode != 0 and "opened" in r.stderr, r.all)
     local.start(VPAGES_DEV="1")
     with old_site():
-        r = verify("plan", "export", "who.json", *SITES); print(r.stdout); ok("verify", r.returncode == 0, r.all + why())
-        ok("it says nothing personal", "example.com" not in r.stdout and "ann" not in r.stdout.replace("planned", ""), r.stdout)
-        r = verify("plan", "export", "who.json", *SITES, "--only-pages"); ok("only the pages", r.returncode == 0 and "version_files" not in r.stdout, r.all)
+        r = verify("plan", "export", "who.json", *SITES, "--only-pages"); print(r.stdout); ok("verify pages old against new", r.returncode == 0 and "version_files" not in r.stdout, r.all)
         ok("the old one still wasn't written to", dump() == before and store_files() == files)
-
-        # --- does it notice? ---
-        find = lambda path: local.one("SELECT f.key FROM version_files f JOIN versions v ON v.id = f.version JOIN projects p ON p.id = v.project WHERE p.slug = 'front' AND f.path = ?", path)
-        def notices(name, change, back, say, *more):
-            change(); r = verify("plan", "export", "who.json", *more); text = why(); back()
-            ok(f"notices {name}", r.returncode == 1 and say in text, r.all + text)
-        key = find("index.html"); good = open(f"{T}/store/{keys['index.html']}", "rb").read(); one = bytes([good[0] ^ 1]) + good[1:]
-        open(f"{T}/one", "wb").write(one); open(f"{T}/good", "wb").write(good); put = lambda f: move_put(key, f)
-        notices("one byte", lambda: put("one"), lambda: put("good"), key)
         def only_pages(): return verify("plan", "export", "who.json", *SITES, "--only-pages")
         put("one"); r = only_pages(); ok("one byte shows at the page too", r.returncode == 1 and "ann/front/" in why(), r.all); put("good")
-        sql = lambda *x: lambda: local.sql(*x)
-        notices("one row", sql("UPDATE day_totals SET views = views + 1 WHERE person = 2 AND project = '' AND day = (SELECT MIN(day) FROM day_totals)"), sql("UPDATE day_totals SET views = views - 1 WHERE person = 2 AND project = '' AND day = (SELECT MIN(day) FROM day_totals)"), "day_totals")
-        notices("one share that is gone", sql("DELETE FROM grants WHERE email = 'reader7@example.com'"), sql("INSERT INTO grants SELECT id, 'reader7@example.com' FROM projects WHERE slug = 'secret'"), "reader7@example.com")
-        for x in ["INSERT INTO grants SELECT id, 'stranger@example.com' FROM projects WHERE slug = 'secret'", "UPDATE projects SET title = title || ' ' WHERE slug = 'big'", "UPDATE projects SET visibility = 'public' WHERE slug = 'secret'", "UPDATE sqlite_sequence SET seq = 1 WHERE name = 'people'"]: local.sql(x)
-        r = verify("plan", "export", "who.json", *SITES); text = why()
-        ok("notices all of several things", r.returncode == 1 and all(x in text for x in ["stranger@example.com", "title is", "visibility is", "page ann/secret/", "counter people"]), r.all + text)
-        for x in ["DELETE FROM grants WHERE email = 'stranger@example.com'", "UPDATE projects SET title = 'Two hundred' WHERE slug = 'big'", "UPDATE projects SET visibility = 'private' WHERE slug = 'secret'", "UPDATE sqlite_sequence SET seq = (SELECT MAX(id) FROM people) WHERE name = 'people'"]: local.sql(x)
-        r = verify("plan", "export", "who.json", *SITES); ok("and it is all right again", r.returncode == 0, r.all + why())
+        r = only_pages(); ok("and it is right again", r.returncode == 0, r.all + why())
 
     # --- the old one, read-only ------------------------------------------------------------------------------------------
     def role(*x): return must(run(["docker", "exec", PG, "psql", "-U", "postgres", "-d", "vpages", *(y for z in x for y in ("-c", z))]), "psql")
@@ -327,15 +343,6 @@ def everything():
         r = export(f"{T}/late.tar"); ok("and the export still works", r.returncode == 0, r.stderr)
         role("SET default_transaction_read_only = off", "ALTER ROLE postgres IN DATABASE vpages RESET default_transaction_read_only", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'postgres' AND datname = 'vpages' AND pid <> pg_backend_pid()")
         r = django(try_it).decode(); ok("and it can be taken back", "went through" in r, r)
-
-    # --- somewhere else's data -----------------------------------------------------------------------------------------
-    def refused(name, change, back, say):
-        change(); was = local.sql("SELECT * FROM grants ORDER BY project, email"); r = move("load", f"{T}/plan", *HERE_LOCAL); text = open(f"{T}/plan/refused.txt").read()
-        ok(f"load refuses {name}", r.returncode == 1 and say in text and "Nothing was written" in r.stderr and local.sql("SELECT * FROM grants ORDER BY project, email") == was, r.all + text); back()
-    refused("a person of someone else's", sql("INSERT INTO people (id, handle, made_at) VALUES (99, 'stranger', 1)"), sql("DELETE FROM people WHERE id = 99"), "isn't from this move")
-    refused("a row that changed", sql("UPDATE people SET bio = 'new' WHERE handle = 'dan'"), sql("UPDATE people SET bio = '' WHERE handle = 'dan'"), "bio")
-    refused("a table the move leaves empty", sql("INSERT INTO sessions VALUES ('x', 2, 1, 1, 1)"), sql("DELETE FROM sessions"), "sessions")
-    refused("a bucket with something else in it", lambda: move_put("pages/other/thing", "good"), lambda: local.cf("r2", "objects", "delete", "pages/other/thing", "--bucket-name", "vpages-files", "--local"), "pages/other/thing")
 
     # --- living there ----------------------------------------------------------------------------------------------------
     ann, bob, dan = local.Person("ann", "ann@example.com"), local.Person("bob-the-second", "bob.new@example.com"), local.Person("dan")
