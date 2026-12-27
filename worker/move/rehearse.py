@@ -7,7 +7,7 @@ the new app, goes back with move/back.py without deleting old storage, and compa
 Needs docker and a Python with the Django app's dependencies, run from the repository root:
     ../vPages/.venv/bin/python -B worker/move/rehearse.py
 """
-import base64, concurrent.futures, glob, hashlib, http.client, http.server, json, os, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time, uuid
+import base64, concurrent.futures, glob, hashlib, http.client, http.server, json, os, re, secrets, shlex, shutil, signal, sqlite3, subprocess, sys, tempfile, threading, time, uuid
 from urllib.parse import parse_qs, quote, urlencode, urlsplit, unquote
 
 HERE = os.path.dirname(os.path.abspath(__file__)); WORKER = os.path.dirname(HERE); REPO = os.path.dirname(WORKER)
@@ -122,6 +122,20 @@ class Person:
             host = target_host
         return st, hs, raw
 
+def role(on):
+    """The old site held still for the move, as README.md says, or let go again."""
+    sql = "ALTER ROLE postgres IN DATABASE vpages " + ("SET default_transaction_read_only = on" if on else "RESET default_transaction_read_only")
+    need(run(["docker", "exec", PG_NAME, "psql", "-U", "postgres", "-d", "vpages", "-c", "SET default_transaction_read_only = off", "-c", sql,
+              "-c", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'postgres' AND datname = 'vpages' AND pid <> pg_backend_pid()"]), "psql")
+
+def new_db():
+    """The new side's D1 file. The bucket keeps files of the same kind next to it."""
+    for q in glob.glob(f"{STATE}/.cloudflare/**/*.sqlite", recursive=True):
+        con = sqlite3.connect(q, timeout=20)
+        if con.execute("SELECT 1 FROM sqlite_master WHERE name = 'move_guard'").fetchone(): return con
+        con.close()
+    raise RuntimeError("no D1 file")
+
 def snapshot_store():
     out = {}
     for d, _, names in os.walk(STORE):
@@ -142,6 +156,7 @@ from apps.pages.models import Project, ProjectAlias, ProjectFile, ProjectGrant
 from apps.pages.storage import get_store
 from apps.pages.content import content_type_for
 from apps.stats.models import DayTotal, DayPage, DayReferrer, Hit
+from apps.waitlist.models import WaitlistEntry
 S = get_store(); NOW = datetime.now(timezone.utc); TODAY = NOW.date()
 ann = User.objects.create(username="ann", handle="ann", email="ann@example.com", display_name="Ann", bio="made-up bio")
 bob = User.objects.create(username="bob", handle="bob", email="bob@example.com", display_name="Bob")
@@ -169,6 +184,7 @@ for days, views in [(2, 12), (1, 7)]:
     DayTotal.objects.create(owner=cat, project=None, day=d, views=views, visits=views // 2 + 1)
     DayPage.objects.create(project=stats, day=d, path="/", views=views, visits=views // 2 + 1)
     DayReferrer.objects.create(owner=cat, project=stats, day=d, host="news.example", views=views, visits=views // 2 + 1)
+for i in (1, 2): WaitlistEntry.objects.create(email=f"waiting{i}@example.com", preferred_username=f"waiting{i}", provider="email", token_hash="ab" * 32, confirm_expires_at=NOW + timedelta(days=2))
 Hit.objects.create(owner=cat, project=stats, day=TODAY, path="/", visitor="made-up-visitor", referrer="")
 print("seeded old", User.objects.count(), Project.objects.count(), ProjectFile.objects.count())
 '''
@@ -192,7 +208,24 @@ print("seeded old", User.objects.count(), Project.objects.count(), ProjectFile.o
         ok("migrations in empty new place", rr.returncode == 0, rr.stderr[-500:])
         l = move("load", f"{T}/plan", *HERE_LOCAL); ok("load", l.returncode == 0, l.stdout + l.stderr)
         v = move("verify", f"{T}/plan", f"{T}/export", f"{T}/who.json", *HERE_LOCAL); ok("verify new database, storage and sequences before open", v.returncode == 0 and "Everything is the same." in v.stdout, v.stdout + v.stderr)
-        o = move("open", f"{T}/plan", f"{T}/export", f"{T}/who.json", *HERE_LOCAL); ok("open runs verification and writes the marker", o.returncode == 0 and "Opened vPages" in o.stdout, o.stdout + o.stderr)
+        # What open runs itself: export.py in the old app, here in this checkout.
+        live = shlex.join(["env", "-C", REPO, *(f"{k}={v}" for k, v in DJANGO.items()), sys.executable, "-B", "-"])
+        def open_(): return move("open", f"{T}/plan", f"{T}/export", f"{T}/who.json", *HERE_LOCAL, "--old-export", live)
+        def marker():
+            with_ = new_db()
+            try: return with_.execute("SELECT COUNT(*) FROM move_guard").fetchone()[0]
+            finally: with_.close()
+        o = open_(); ok("M1 open refuses while the old database takes changes", o.returncode == 1 and "still takes changes" in o.stderr and marker() == 0, (o.returncode, o.stdout, o.stderr, marker()))
+        if marker():
+            print("the old code opened here; the marker is taken away to go on", flush=True)
+            sq = new_db(); sq.execute("DELETE FROM move_guard"); sq.commit(); sq.close()
+        django("from apps.pages.models import Project\nProject.objects.filter(slug='stats-site').update(title='published after the export')")
+        role(True)
+        o = open_(); ok("M1 open refuses when something was published after the export", o.returncode == 1 and "changed after the export" in o.stderr and marker() == 0, (o.returncode, o.stdout, o.stderr, marker()))
+        if marker():
+            sq = new_db(); sq.execute("DELETE FROM move_guard"); sq.commit(); sq.close()
+        role(False); django("from apps.pages.models import Project\nProject.objects.filter(slug='stats-site').update(title='Stats')"); role(True)
+        o = open_(); ok("open runs verification and writes the marker", o.returncode == 0 and "Opened vPages" in o.stdout, o.stdout + o.stderr)
         site_old.start_old(); site_new.start_new()
         vp = move("verify", f"{T}/plan", f"{T}/export", f"{T}/who.json", "--only-pages", "--old", OLD, "--new", NEW); ok("pages verified against the live old server", vp.returncode == 0 and "Everything is the same." in vp.stdout, vp.stdout + vp.stderr)
 
@@ -213,6 +246,9 @@ print("seeded old", User.objects.count(), Project.objects.count(), ProjectFile.o
             "deleted": pub(f"bob.{PAGES}", "/temp-old/"),
             "secret-anon": pub(f"ann.{PAGES}", "/secret/"),
         }
+        # Someone confirms and is invited; and one page's date is made a clearly different one.
+        db = new_db()
+        db.execute("UPDATE waitlist SET confirmed_at = 1790000000, invited_at = 1790000100, hash = '' WHERE username = 'waiting1'"); db.execute("UPDATE projects SET updated_at = 1790000200 WHERE slug = 'front'"); db.commit(); db.close()
         ok("new pages reflect the publish and delete", expected["front"][2] == b"<h1>front v2</h1>" and expected["fresh"][0] == 200 and expected["deleted"][0] == 404 and expected["profile"][2] == b"<h1>Ann profile page</h1>", {k: (v[0], v[2][:80]) for k, v in expected.items()})
         # Capture bob's private view before closing.
         st, hs, raw = bob.follow(f"ann.{PAGES}", "/secret/")
@@ -237,8 +273,15 @@ print("seeded old", User.objects.count(), Project.objects.count(), ProjectFile.o
         # Dry run changed nothing.
         current_old = django("from apps.pages.models import Project, ProjectFile; print(Project.objects.count(), ProjectFile.objects.count())")
         ok("dry run leaves old Postgres unchanged", current_old == "5 8" or current_old.startswith("5 "), current_old)
+        ro = run([sys.executable, "-B", f"{HERE}/back.py", *HERE_LOCAL, "--apply"], cwd=REPO, env=DJANGO, capture_output=True, text=True)
+        ok("M11 back says the old database is still read-only before it copies anything", ro.returncode == 1 and "still read-only" in ro.stderr and snapshot_store() == before_store, (ro.returncode, ro.stdout, ro.stderr[-600:]))
+        role(False)
         ba = run([sys.executable, "-B", f"{HERE}/back.py", *HERE_LOCAL, "--apply"], cwd=REPO, env=DJANGO, capture_output=True, text=True)
         ok("back apply succeeds and verifies every row, permission and object", ba.returncode == 0 and "Back applied and verified" in ba.stdout, (ba.returncode, ba.stdout, ba.stderr))
+        got = django("from apps.waitlist.models import WaitlistEntry\nw = WaitlistEntry.objects.get(preferred_username='waiting1'); print(int(w.confirmed_at.timestamp()) if w.confirmed_at else 0, int(w.invited_at.timestamp()) if w.invited_at else 0)")
+        ok("M6 a changed waitlist row went back", got == "1790000000 1790000100", got)
+        got = django("from apps.pages.models import Project\nprint(int(Project.objects.get(slug='front').updated_at.timestamp()))")
+        ok("M17 the date a page changed went back", got == "1790000200", got)
         # Old storage bytes were never deleted or overwritten.
         after_store = snapshot_store()
         ok("old storage kept every original object unchanged and gained the new ones", all(after_store.get(k) == v for k, v in before_store.items()) and len(after_store) > len(before_store), (len(before_store), len(after_store), [k for k in before_store if k not in after_store]))
@@ -261,9 +304,7 @@ print("seeded old", User.objects.count(), Project.objects.count(), ProjectFile.o
         ok("old Postgres sequence continues from the new database", int(seq) >= 3, seq)
         # Reopening the new app with the state that was just backed up still serves it.
         ro = move("reopen", *HERE_LOCAL); ok("reopen after going back succeeds and drops guard triggers", ro.returncode == 0 and "Reopened vPages" in ro.stdout, ro.stdout + ro.stderr)
-        sqlite3 = __import__("sqlite3")
-        dbf = [q for q in glob.glob(f"{STATE}/.cloudflare/**/*.sqlite", recursive=True) if "metadata" not in q][0]
-        con = sqlite3.connect(dbf)
+        con = new_db()
         left = con.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE '_vpages_closed_%'").fetchone()[0]; con.close()
         ok("reopen left no guard triggers", left == 0, left)
         site_new.start_new()

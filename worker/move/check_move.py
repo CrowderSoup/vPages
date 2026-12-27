@@ -5,7 +5,7 @@
 
 It needs docker and the Python of the Django app. Ports: VPAGES_CHECK_PORT, the one above it, and 55433.
 """
-import contextlib, hashlib, http.server, json, os, random, re, shutil, signal, subprocess, sys, threading, time
+import contextlib, hashlib, http.server, json, os, random, re, shlex, shutil, signal, subprocess, sys, threading, time
 from urllib.parse import unquote
 
 HERE = os.path.dirname(os.path.abspath(__file__)); WORKER = os.path.dirname(HERE); REPO = os.path.dirname(WORKER)
@@ -57,6 +57,14 @@ def postgres():
 def dump():
     text = must(run(["docker", "exec", PG, "pg_dump", "-U", "postgres", "vpages"]), "pg_dump").decode()
     return re.sub(r"^\\(un)?restrict .*$", "", text, flags=re.M)
+def role(*x): return must(run(["docker", "exec", PG, "psql", "-U", "postgres", "-d", "vpages", *(y for z in x for y in ("-c", z))]), "psql")
+def open_():
+    """The old one is held still, as on the day of the switch, and open exports it once more by itself."""
+    end = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'postgres' AND datname = 'vpages' AND pid <> pg_backend_pid()"
+    role("ALTER ROLE postgres IN DATABASE vpages SET default_transaction_read_only = on", end)
+    r = move("open", f"{T}/plan", f"{T}/export", f"{T}/who.json", *HERE_LOCAL, "--old-export", shlex.join(["env", "-C", REPO, *(f"{k}={v}" for k, v in DJANGO.items()), sys.executable, "-B", "-"]))
+    role("SET default_transaction_read_only = off", "ALTER ROLE postgres IN DATABASE vpages RESET default_transaction_read_only", end)
+    return r
 def store_files(): return {p: hashlib.sha256(open(p, "rb").read()).hexdigest() for d, _, names in os.walk(f"{T}/store") for p in [f"{d}/{n}" for n in names]}
 
 
@@ -202,7 +210,7 @@ def timing():
     json.dump({h: {"sub": f"dev:{h}"} for h in ["ann", "bob", "cat", "dan", "eve"]}, open(f"{T}/who.json", "w"))
     b = move("build", f"{T}/export", f"{T}/who.json", f"{T}/plan"); print(b.all); empty()
     l = move("load", f"{T}/plan", *HERE_LOCAL); print(l.all); again = move("load", f"{T}/plan", *HERE_LOCAL); print(again.all)
-    v0 = verify("plan", "export", "who.json"); op = move("open", f"{T}/plan", f"{T}/export", f"{T}/who.json", *HERE_LOCAL)
+    v0 = verify("plan", "export", "who.json"); op = open_()
     local.start(VPAGES_DEV="1")
     with old_site(): v = verify("plan", "export", "who.json", *SITES, "--only-pages")
     print(v0.all + op.all + v.all)
@@ -314,7 +322,7 @@ def everything():
     refused("a bucket with something else in it", lambda: move_put("pages/other/thing", "good"), lambda: local.cf("r2", "objects", "delete", "pages/other/thing", "--bucket-name", "vpages-files", "--local", "--force"), "pages/other/thing")
 
     # --- open explicitly, then compare the live pages and page-level changes ---------------------------
-    op = move("open", f"{T}/plan", f"{T}/export", f"{T}/who.json", *HERE_LOCAL)
+    op = open_()
     ok("open runs verification itself and writes the open marker", op.returncode == 0 and "Opened vPages" in op.stdout, op.all)
     r = move("load", f"{T}/plan", *HERE_LOCAL)
     ok("load refuses after open", r.returncode != 0 and "opened" in r.stderr, r.all)
@@ -327,7 +335,6 @@ def everything():
         r = only_pages(); ok("and it is right again", r.returncode == 0, r.all + why())
 
     # --- the old one, read-only ------------------------------------------------------------------------------------------
-    def role(*x): return must(run(["docker", "exec", PG, "psql", "-U", "postgres", "-d", "vpages", *(y for z in x for y in ("-c", z))]), "psql")
     chrome = {"host": f"ann.localhost:{OLD_PORT}", "user-agent": local.CHROME}
     def old(path):
         import http.client

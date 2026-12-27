@@ -4,15 +4,16 @@
     move.py build  FOLDER MAPPING.json PLAN [--unmapped=keep] [--missing=skip] [--altered=keep]
     move.py load   PLAN  --local [--state DIR]  |  --remote --d1 ID --bucket NAME
     move.py verify PLAN FOLDER MAPPING.json  (the same as load)  [--old URL [--old-at IP]] [--new URL] [--only-pages]
+    move.py open   PLAN FOLDER MAPPING.json  (the same as load)  --old-export "COMMAND THAT RUNS export.py FROM STDIN"
 
 It ends with 0 when all is well, 1 when something is different or missing, 2 when it couldn't do its work.
 FOLDER and PLAN hold private pages and email addresses. `build` names people and files it has a question about; load and
 verify only print numbers, and put the details in a file in PLAN.
 """
-import argparse, base64, concurrent.futures, datetime, glob, hashlib, http.client, json, os, re, shutil, sqlite3, ssl, subprocess, sys, tarfile, threading, time
+import argparse, base64, concurrent.futures, datetime, glob, hashlib, http.client, json, os, re, shutil, shlex, sqlite3, ssl, subprocess, sys, tarfile, tempfile, threading, time
 from urllib.parse import quote, urlsplit
 
-WORKER = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__)); WORKER = os.path.dirname(HERE)
 DEV_D1, DEV_BUCKET = "00000000-0000-4000-8000-000000000000", "vpages-files"
 # What History says about the version everyone starts with. app/history_pages.blood knows it too.
 MOVED = "Moved from the old vPages"
@@ -42,6 +43,7 @@ def own_folder(path, what):
 # --- unpack ------------------------------------------------------------------------------------------------------------
 
 def unpack(a):
+    """Returns the export it unpacked."""
     own_folder(a.folder, "the export"); os.mkdir(f"{a.folder}/bytes")
     with tarfile.open(a.tar, "r|*") as tar:
         try:
@@ -55,6 +57,7 @@ def unpack(a):
     e = Export(a.folder)
     print(f"{sum(e.about['counts'].values())} rows and {len(e.objects)} files, as they were at {e.about['at']}")
     if e.lost: print(f"{len(e.lost)} files were missing in storage already.")
+    return e
 
 
 class Export:
@@ -370,7 +373,7 @@ class Target:
                     raise Failed("cf r2 objects list: an object entry is missing key, size or etag")
                 out[key] = (size, etag.strip('"'))
             note_text = note.decode("utf-8", "replace") if isinstance(note, (bytes, bytearray)) else str(note)
-            lines = [line.strip() for line in note_text.splitlines() if line.strip().startswith("result_info:")]
+            lines = [line.strip() for line in note_text.split("\n") if line.strip().startswith("result_info:")]
             if len(lines) != 1:
                 raise Failed("cf r2 objects list: result_info is missing or repeated")
             try: info = json.loads(lines[0][len("result_info:"):].strip())
@@ -471,13 +474,32 @@ def when_text():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds")
 
 
+def still_the_same(a):
+    """Exports the live old database once more, here and now, and stops unless it is read-only and still what was moved.
+    Someone may have published after the export in a.folder, or that may be the one of a rehearsal."""
+    e = Export(a.folder)
+    with tempfile.TemporaryDirectory(prefix="live-", dir=a.plan) as t:
+        with open(f"{HERE}/export.py", "rb") as program, open(f"{t}/live.tar", "wb") as tar:
+            r = subprocess.run(shlex.split(a.old_export), stdin=program, stdout=tar, stderr=subprocess.PIPE)
+        if r.returncode: stop(f"The old database couldn't be exported, so nothing was opened: {r.stderr.decode('utf-8', 'replace').strip()[-500:]}")
+        live = unpack(argparse.Namespace(tar=f"{t}/live.tar", folder=f"{t}/live"))
+        if live.about.get("read_only") is not True: stop("The old database still takes changes. Make it read-only first (README.md); nothing was opened.", 1)
+        other = [n for n in sorted({*e.rows, *live.rows}) if e.rows.get(n) != live.rows.get(n)]
+        if live.objects != e.objects or live.lost != e.lost: other.append("the files in storage")
+        if live.sequences != e.sequences: other.append("sequences")
+        if other: stop(f"The old site changed after the export that was moved: {', '.join(other)}. Nothing was opened. Export, build and load again (README.md).", 1)
+
+
 def open_app(a):
     # Explicitly open only after the full data verification passes itself; no force flag.
+    if a.only_pages: stop("open compares everything; --only-pages is for verify.")
     to = Target(a)
     g = guard_of(to)
     if g is not None and g[0]:
         stop(f"The new vPages has been opened for use at {g[0]}; refusing to open it again.", 1)
     verify(a)
+    # Last, so that nothing can change between this and opening.
+    still_the_same(a)
     g = guard_of(to)
     if g is not None and g[0]:
         stop(f"The new vPages was opened while this was verifying at {g[0]}; refusing to open it again.", 1)
@@ -850,6 +872,7 @@ def main():
         x = s.add_parser(name); x.add_argument("plan")
         if name in ("verify", "open"):
             x.add_argument("folder"); x.add_argument("mapping"); x.add_argument("--old"); x.add_argument("--old-at"); x.add_argument("--new"); x.add_argument("--only-pages", action="store_true")
+        if name == "open": x.add_argument("--old-export", required=True, metavar="COMMAND")
         x.add_argument("--local", action="store_true"); x.add_argument("--remote", action="store_true"); x.add_argument("--d1"); x.add_argument("--bucket")
         x.add_argument("--state", default=f"{WORKER}/.cloudflare/state"); x.add_argument("--at-once", type=int, default=6)
     for name in ("close", "reopen"):

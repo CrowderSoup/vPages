@@ -59,6 +59,13 @@ def say(text): print(text, file=sys.stderr, flush=True)
 def plain(v): return v if v is None or isinstance(v, (bool, int, str)) else v.isoformat() if hasattr(v, "isoformat") else str(v)
 
 
+def read_only_now():
+    """Whether whoever connects as the app can only read, which is how the old site is held still for the move (README.md)."""
+    with connection.cursor() as c:
+        c.execute("SELECT current_setting('default_transaction_read_only')")
+        return c.fetchone()[0] == "on"
+
+
 def read_rows():
     with transaction.atomic():
         with connection.cursor() as c:
@@ -98,6 +105,7 @@ def main():
         new = {f.attname for f in model._meta.concrete_fields} - set(take.split()) - set(leave.split())
         if new: sys.exit(f"{model.__name__} has columns this doesn't know: {', '.join(sorted(new))}. Nothing was exported.")
     began = time.time()
+    read_only = read_only_now()
     rows, left, at, sequences = read_rows()
     connection.close()
     say(f"rows: {', '.join(f'{len(v)} {k}' for k, v in rows.items())} ({time.time() - began:.1f} s)")
@@ -123,7 +131,7 @@ def main():
         for name, list_ in rows.items(): add(f"{name}.json", json.dumps(list_, ensure_ascii=False, indent=0).encode())
         add("sequences.json", json.dumps(sequences, ensure_ascii=False, indent=1).encode())
         # Last, so that a tar without it is one that was cut off.
-        add("export.json", json.dumps({"format": 1, "at": at.isoformat(), "public_url": settings.PUBLIC_URL, "admins": sorted(settings.ADMIN_HANDLES),
+        add("export.json", json.dumps({"format": 1, "at": at.isoformat(), "read_only": read_only, "public_url": settings.PUBLIC_URL, "admins": sorted(settings.ADMIN_HANDLES),
             "counts": {k: len(v) for k, v in rows.items()}, "left_out": left, "objects": objects, "missing": missing, "sequences": len(sequences)}, ensure_ascii=False, indent=1).encode())
     out.close()
     say(f"files: {len(objects)} read, {len(written)} different ones, {size} bytes ({time.time() - began:.1f} s in all)")

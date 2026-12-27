@@ -4,6 +4,7 @@ import json, os, shutil, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__)); WORKER = os.path.dirname(HERE)
 sys.path.insert(0, f"{WORKER}/dev")
 import local
+from stand_in import old_export
 
 SEQUENCES = [
   {"table": "users_user", "name": "users_user_id_seq", "last_value": 2, "is_called": False},
@@ -64,12 +65,12 @@ def main():
         v = move("verify", f"{work}/plan", f"{work}/export", f"{work}/who.json", "--local", "--state", STATE_DIR)
         ok("verify before open", v.returncode == 0 and "Everything is the same." in v.stdout, v.all)
         local.sql("INSERT INTO objects (key, made_at, check_at) VALUES ('pages/extra', 1, 0)")
-        of = move("open", f"{work}/plan", f"{work}/export", f"{work}/who.json", "--local", "--state", STATE_DIR)
+        of = move("open", f"{work}/plan", f"{work}/export", f"{work}/who.json", "--local", "--state", STATE_DIR, "--old-export", old_export(f"{work}/export"))
         ok("open refuses when its own verify fails and writes no marker", of.returncode != 0 and "NOT THE SAME" in of.all and local.one("SELECT count(*) FROM move_guard") == 0, of.all)
         local.sql("DELETE FROM objects WHERE key='pages/extra'")
-        o = move("open", f"{work}/plan", f"{work}/export", f"{work}/who.json", "--local", "--state", STATE_DIR)
+        o = move("open", f"{work}/plan", f"{work}/export", f"{work}/who.json", "--local", "--state", STATE_DIR, "--old-export", old_export(f"{work}/export"))
         ok("open runs verify itself and writes the marker", o.returncode == 0 and "Opened vPages" in o.stdout and local.one("SELECT count(*) FROM move_guard WHERE id=1 AND opened_at IS NOT NULL AND closed_at IS NULL") == 1, o.all)
-        o2 = move("open", f"{work}/plan", f"{work}/export", f"{work}/who.json", "--local", "--state", STATE_DIR)
+        o2 = move("open", f"{work}/plan", f"{work}/export", f"{work}/who.json", "--local", "--state", STATE_DIR, "--old-export", old_export(f"{work}/export"))
         ok("open refuses a second time", o2.returncode != 0 and "opened" in o2.stderr, o2.all)
         l2 = move("load", f"{work}/plan", "--local", "--state", STATE_DIR)
         ok("load refuses after open", l2.returncode != 0 and "opened" in l2.stderr, l2.all)

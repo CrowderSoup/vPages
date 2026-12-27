@@ -4,6 +4,7 @@ import json, os, shutil, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__)); WORKER = os.path.dirname(HERE)
 sys.path.insert(0, f"{WORKER}/dev")
 import local
+from stand_in import old_export
 
 TABLES = ["users_user", "pages_projectalias", "pages_projectfile", "pages_projectgrant", "waitlist_waitlistentry", "stats_hit", "stats_daytotal", "stats_daypage", "stats_dayreferrer"]
 def sequences(people_seq=10, people_called=True, waitlist_seq=7, waitlist_called=False, hits_seq=33):
@@ -58,7 +59,7 @@ def main():
         local.sql("UPDATE sqlite_sequence SET seq = 5 WHERE name = 'people'")
         v2 = run(["verify", f"{work}/plan", f"{work}/export", f"{work}/who.json", "--local", "--state", state])
         ok("verify refuses a people sequence lower than the old sequence", v2.returncode == 1 and "people" in open(f"{work}/plan/verify.txt").read() and "10" in open(f"{work}/plan/verify.txt").read(), v2.all)
-        o = run(["open", f"{work}/plan", f"{work}/export", f"{work}/who.json", "--local", "--state", state])
+        o = run(["open", f"{work}/plan", f"{work}/export", f"{work}/who.json", "--local", "--state", state, "--old-export", old_export(f"{work}/export")])
         ok("open refuses while a sequence is lower and writes no marker", o.returncode != 0 and local.one("SELECT COUNT(*) FROM move_guard") == 0, o.all)
         local.sql("UPDATE sqlite_sequence SET seq = 10 WHERE name = 'people'")
         local.sql("DELETE FROM sqlite_sequence WHERE name = 'waitlist'")
