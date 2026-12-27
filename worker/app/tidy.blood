@@ -3,12 +3,22 @@ namespace vpages
 
 /// Objects deleted in one go. The rest waits for the next minute.
 const AT_ONCE: u64 = 200
+/// Only these prefixes belong to clean-up. Exports have their own retention and are never touched.
+const SWEEP_PREFIXES: str = "(key LIKE 'pages/%' OR key LIKE 'uploads/%' OR key LIKE 'profiles/%' OR key LIKE 'previews/%')"
+const USED: str = "(EXISTS (SELECT 1 FROM version_files WHERE key = objects.key) OR EXISTS (SELECT 1 FROM uploads WHERE key = objects.key) OR EXISTS (SELECT 1 FROM people WHERE picture_key = objects.key) OR EXISTS (SELECT 1 FROM projects WHERE preview_key = objects.key) OR EXISTS (SELECT 1 FROM versions WHERE picture_key = objects.key))"
 
 /// How long a version that newer ones pushed off the list can still come back by undoing a restore, and how long a publish
 /// may take before what it wrote counts as left behind.
 const LEFT_AFTER: i64 = 3600
 
 pub fn tidy(c: Ctx) -> artery.Response needs { Db, Files } fails { artery.BindingError } {
+    // Never before the load is finalized/opened, and never while closed before going back.
+    let g = Db.query("SELECT opened_at, closed_at FROM move_guard WHERE id = 1 LIMIT 1", [])?
+    if g.len() != 1 || g[0].text("opened_at").len() == 0 || g[0].text("closed_at").len() > 0 {
+        return artery.Response.text(200, "0")
+    }
+    // Object clean-up first: if it refuses or fails, nothing older is deleted either.
+    let gone = sweep(c)?
     let _ = Db.run("DELETE FROM versions WHERE number = 0 AND made_at < ?", [int(c.now - LEFT_AFTER)])?
     let _ = Db.run("DELETE FROM versions WHERE dropped_at > 0 AND dropped_at < ? AND kept = 0 AND id NOT IN (SELECT current FROM projects)", [int(c.now - LEFT_AFTER)])?
     // Used ones stay a while so that sending to one again is refused, and not taken for a mistake in the address.
@@ -17,22 +27,99 @@ pub fn tidy(c: Ctx) -> artery.Response needs { Db, Files } fails { artery.Bindin
     let _ = Db.run("DELETE FROM waitlist_attempts WHERE at < ?", [int(c.now - 86400)])?
     let _ = Db.run("DELETE FROM outbox WHERE made_at < ?", [int(c.now - 172800)])?
     tidy_oauth(c)?
-    let gone = sweep(c)?
     fold_days(c)?
     artery.Response.text(200, "$gone")
 }
 
-/// Deletes the bytes nothing uses any more. Each is marked first, in the same statement that sees it isn't used, and a
-/// marked one can't be taken up by a new version. So what is deleted here is never part of a page.
+priv fn clear_gone(keys_json: str) needs { Db } {
+    let _ = try {
+        let _ = Db.run("UPDATE objects SET gone = 0 WHERE gone = 1 AND key IN (SELECT value FROM json_each(?))", [text(keys_json)])?
+        true
+    } catch { artery.BindingError { .. } => false }
+}
+
+/// Deletes the bytes nothing uses any more. Candidates are read first, checked against the limits
+/// (more than 100 or 10% stops and reports), asked about again before marking, and checked once
+/// more right before a single R2 delete pass. Any read error, odd answer or mismatch changes
+/// nothing. Only the listed prefixes are ever considered; exports are not in reach.
 priv fn sweep(c: Ctx) -> u64 needs { Db, Files } fails { artery.BindingError } {
-    let used: str = "(EXISTS (SELECT 1 FROM version_files WHERE key = objects.key) OR EXISTS (SELECT 1 FROM uploads WHERE key = objects.key) OR EXISTS (SELECT 1 FROM people WHERE picture_key = objects.key) OR EXISTS (SELECT 1 FROM projects WHERE preview_key = objects.key) OR EXISTS (SELECT 1 FROM versions WHERE picture_key = objects.key))"
-    let _ = Db.run("UPDATE objects SET gone = 1 WHERE check_at > 0 AND check_at <= ? AND gone = 0 AND NOT $used", [int(c.now)])?
-    let _ = Db.run("UPDATE objects SET check_at = 0 WHERE check_at > 0 AND check_at <= ? AND gone = 0 AND $used", [int(c.now)])?
-    let keys: Vec<str> = []
-    for r in Db.query("SELECT key FROM objects WHERE check_at > 0 AND gone = 1 LIMIT $AT_ONCE", [])? {
-        Files.delete(r.text("key"))?
-        keys.push(r.text("key"))
+    let candidate_rows = Db.query("/* tidy-candidates */ SELECT key FROM objects WHERE $SWEEP_PREFIXES AND check_at > 0 AND check_at <= ? AND gone = 0 AND NOT $USED ORDER BY key", [int(c.now)])?
+    let total_rows = Db.query("/* tidy-total */ SELECT COUNT(*) AS n FROM objects WHERE $SWEEP_PREFIXES", [])?
+    if total_rows.len() != 1 || total_rows[0].is_null("n") {
+        fail artery.BindingError { binding: "clean-up", reason: "the object count answer is missing or odd; refusing" }
     }
-    if keys.len() > 0 { let _ = Db.run("DELETE FROM objects WHERE gone = 1 AND key IN (SELECT value FROM json_each(?))", [text(json_texts(keys))])? }
-    keys.len()
+    let total = total_rows[0].int("n")
+    if total < 0 {
+        fail artery.BindingError { binding: "clean-up", reason: "the object count is negative; refusing" }
+    }
+    let keys: Vec<str> = []
+    for r in candidate_rows {
+        let k = r.text("key")
+        if k.len() == 0 {
+            fail artery.BindingError { binding: "clean-up", reason: "a candidate key is empty; refusing" }
+        }
+        keys.push(k)
+    }
+    let count = keys.len().to_i64()
+    if count > 100 || (total > 0 && count * 10 > total) {
+        fail artery.BindingError { binding: "clean-up", reason: "clean-up would delete $count of $total objects, above 100 or 10%; refusing and reporting" }
+    }
+    if count == 0 {
+        // Used objects whose check_at came due are marked checked without touching bytes.
+        let _ = Db.run("UPDATE objects SET check_at = 0 WHERE $SWEEP_PREFIXES AND check_at > 0 AND check_at <= ? AND gone = 0 AND $USED", [int(c.now)])?
+        return 0
+    }
+    let keys_json = json_texts(keys.clone())
+    // Ask again right before marking: the exact same candidates must still be due and unreferenced.
+    let recheck_rows = Db.query("/* tidy-recheck */ SELECT key FROM objects WHERE key IN (SELECT value FROM json_each(?)) AND $SWEEP_PREFIXES AND check_at > 0 AND check_at <= ? AND gone = 0 AND NOT $USED ORDER BY key", [text(keys_json.clone()), int(c.now)])?
+    if recheck_rows.len().to_i64() != count {
+        fail artery.BindingError { binding: "clean-up", reason: "the recheck returned ${recheck_rows.len()} of $count candidates; refusing" }
+    }
+    for i in 0..keys.len() {
+        if recheck_rows[i].text("key") != keys[i] {
+            fail artery.BindingError { binding: "clean-up", reason: "the recheck no longer matches the candidates; refusing" }
+        }
+    }
+    let marked_rows = Db.query("UPDATE objects SET gone = 1 WHERE key IN (SELECT value FROM json_each(?)) AND $SWEEP_PREFIXES AND gone = 0 AND check_at > 0 AND check_at <= ? AND NOT $USED RETURNING key", [text(keys_json.clone()), int(c.now)])?
+    if marked_rows.len().to_i64() != count {
+        clear_gone(keys_json.clone())
+        fail artery.BindingError { binding: "clean-up", reason: "marking found ${marked_rows.len()} of $count candidates; refusing" }
+    }
+    for r in marked_rows {
+        if !keys.contains(r.text("key")) {
+            clear_gone(keys_json.clone())
+            fail artery.BindingError { binding: "clean-up", reason: "marking returned another key; refusing" }
+        }
+    }
+    // Last look before any bytes are deleted.
+    let claimed_rows = Db.query("/* tidy-claimed */ SELECT key FROM objects WHERE key IN (SELECT value FROM json_each(?)) AND $SWEEP_PREFIXES AND gone = 1 AND check_at > 0 AND check_at <= ? AND NOT $USED ORDER BY key", [text(keys_json.clone()), int(c.now)])?
+    if claimed_rows.len().to_i64() != count {
+        clear_gone(keys_json.clone())
+        fail artery.BindingError { binding: "clean-up", reason: "the final claimed check returned ${claimed_rows.len()} of $count; refusing" }
+    }
+    for i in 0..keys.len() {
+        if claimed_rows[i].text("key") != keys[i] {
+            clear_gone(keys_json.clone())
+            fail artery.BindingError { binding: "clean-up", reason: "the final claimed check no longer matches the candidates; refusing" }
+        }
+    }
+    let removed: Result<u64, artery.BindingError> = try {
+        let n: u64 = 0
+        for k in keys.clone() {
+            Files.delete(k.clone())?
+            n += 1
+        }
+        .Ok(n)
+    } catch { artery.BindingError { binding, reason } => .Err(artery.BindingError { binding: binding, reason: reason }) }
+    match removed {
+        .Ok(n) => {
+            let _ = Db.run("DELETE FROM objects WHERE gone = 1 AND key IN (SELECT value FROM json_each(?))", [text(keys_json.clone())])?
+            let _ = Db.run("UPDATE objects SET check_at = 0 WHERE $SWEEP_PREFIXES AND check_at > 0 AND check_at <= ? AND gone = 0 AND $USED", [int(c.now)])?
+            n
+        },
+        .Err(e) => {
+            clear_gone(keys_json.clone())
+            fail e
+        },
+    }
 }
