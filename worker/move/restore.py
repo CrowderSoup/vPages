@@ -75,7 +75,7 @@ def read_export(root):
             try: text = raw.decode("utf-8")
             except UnicodeDecodeError: die(f"piece {key} is not UTF-8")
             n = 0
-            for line in text.splitlines():
+            for line in text.split("\n"):
                 if not line.strip(): continue
                 try: row = json.loads(line)
                 except Exception as e: die(f"piece {key} line {n + 1} is not JSON: {e}")

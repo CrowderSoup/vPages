@@ -8,7 +8,7 @@ python move/move.py unpack export.tar export
 python move/move.py build export mapping.json plan
 python move/move.py load plan --local                                     # or: --remote --d1 ID --bucket NAME
 python move/move.py verify plan export mapping.json --local
-python move/move.py open plan export mapping.json --local
+python move/move.py open plan export mapping.json --local --old-export "COMMAND"
 python move/move.py verify plan export mapping.json --only-pages --old https://vpages.site --new http://localhost:8820
 ```
 
@@ -50,19 +50,48 @@ ALTER ROLE <the app's role> IN DATABASE <the database> SET default_transaction_r
 SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '<the app''s role>' AND pid <> pg_backend_pid();
 ```
 
+`open` never trusts the export it is given. It runs `export.py` itself against the live old database, with the command in `--old-export` (the same one as in step 2, without `<` and `>`: `open` gives it the program and takes the tar), and refuses unless the old app's role is read-only and every row, file and sequence is still what was moved. So somebody's late publish, or the export of a rehearsal, stops it.
+
 Before: rehearse all of it with another database, bucket and address (`python move/rehearse.py`). Have the mapping ready, and an empty D1 with the migrations and an empty bucket for the real one. The Worker answers 503 to everything and its timer does nothing until the explicit `open` below.
 
 1. Make the old database read-only, as above. Try to publish something: it has to fail. Don't restart or deploy the old app from here on.
 2. `export.py`, `unpack`, `build`. `build` may only name what was known from the rehearsal.
-3. `load --remote`. If it stops, run it again. It refuses a database or bucket that has anything else in it.
+3. `load --remote`. If it stops, run it again. It refuses a database or bucket that has anything else in it. If that is what happens, see "When a newer export has to replace a load" below.
 4. `verify --remote`, without `--old` and `--new`: rows, files, storage, sequences and counters. Go on only if it ends with "Everything is the same."
-5. Deploy the Worker with this database and bucket: it answers 503 with `Retry-After` and its timer, clean-up and nightly export do nothing.
-6. `open --remote --d1 ID --bucket NAME plan export mapping.json` runs `verify` itself and only then writes the open marker. After it succeeds, move the names to the Worker. (`load` and full `verify` refuse once opened; `--only-pages` stays available for comparing live pages.)
-7. `verify --only-pages --old https://vpages.site --old-at <IP of the old server> --new https://vpages.site`: every address, at both. Before anyone publishes, or what they changed shows up as a difference.
+5. Deploy the Worker with this database and bucket and with `VPAGES_NO_DOMAIN=1`, so that it doesn't take the names yet: it answers 503 with `Retry-After` and its timer, clean-up and nightly export do nothing.
+6. `open plan export mapping.json --remote --d1 ID --bucket NAME --old-export "ssh <old server> docker exec -i <web container> python -"` runs `verify` itself, then exports the live old database again and compares, and only then writes the open marker. Nobody can reach the new app yet: the names still point at the old one. (`load` and full `verify` refuse once opened; `--only-pages` stays available for comparing live pages.)
+7. **Backup, before anybody comes in.** The app makes no export before the marker of step 6, so this is the first moment it can. Let the nightly export run once (its schedule is `0 3 * * *` UTC; for today, add a schedule a few minutes ahead in `cloudflare.config.ts`, deploy, and take it out again afterwards), switch `vpages` on in the backup, and prove one backup: `vSuite-blood/common/backup/README.md`, "Switching an app on". Its `bucket` there is the NAME of step 3. If it fails, `close`, and find out why with the old site still untouched.
+8. Move the names to the Worker: deploy again without `VPAGES_NO_DOMAIN`.
+9. `verify --only-pages --old https://vpages.site --old-at <IP of the old server> --new https://vpages.site`: every address, at both. Before anyone publishes, or what they changed shows up as a difference.
    When the dashboard moves to a name of its own (`VPAGES_ORIGIN=https://pages.crowder.cloud`), set `VPAGES_OLD_HOME=temporary`, look at `https://vpages.site/projects/`, and make it `permanent` only once the old server is gone.
-8. Sign in, publish something, look at a private page and at the stats.
+10. Sign in, publish something, look at a private page and at the stats.
 
-To go back: close the new app first with
+### When a newer export has to replace a load
+
+`load` only goes on with the plan it began with. After a second export (somebody published after the first, or `open` said the old site changed) don't clear anything by hand: use new, empty places.
+
+1. Make another D1 and another bucket, with names of their own, and apply the migrations to the D1 (`VPAGES_D1_ID` and `VPAGES_BUCKET` say which).
+2. `unpack` and `build` the new export into new folders, then steps 3 to 6 with the new ID and NAME.
+3. Deploy the Worker with the new `VPAGES_D1_ID` and `VPAGES_BUCKET` **before** `open`, and put the new bucket's name in the backup's `apps.json`.
+4. Delete the first D1 and bucket only once the new app is open and backed up.
+
+This only works before opening. Once people have used the new app there is no loading, only going back.
+
+## Going back
+
+In this order. The old app stays **stopped** until the end, because its database takes changes again from step 2 on.
+
+1. `move.py close`, below. Nothing changes on the new side from here.
+2. Stop the old web container, and only then let its role write again; the move left it read-only, and `back.py --apply` refuses while it is:
+   ```sql
+   SET default_transaction_read_only = off;
+   ALTER ROLE <the app's role> IN DATABASE <the database> RESET default_transaction_read_only;
+   SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '<the app''s role>' AND pid <> pg_backend_pid();
+   ```
+3. `back.py --dry-run`, read its plan, then `back.py --apply`, below. Go on only when it ends with "Back applied and verified".
+4. Start the old web container, look at a page at its IP address, then point the names at it again.
+
+The closing itself is
 `python move/move.py close --remote --d1 ID --bucket NAME` (or `--local`). In one D1 batch this sets
 `closed_at` and creates BEFORE INSERT/UPDATE/DELETE triggers on every table except `move_guard`
 (including tables found in `sqlite_master` at close time, skipping `sqlite_*`, `_cf_*`, `d1_*`), so a
@@ -81,8 +110,7 @@ plan, then `back.py --apply` with the same new target flags (`--local --state DI
 `--remote --d1 ID --bucket NAME`). It reads the live old database and new D1/R2, copies needed R2
 objects to old storage without overwriting or deleting an old object, syncs people, projects,
 current files, aliases, grants, waitlist and view statistics, sets old Postgres sequences to
-continue from new D1, and verifies every row, permission and object afterwards. Then point the
-names at the old server again and reset read-only / end connections as above. Deleted old storage
+continue from new D1, and verifies every row, permission and object afterwards. Deleted old storage
 objects stay in old storage; old Postgres rows for projects/files deleted on the new side are
 removed to match the new state.
 
