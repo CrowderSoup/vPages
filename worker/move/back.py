@@ -358,10 +358,31 @@ def verify(p):
     old_grants = {(str(g.project_id), g.email) for g in ProjectGrant.objects.all()}
     want_grants = {(g["project"], g["email"]) for g in rows["grants"]}
     if old_grants != want_grants: problems.append("old Postgres grants differ from new")
-    # Waitlist + stats counts/values
-    if {w.id for w in WaitlistEntry.objects.all()} != {w["id"] for w in rows["waitlist"]}: problems.append("old Postgres waitlist rows differ from new")
-    if Hit.objects.count() != len(rows["hits"]) or DayTotal.objects.count() != len(rows["day_totals"]) or DayPage.objects.count() != len(rows["day_pages"]) or DayReferrer.objects.count() != len(rows["day_referrers"]):
-        problems.append("old Postgres stats counts differ from new")
+    # Waitlist and stats: every row and field, not only counts.
+    old_wait = {w.id: w for w in WaitlistEntry.objects.all()}
+    if set(old_wait) != {w["id"] for w in rows["waitlist"]}:
+        problems.append("old Postgres waitlist rows differ from new")
+    for w in rows["waitlist"]:
+        ow = old_wait.get(w["id"])
+        if ow is None: continue
+        raw = base64.urlsafe_b64decode(w["hash"] + "=" * (-len(w["hash"]) % 4)).hex() if w["hash"] else ""
+        got = (ow.email, ow.preferred_username, ow.provider, ow.token_hash, int(ow.created_at.timestamp()) if ow.created_at else 0,
+               int(ow.confirmed_at.timestamp()) if ow.confirmed_at else 0, int(ow.confirm_expires_at.timestamp()) if ow.confirm_expires_at else 0,
+               int(ow.invited_at.timestamp()) if ow.invited_at else 0)
+        want = (w["email"], w["username"], w["provider"], raw, w["made_at"], w["confirmed_at"], w["confirm_by"], w["invited_at"])
+        if got != want: problems.append(f"old Postgres waitlist row {ow.id} differs from new")
+    old_hits = sorted((h.id, h.owner_id, str(h.project_id), h.day.isoformat(), h.path, h.visitor, h.referrer) for h in Hit.objects.all())
+    want_hits = sorted((h["id"], h["person"], h["project"], h["day"], h["path"], h["visitor"], h["referrer"]) for h in rows["hits"])
+    if old_hits != want_hits: problems.append("old Postgres hits differ from new")
+    old_dt = sorted((d.owner_id, str(d.project_id) if d.project_id else "", d.day.isoformat(), d.views, d.visits) for d in DayTotal.objects.all())
+    want_dt = sorted((d["person"], d["project"], d["day"], d["views"], d["visits"]) for d in rows["day_totals"])
+    if old_dt != want_dt: problems.append("old Postgres day_totals differ from new")
+    old_dp = sorted((str(d.project_id), d.day.isoformat(), d.path, d.views, d.visits) for d in DayPage.objects.all())
+    want_dp = sorted((d["project"], d["day"], d["path"], d["views"], d["visits"]) for d in rows["day_pages"])
+    if old_dp != want_dp: problems.append("old Postgres day_pages differ from new")
+    old_dr = sorted((d.owner_id, str(d.project_id) if d.project_id else "", d.day.isoformat(), d.host, d.views, d.visits) for d in DayReferrer.objects.all())
+    want_dr = sorted((d["person"], d["project"], d["day"], d["host"], d["views"], d["visits"]) for d in rows["day_referrers"])
+    if old_dr != want_dr: problems.append("old Postgres day_referrers differ from new")
     # Storage: every needed new object is in old storage with exactly its bytes.
     for key, meta in required.items():
         old = old_get(store, key)
