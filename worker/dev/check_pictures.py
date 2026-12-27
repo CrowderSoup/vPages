@@ -21,6 +21,15 @@ def web(mode=None):
 def row(slug): return sql("SELECT * FROM projects WHERE slug = ?", slug)[0]
 def due(*slugs): [sql("UPDATE projects SET preview_due_at = 1 WHERE slug = ?", s) for s in slugs]
 def quiet(): sql("UPDATE projects SET preview_due_at = 0")
+def sweep_previews():
+    """Age and clear unreferenced due preview objects in safe batches, as a day and the timer would."""
+    for _ in range(200):
+        total = one("SELECT COUNT(*) FROM objects")
+        limit = max(1, min(20, total // 11))
+        rows = sql("SELECT key FROM objects WHERE key LIKE 'previews/%' AND check_at > 0 AND NOT EXISTS (SELECT 1 FROM versions WHERE picture_key = objects.key) AND NOT EXISTS (SELECT 1 FROM projects WHERE preview_key = objects.key) ORDER BY key LIMIT ?", limit)
+        if not rows: break
+        for row in rows: sql("UPDATE objects SET made_at = 1, check_at = 1 WHERE key = ?", row["key"])
+        tick()
 def picture(who, slug, version=None): return who.get(f"/projects/{slug}/history/{version}/picture/" if version else f"/projects/{slug}/preview/")
 def color(raw, x=600, y=700):
     """What a picture shows at one place, by name."""
@@ -167,7 +176,7 @@ try:
     ok("the picture is of the version it was begun with", color(picture(ada, "slow", slow["version"]).raw) == "red")
     due("slow"); tick(); ok("and the new one gets its own", color(picture(ada, "slow").raw) == "green" and color(picture(ada, "slow", slow["version"]).raw) == "red"); web()
     keep = row("slow")["preview_key"]; web("busy"); due("slow"); free = row("slow")["preview_free_at"]; tick(); p = row("slow"); w = web(""); ok("no browser to be had: later, and it doesn't count", w["opened"] == 0 and p["preview_tries"] == 0 and 200 < p["preview_due_at"] - time.time() < 301 and abs(p["preview_free_at"] - max(free, time.time())) < 5, (p, w))
-    quiet(); tick(); tick(); ok("nothing is left of a try without a picture", {r["key"] for r in sql("SELECT key FROM objects WHERE key LIKE 'previews/%'")} == {k for k in bucket() if k.startswith("previews/")})
+    quiet(); sweep_previews(); ok("nothing is left of a try without a picture", {r["key"] for r in sql("SELECT key FROM objects WHERE key LIKE 'previews/%'")} == {k for k in bucket() if k.startswith("previews/")})
     quiet(); web("die"); waits = []
     for n in range(3):
         due("slow"); sql("UPDATE projects SET preview_tries = ? WHERE slug = 'slow'", n); tick(); p = row("slow"); waits.append(round((p["preview_due_at"] - time.time()) / 60) if p["preview_due_at"] else 0)
@@ -186,15 +195,15 @@ try:
     sql("UPDATE versions SET picture_key = NULL WHERE id = ?", v1["version"]); back = ada.do("restore", "past", version=v1["version"]); ok("one that never had any does", row("past")["preview_due_at"] > 0); due("past"); tick(); ok("and gets it", color(picture(ada, "past", back["version"]).raw) == "red")
     old = row("past")["preview_key"]; press(ada, "past"); tick(); p = row("past"); ok("a new picture replaces the version's", p["preview_key"] != old and one("SELECT picture_key FROM versions WHERE id = ?", back["version"]) == p["preview_key"])
     # Clearing away.
-    sql("UPDATE objects SET check_at = 1 WHERE check_at > 0"); quiet(); tick(); tick()
+    quiet(); sweep_previews()
     inuse = {r["k"] for r in sql("SELECT picture_key AS k FROM versions WHERE picture_key IS NOT NULL UNION SELECT preview_key FROM projects WHERE preview_key IS NOT NULL")}
     ok("a replaced one goes away, the others stay", old not in bucket() and {k for k in bucket() if k.startswith("previews/")} == inuse and {r["key"] for r in sql("SELECT key FROM objects WHERE key LIKE 'previews/%'")} == inuse, (len(inuse), bucket() ^ inuse))
     back = ada.do("restore", "past", version=v2["version"]); shared = one("SELECT picture_key FROM versions WHERE id = ?", v2["version"])
     for i in range(6): ada.publish("past", {"index.html": page("blue", str(i))})
-    sql("UPDATE versions SET dropped_at = 1 WHERE dropped_at > 0"); quiet(); tick(); sql("UPDATE objects SET check_at = 1 WHERE check_at > 0"); tick()
+    sql("UPDATE versions SET dropped_at = 1 WHERE dropped_at > 0"); quiet(); tick(); sweep_previews()
     ok("the shown one outlives its version", row("past")["preview_key"] == shared and shared in bucket() and color(picture(ada, "past").raw) == "green" and not sql("SELECT 1 FROM versions WHERE picture_key = ?", shared))
-    ada.do("delete", "past", token=ada.do("delete_token", "past")); sql("UPDATE objects SET check_at = 1 WHERE check_at > 0"); tick(); ok("and goes with the project", shared not in bucket())
-    doomed = ada.publish("doomed", {"index.html": script("setInterval(()=>fetch('index.html'),50)")}); quiet(); due("doomed"); before = set(bucket()); t = threading.Thread(target=tick); t.start(); time.sleep(4); ada.do("delete", "doomed", token=ada.do("delete_token", "doomed")); t.join(); sql("UPDATE objects SET check_at = 1 WHERE check_at > 0"); tick()
+    ada.do("delete", "past", token=ada.do("delete_token", "past")); sweep_previews(); ok("and goes with the project", shared not in bucket())
+    doomed = ada.publish("doomed", {"index.html": script("setInterval(()=>fetch('index.html'),50)")}); quiet(); due("doomed"); before = set(bucket()); t = threading.Thread(target=tick); t.start(); time.sleep(4); ada.do("delete", "doomed", token=ada.do("delete_token", "doomed")); t.join(); sweep_previews()
     ok("deleted while it was drawn", not {k for k in bucket() if k.startswith("previews/")} - before and web()["left"] == 0)
     ok("still no views", one("SELECT COUNT(*) FROM hits") == 0)
     ok("no errors of ours", "Internal Server Error" not in open(f"{STATE}/log").read() and "timer's work" not in open(f"{STATE}/log").read())

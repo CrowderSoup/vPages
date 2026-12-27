@@ -43,7 +43,9 @@ priv fn clear_gone(keys_json: str) needs { Db } {
 /// more right before a single R2 delete pass. Any read error, odd answer or mismatch changes
 /// nothing. Only the listed prefixes are ever considered; exports are not in reach.
 priv fn sweep(c: Ctx) -> u64 needs { Db, Files } fails { artery.BindingError } {
-    let candidate_rows = Db.query("/* tidy-candidates */ SELECT key FROM objects WHERE $SWEEP_PREFIXES AND check_at > 0 AND check_at <= ? AND gone = 0 AND NOT $USED ORDER BY key", [int(c.now)])?
+    // Nothing is deleted while it is younger than a day, even if its check_at came due.
+    let old_enough = c.now - 86400
+    let candidate_rows = Db.query("/* tidy-candidates */ SELECT key FROM objects WHERE $SWEEP_PREFIXES AND check_at > 0 AND check_at <= ? AND made_at <= ? AND gone = 0 AND NOT $USED ORDER BY key", [int(c.now), int(old_enough)])?
     let total_rows = Db.query("/* tidy-total */ SELECT COUNT(*) AS n FROM objects WHERE $SWEEP_PREFIXES", [])?
     if total_rows.len() != 1 || total_rows[0].is_null("n") {
         fail artery.BindingError { binding: "clean-up", reason: "the object count answer is missing or odd; refusing" }
@@ -71,7 +73,7 @@ priv fn sweep(c: Ctx) -> u64 needs { Db, Files } fails { artery.BindingError } {
     }
     let keys_json = json_texts(keys.clone())
     // Ask again right before marking: the exact same candidates must still be due and unreferenced.
-    let recheck_rows = Db.query("/* tidy-recheck */ SELECT key FROM objects WHERE key IN (SELECT value FROM json_each(?)) AND $SWEEP_PREFIXES AND check_at > 0 AND check_at <= ? AND gone = 0 AND NOT $USED ORDER BY key", [text(keys_json.clone()), int(c.now)])?
+    let recheck_rows = Db.query("/* tidy-recheck */ SELECT key FROM objects WHERE key IN (SELECT value FROM json_each(?)) AND $SWEEP_PREFIXES AND check_at > 0 AND check_at <= ? AND made_at <= ? AND gone = 0 AND NOT $USED ORDER BY key", [text(keys_json.clone()), int(c.now), int(old_enough)])?
     if recheck_rows.len().to_i64() != count {
         fail artery.BindingError { binding: "clean-up", reason: "the recheck returned ${recheck_rows.len()} of $count candidates; refusing" }
     }
@@ -80,7 +82,7 @@ priv fn sweep(c: Ctx) -> u64 needs { Db, Files } fails { artery.BindingError } {
             fail artery.BindingError { binding: "clean-up", reason: "the recheck no longer matches the candidates; refusing" }
         }
     }
-    let marked_rows = Db.query("UPDATE objects SET gone = 1 WHERE key IN (SELECT value FROM json_each(?)) AND $SWEEP_PREFIXES AND gone = 0 AND check_at > 0 AND check_at <= ? AND NOT $USED RETURNING key", [text(keys_json.clone()), int(c.now)])?
+    let marked_rows = Db.query("UPDATE objects SET gone = 1 WHERE key IN (SELECT value FROM json_each(?)) AND $SWEEP_PREFIXES AND gone = 0 AND check_at > 0 AND check_at <= ? AND made_at <= ? AND NOT $USED RETURNING key", [text(keys_json.clone()), int(c.now), int(old_enough)])?
     if marked_rows.len().to_i64() != count {
         clear_gone(keys_json.clone())
         fail artery.BindingError { binding: "clean-up", reason: "marking found ${marked_rows.len()} of $count candidates; refusing" }
@@ -92,7 +94,7 @@ priv fn sweep(c: Ctx) -> u64 needs { Db, Files } fails { artery.BindingError } {
         }
     }
     // Last look before any bytes are deleted.
-    let claimed_rows = Db.query("/* tidy-claimed */ SELECT key FROM objects WHERE key IN (SELECT value FROM json_each(?)) AND $SWEEP_PREFIXES AND gone = 1 AND check_at > 0 AND check_at <= ? AND NOT $USED ORDER BY key", [text(keys_json.clone()), int(c.now)])?
+    let claimed_rows = Db.query("/* tidy-claimed */ SELECT key FROM objects WHERE key IN (SELECT value FROM json_each(?)) AND $SWEEP_PREFIXES AND gone = 1 AND check_at > 0 AND check_at <= ? AND made_at <= ? AND NOT $USED ORDER BY key", [text(keys_json.clone()), int(c.now), int(old_enough)])?
     if claimed_rows.len().to_i64() != count {
         clear_gone(keys_json.clone())
         fail artery.BindingError { binding: "clean-up", reason: "the final claimed check returned ${claimed_rows.len()} of $count; refusing" }

@@ -1,6 +1,6 @@
 """Clean-up safety: bounded prefixes only, no deletion before finalized/while closed, stop above
 100 objects or 10%, errors/missing rechecks change nothing, and normal safe deletions still run."""
-import os, sys
+import os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from local import *
 
@@ -64,6 +64,12 @@ def main():
         due("exports/latest.json")
         r = tick()
         ok("an exports/ key in objects is never selected by clean-up", r.status == 200 and sql("SELECT 1 FROM objects WHERE key='exports/latest.json'") and "exports/latest.json" in bucket(), (r.status, r.body[:200], bucket()))
+
+        # 5b. Nothing younger than a day is deleted, even if its check_at is due.
+        sql("DELETE FROM objects"); due("pages/young"); sql("UPDATE objects SET made_at = ? WHERE key = 'pages/young'", int(time.time()))
+        for i in range(10): due(f"pages/young-keep-{i}", check_at=0)
+        r = tick()
+        ok("an orphan younger than a day is not deleted even when check_at is due", r.status == 200 and sql("SELECT 1 FROM objects WHERE key = 'pages/young'") and not gone_rows(), (r.status, sql("SELECT * FROM objects WHERE key = 'pages/young'")))
 
         # 6. Normal safe deletion (well below 10%) still removes the stale row and R2 bytes.
         sql("DELETE FROM objects WHERE key = 'exports/latest.json'")
