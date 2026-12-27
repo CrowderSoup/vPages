@@ -362,8 +362,58 @@ def refuse(a, what, list_):
     stop(f"{what} Nothing was written. {len(list_)} reasons are in {path}.", 1)
 
 
+def guard_of(to):
+    rows = to.sql("SELECT opened_at, closed_at FROM move_guard WHERE id = 1 LIMIT 1")
+    return rows[0] if rows else None
+
+
+def refuse_if_opened(to, what):
+    g = guard_of(to)
+    if g is not None and g[0]:
+        stop(f"The new vPages has been opened for use at {g[0]}; refusing to {what} again. No force option exists.", 1)
+
+
+def when_text():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds")
+
+
+def open_app(a):
+    # Explicitly open only after the full data verification passes itself; no force flag.
+    to = Target(a)
+    g = guard_of(to)
+    if g is not None and g[0]:
+        stop(f"The new vPages has been opened for use at {g[0]}; refusing to open it again.", 1)
+    verify(a)
+    g = guard_of(to)
+    if g is not None and g[0]:
+        stop(f"The new vPages was opened while this was verifying at {g[0]}; refusing to open it again.", 1)
+    now = when_text()
+    to.sql(f"INSERT INTO move_guard (id, opened_at) VALUES (1, {literal(now)})")
+    g = guard_of(to)
+    if g is None or g[0] != now:
+        stop("The open marker could not be confirmed.", 2)
+    print(f"Opened vPages at {now}; the Worker now serves it.")
+
+
+def close_app(a):
+    to = Target(a)
+    g = guard_of(to)
+    if g is None or not g[0]:
+        stop("The new vPages has not been opened yet; refusing to close it.", 1)
+    if g[1]:
+        print(f"vPages is already closed at {g[1]}")
+        return
+    now = when_text()
+    to.sql(f"UPDATE move_guard SET closed_at = {literal(now)} WHERE id = 1 AND opened_at IS NOT NULL AND closed_at IS NULL")
+    g = guard_of(to)
+    if g is None or g[1] != now:
+        stop("The closed marker could not be confirmed.", 2)
+    print(f"Closed vPages at {now}; the Worker answers 503 again and its jobs do nothing.")
+
+
 def load(a):
     plan, to, began = plan_of(a.plan), Target(a), time.time()
+    refuse_if_opened(to, "load")
     rows, wrong = read_target(to, plan)
     if wrong: refuse(a, "The database isn't ready for this.", wrong)
     other = differences(plan, rows, halfway=True)
@@ -551,7 +601,7 @@ def verify(a):
     found, words = [], []
     def said(ok, text): words.append(f"{'ok  ' if ok else 'DIFF'} {text}")
     if not a.only_pages:
-        to = Target(a); rows, wrong = read_target(to, plan)
+        to = Target(a); refuse_if_opened(to, "verify"); rows, wrong = read_target(to, plan)
         found += [("tables", "", w) for w in wrong]
         if not rows: said(False, "the tables aren't what the plan was built for")
         else:
@@ -600,14 +650,15 @@ def main():
     x = s.add_parser("unpack"); x.add_argument("tar"); x.add_argument("folder")
     x = s.add_parser("build"); x.add_argument("folder"); x.add_argument("mapping"); x.add_argument("plan")
     x.add_argument("--unmapped", choices=["keep"]); x.add_argument("--missing", choices=["skip"]); x.add_argument("--altered", choices=["keep"]); x.add_argument("--migrations", default=f"{WORKER}/migrations")
-    for name in ("load", "verify"):
+    for name in ("load", "verify", "open"):
         x = s.add_parser(name); x.add_argument("plan")
-        if name == "verify":
+        if name in ("verify", "open"):
             x.add_argument("folder"); x.add_argument("mapping"); x.add_argument("--old"); x.add_argument("--old-at"); x.add_argument("--new"); x.add_argument("--only-pages", action="store_true")
         x.add_argument("--local", action="store_true"); x.add_argument("--remote", action="store_true"); x.add_argument("--d1"); x.add_argument("--bucket")
         x.add_argument("--state", default=f"{WORKER}/.cloudflare/state"); x.add_argument("--at-once", type=int, default=6)
+    x = s.add_parser("close"); x.add_argument("--local", action="store_true"); x.add_argument("--remote", action="store_true"); x.add_argument("--d1"); x.add_argument("--bucket"); x.add_argument("--state", default=f"{WORKER}/.cloudflare/state")
     a = p.parse_args(); os.umask(0o077)
-    try: {"unpack": unpack, "build": build, "load": load, "verify": verify}[a.do](a)
+    try: {"unpack": unpack, "build": build, "load": load, "verify": verify, "open": open_app, "close": close_app}[a.do](a)
     except (Failed, OSError, ValueError) as err: stop(f"It stopped: {err}\n{'Do the same again: it goes on where it was.' if a.do == 'load' else ''}")
 
 

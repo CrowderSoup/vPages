@@ -36,6 +36,7 @@ idp = Provider(IDP); play = sync_playwright().start(); chrome_here = play.chromi
 try:
     m = cf("d1", "migrations", "apply", D1, "--local")
     if "✅" not in m.stdout: sys.exit(m.stdout + m.stderr)
+    open_guard()
     start_chrome(); start(VPAGES_DEV="1", VPAGES_ENTRY="./dev/fake_web.js")
     ada, bob, eve = Person("ada"), Person("bob"), Person("eve")
 

@@ -235,6 +235,7 @@ print("in", STATE)
 try:
     m = cf("d1", "migrations", "apply", D1, "--local")
     if "✅" not in m.stdout: sys.exit(m.stdout + m.stderr)
+    open_guard()
     start_chrome(); start(VPAGES_DEV="1", VPAGES_ENTRY="./dev/fake_web.js", VPAGES_SIGN_IN_NAME="Example account", VPAGES_INVITE_URL="https://id.example.com/people", VPAGES_APPS="vTodo=https://vtodo.example.com/ vJournal=https://vjournal.example.com/", VPAGES_DEMO_URL="https://demo.pages.example.com/", VPAGES_DEMO_PAGES="strava=running nature-bingo=bingo")
     sam, lee = Person("sam"), Person("lee"); fill(sam, lee); draw()
     with sync_playwright() as pw:

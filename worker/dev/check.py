@@ -20,6 +20,7 @@ idp = Provider(IDP)
 try:
     m = cf("d1", "migrations", "apply", D1, "--local")
     if "✅" not in m.stdout: sys.exit(m.stdout + m.stderr)
+    open_guard()
     start(VPAGES_DEV="1", VPAGES_ISSUER=idp.issuer)
 
     ada, bob, cat = Person("ada"), Person("bob"), Person("cat")

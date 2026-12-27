@@ -150,7 +150,7 @@ def start():
     server = subprocess.Popen(["npx", "--no-install", "cf", "dev", "--port", str(PORT)], cwd=STATE, env=ENV, stdout=open(f"{STATE}/log", "a"), stderr=subprocess.STDOUT, start_new_session=True)
     for _ in range(120):
         try:
-            if send("GET", "/robots.txt").status == 200: return
+            send("GET", "/robots.txt"); return
         except OSError: pass
         time.sleep(0.5)
     sys.exit("it didn't start:\n" + log())
@@ -564,6 +564,7 @@ idp = Provider(IDP)
 try:
     m = cf("d1", "migrations", "apply", D1, "--local")
     if "✅" not in m.stdout: sys.exit(m.stdout + m.stderr)
+    sql("INSERT OR IGNORE INTO move_guard (id, opened_at) VALUES (1, '2026-01-01T00:00:00.000000Z')")
     start()
     ada, bob, fay = Person("ada"), Person("bob"), Person("fay")
     for part in [lambda: check_oauth(ada, bob), lambda: check_protocol(fay), lambda: check_tools(ada, bob), check_stats, lambda: check_official(fay)]:

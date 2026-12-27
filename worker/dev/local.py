@@ -125,13 +125,20 @@ def stop_chrome():
         except subprocess.TimeoutExpired: chrome.kill()
 
 
+def open_guard():
+    """Marks the local database opened, as move/open.py does after verify. Tests of being closed skip this."""
+    sql("INSERT OR IGNORE INTO move_guard (id, opened_at) VALUES (1, '2026-01-01T00:00:00.000000Z')")
+
+
 server = None
 def start(**env):
     global server
     server = subprocess.Popen(["npx", "--no-install", "cf", "dev", "--port", str(PORT)], cwd=STATE, env={**ENV, **env}, stdout=open(f"{STATE}/log", "a"), stderr=subprocess.STDOUT, start_new_session=True)
     for _ in range(120):
         try:
-            if send("GET", "/robots.txt", headers={"check-url": f"{env.get('VPAGES_ORIGIN', ORIGIN)}/robots.txt"}).status == 200: return
+            # A closed app answers 503, which still means the server is up.
+            send("GET", "/robots.txt", headers={"check-url": f"{env.get('VPAGES_ORIGIN', ORIGIN)}/robots.txt"})
+            return
         except OSError: pass
         time.sleep(0.5)
     sys.exit("it didn't start:\n" + log())

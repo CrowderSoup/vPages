@@ -29,8 +29,27 @@ function inside(env, ctx, path, { body, headers } = {}) {
 	return app.fetch(new Request(`${env.APP_ORIGIN}/_inside/${path}`, { method: "POST", headers: all, body }), env, ctx);
 }
 
+async function openState(env) {
+	if (!env.DB) return "unopened";
+	try {
+		const row = await env.DB.prepare("SELECT opened_at, closed_at FROM move_guard WHERE id = 1 LIMIT 1").first();
+		if (!row || !row.opened_at) return "unopened";
+		if (row.closed_at) return "closed";
+		return "open";
+	} catch {
+		return "unopened";
+	}
+}
+
 export default {
 	async fetch(request, env, ctx) {
+		const state = await openState(env);
+		if (state !== "open") {
+			return new Response(JSON.stringify({ error: { code: "unavailable", message: state === "closed" ? "vPages is closed" : "vPages is not open yet" } }) + "\n", {
+				status: 503,
+				headers: { "content-type": "application/json", "cache-control": "no-store", "retry-after": "60" },
+			});
+		}
 		const url = new URL(request.url);
 		// The dashboard used to be at the bare domain of people's pages. 307 and 308 keep the method and the body.
 		if (env.OLD_HOME && url.host === env.PAGES_DOMAIN && url.origin !== env.APP_ORIGIN) {
@@ -48,6 +67,7 @@ export default {
 		return respond(request, env, ctx, url, home);
 	},
 	async scheduled(event, env, ctx) {
+		if ((await openState(env)) !== "open") return;
 		const done = await inside(env, ctx, "tidy");
 		// Letters that couldn't go out right away.
 		const sent = await inside(env, ctx, "mail");
