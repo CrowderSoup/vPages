@@ -301,14 +301,14 @@ def everything():
     for x in ["INSERT INTO grants SELECT id, 'stranger@example.com' FROM projects WHERE slug = 'secret'", "UPDATE projects SET title = title || ' ' WHERE slug = 'big'", "UPDATE projects SET visibility = 'public' WHERE slug = 'secret'", "UPDATE sqlite_sequence SET seq = 1 WHERE name = 'people'"]: local.sql(x)
     r = verify("plan", "export", "who.json"); text = why()
     ok("notices all of several things", r.returncode == 1 and all(x in text for x in ["stranger@example.com", "title is", "visibility is", "people: sequence is", "users_user"]), r.all + text)
-    for x in ["DELETE FROM grants WHERE email = 'stranger@example.com'", "UPDATE projects SET title = 'Two hundred' WHERE slug = 'big'", "UPDATE projects SET visibility = 'private' WHERE slug = 'secret'", "UPDATE sqlite_sequence SET seq = (SELECT last_value + CASE WHEN is_called = 1 THEN 1 ELSE 0 END FROM source_sequences WHERE table_name = 'users_user') WHERE name = 'people'"]: local.sql(x)
+    for x in ["DELETE FROM grants WHERE email = 'stranger@example.com'", "UPDATE projects SET title = 'Two hundred' WHERE slug = 'big'", "UPDATE projects SET visibility = 'private' WHERE slug = 'secret'", "UPDATE sqlite_sequence SET seq = (SELECT last_value - CASE WHEN is_called = 0 THEN 1 ELSE 0 END FROM source_sequences WHERE table_name = 'users_user') WHERE name = 'people'"]: local.sql(x)
     r = verify("plan", "export", "who.json"); ok("and it is all right again", r.returncode == 0, r.all + why())
 
     # --- somewhere else's data, before open ------------------------------------------------------------
     def refused(name, change, back, say):
         change(); was = local.sql("SELECT * FROM grants ORDER BY project, email"); r = move("load", f"{T}/plan", *HERE_LOCAL); text = open(f"{T}/plan/refused.txt").read()
         ok(f"load refuses {name}", r.returncode == 1 and say in text and "Nothing was written" in r.stderr and local.sql("SELECT * FROM grants ORDER BY project, email") == was, r.all + text); back()
-    refused("a person of someone else's", sql("INSERT INTO people (id, handle, made_at) VALUES (6, 'stranger', 1)"), sql("DELETE FROM people WHERE id = 6"), "isn't from this move")
+    refused("a person of someone else's", sql("INSERT INTO people (id, handle, made_at) VALUES (1, 'stranger', 1)"), sql("DELETE FROM people WHERE id = 1"), "isn't from this move")
     refused("a row that changed", sql("UPDATE people SET bio = 'new' WHERE handle = 'dan'"), sql("UPDATE people SET bio = '' WHERE handle = 'dan'"), "bio")
     refused("a table the move leaves empty", sql("INSERT INTO sessions VALUES ('x', 2, 1, 1, 1)"), sql("DELETE FROM sessions"), "sessions")
     refused("a bucket with something else in it", lambda: move_put("pages/other/thing", "good"), lambda: local.cf("r2", "objects", "delete", "pages/other/thing", "--bucket-name", "vpages-files", "--local", "--force"), "pages/other/thing")
