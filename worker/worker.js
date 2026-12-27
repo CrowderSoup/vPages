@@ -22,10 +22,10 @@ globalThis.fetch = (input, init = {}) => send(input, { ...init, redirect: "manua
 const seconds = () => String(Math.floor(Date.now() / 1000));
 const plain = (status, text) => new Response(text, { status, headers: { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff", "cache-control": "no-store" } });
 
-function inside(env, ctx, path, { body, headers } = {}) {
+function inside(env, ctx, path, { body, headers, now } = {}) {
 	const all = new Headers(headers);
 	all.set("x-vpages-inside", "1");
-	all.set("x-vpages-now", seconds());
+	all.set("x-vpages-now", String(now ?? seconds()));
 	return app.fetch(new Request(`${env.APP_ORIGIN}/_inside/${path}`, { method: "POST", headers: all, body }), env, ctx);
 }
 
@@ -87,10 +87,21 @@ export default {
 	async scheduled(event, env, ctx) {
 		requireSettings(env);
 		if ((await openState(env)) !== "open") return;
-		const done = await inside(env, ctx, "tidy");
+		const cron = String(event.cron ?? "");
+		const at = event.scheduledTime ? Math.floor(new Date(event.scheduledTime).getTime() / 1000) : Math.floor(Date.now() / 1000);
+		if (cron && cron !== "* * * * *") {
+			const out = await inside(env, ctx, "export", { now: at });
+			if (out.status !== 200) {
+				let detail = "";
+				try { detail = (await out.text()).slice(0, 200); } catch {}
+				throw new Error(`export failed with HTTP ${out.status}${detail ? `: ${detail}` : ""}`);
+			}
+			return;
+		}
+		const done = await inside(env, ctx, "tidy", { now: at });
 		// Letters that couldn't go out right away.
-		const sent = await inside(env, ctx, "mail");
-		const drawn = await pictures(env, ctx, (path, more) => inside(env, ctx, path, more), (job, method, url) => shown(env, ctx, job, method, url));
+		const sent = await inside(env, ctx, "mail", { now: at });
+		const drawn = await pictures(env, ctx, (path, more) => inside(env, ctx, path, { ...more, now: at }), (job, method, url) => shown(env, ctx, job, method, url));
 		if (done.status !== 200 || sent.status !== 200 || !drawn) throw new Error("the timer's work wasn't done, see the line above");
 	},
 };

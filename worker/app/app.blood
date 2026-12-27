@@ -48,6 +48,7 @@ priv fn dashboard(c: Ctx) -> artery.Response needs { Db, Files, artery.RequestDa
             "/_inside/preview/ended" => return preview_ended(c)?,
             "/_inside/upload" => return begin_upload(c)?,
             "/_inside/uploaded" => return end_upload(c)?,
+            "/_inside/export" => return backup_run(c)?,
             _ => {}
         }
     }

@@ -10,8 +10,10 @@ pub service Db {
 @derive(artery.R2) @artery.binding("FILES")
 pub service Files {
     fn get(key: str) -> Option<artery.Object> fails { artery.BindingError };
+    fn put(key: str, body: [u8], content_type: str) -> artery.ObjectInfo fails { artery.BindingError };
     fn put_all(items: Vec<artery.R2Item>) fails { artery.BindingError };
     fn delete(key: str) fails { artery.BindingError };
+    fn list(opts: artery.R2List) -> artery.R2Page fails { artery.BindingError };
 }
 
 /// Ends a request early, with this for an answer.

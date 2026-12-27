@@ -27,7 +27,7 @@ export default defineConfig({
 		previewUrls: false,
 		// Publishing asks the database several things, one after the other, so it is done next to it.
 		...(env.VPAGES_PLACEMENT ? { placement: { region: env.VPAGES_PLACEMENT } } : {}),
-		triggers: [{ type: "scheduled", schedule: "* * * * *" }, ...(online ? [{ type: "fetch" as const, pattern: `*.${pages}/*`, zone: env.VPAGES_PAGES_ZONE || pages }] : [])],
+		triggers: [{ type: "scheduled", schedule: "* * * * *" }, { type: "scheduled", schedule: "0 3 * * *" }, ...(online ? [{ type: "fetch" as const, pattern: `*.${pages}/*`, zone: env.VPAGES_PAGES_ZONE || pages }] : [])],
 		env: {
 			DB: bindings.d1({ name: env.VPAGES_D1_NAME || "vpages", id: env.VPAGES_D1_ID || (local ? "00000000-0000-4000-8000-000000000000" : "") }),
 			// Private. Everything in it is served by the Worker, after it has looked at who asks.
