@@ -285,6 +285,8 @@ def check_oauth(ada, bob):
     r = app.renew(); ok("and once more after those", r.status == 200 and app.works(app.token))
     # The bound: 50 with their full hour, 200 at all.
     app = App(ada); tokens = [app.token] + [app.renew().json["access_token"] for _ in range(53)]
+    # Start them all with a full hour; earlier renewals during the loop may have already shortened some.
+    sql("UPDATE oauth_tokens SET expires_at = ? WHERE kind = 'access' AND grant_id = (SELECT grant_id FROM oauth_tokens WHERE hash = ?)", int(time.time()) + 3600, sha(app.refresh))
     for i, t in enumerate(tokens): sql("UPDATE oauth_tokens SET made_at = made_at - ? WHERE hash = ?", 100 - i, sha(t))
     new = app.renew().json["access_token"]; tokens.append(new); left = [life(t) for t in tokens]
     ok("more than 50: the oldest get two minutes, the others keep their hour", all(100 < x <= 120 for x in left[:5]) and all(x > 3500 for x in left[5:]) and app.works(tokens[0]) and app.works(new), left)
@@ -407,7 +409,8 @@ const out = [];
 for (const [path, token, chunks] of [["/mcp", "bad", 100], ["/mcp/", "bad", 100], ["/mcp", "good", 80], ["/mcp", "good", 500], ["/o/token/", "good", 500]]) {
 	let read = 0;
 	const body = new ReadableStream({ pull(c) { if (read++ < chunks) c.enqueue(new Uint8Array(100_000)); else c.close(); } }, { highWaterMark: 0 });
-	const r = await worker.fetch(new Request("http://localhost:1" + path, { method: "POST", body, duplex: "half", headers: { authorization: "Bearer " + token } }), { APP_ORIGIN: "http://localhost:1", PAGES_DOMAIN: "localhost:1" }, {});
+	const env = { APP_ORIGIN: "http://localhost:1", PAGES_DOMAIN: "localhost:1", ISSUER: "https://id.example", OIDC_CLIENT_ID: "x", OIDC_CLIENT_SECRET: "x", MAIL_FROM: "a@b.co", SIGNING_KEY: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=", DB: { prepare: () => ({ first: async () => ({ opened_at: "2026-01-01T00:00:00Z", closed_at: null }) }) }, FILES: {} };
+const r = await worker.fetch(new Request("http://localhost:1" + path, { method: "POST", body, duplex: "half", headers: { authorization: "Bearer " + token } }), env, {});
 	out.push([r.status, read, await r.text()]);
 }
 console.log(JSON.stringify(out));
@@ -561,6 +564,7 @@ def check_official(ada):
 
 print("in", STATE, flush=True)
 idp = Provider(IDP)
+idp.person["email"] = "oauth-ada@example.com"
 try:
     m = cf("d1", "migrations", "apply", D1, "--local")
     if "✅" not in m.stdout: sys.exit(m.stdout + m.stderr)

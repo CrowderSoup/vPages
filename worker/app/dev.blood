@@ -9,7 +9,11 @@ pub fn dev(c: Ctx) -> artery.Response needs { Db, Files, artery.RequestData, art
     if c.req.path() == "/_dev/in" {
         let handle = text_at(v, "handle") ?? "dev"
         let res = artery.Response.json(200, "{}")
-        let .Some(id) = person_for(c, Claims { sub: "dev:$handle", username: handle.clone(), name: handle, email: text_at(v, "email") ?? "" })? else { return artery.Response.json(403, "{}") }
+        let person = person_for(c, Claims { sub: "dev:$handle", username: handle.clone(), name: handle, email: text_at(v, "email") ?? "" }) catch {
+            Refused { why } => { let o = Obj.new(); o.text("error", why); return artery.Response.json(403, o.done()) },
+            artery.BindingError { binding, reason } => fail artery.BindingError { binding: binding.clone(), reason: reason.clone() },
+        }
+        let .Some(id) = person else { return artery.Response.json(403, "{}") }
         let _ = begin_session(c, mut res, id)?
         return res
     }

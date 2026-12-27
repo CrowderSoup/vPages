@@ -105,16 +105,33 @@ pub fn claims_of(sub: str, v: std.json.Value) -> Claims {
 }
 
 /// The person this is, new or known, or nothing when they are locked out.
-pub fn person_for(c: Ctx, who: Claims) -> Option<i64> needs { Db, artery.Crypto } fails { artery.BindingError } {
+pub fn person_for(c: Ctx, who: Claims) -> Option<i64> needs { Db, artery.Crypto } fails { Refused, artery.BindingError } {
     let known: str = "UPDATE people SET email = CASE WHEN ?2 != '' THEN ?2 ELSE email END, name = CASE WHEN ?3 != '' THEN ?3 ELSE name END WHERE sub = ?1 RETURNING id, off"
-    for handle in handles_for(who.username, who.email, who.sub)? {
-        let rows = Db.query(known, [text(who.sub), text(who.email), text(who.name)])?
+    let existing = Db.query(known, [text(who.sub.clone()), text(who.email.clone()), text(who.name.clone())])?
+    if existing.len() == 1 { return if existing[0].int("off") == 1 { .None } else { .Some(existing[0].int("id")) } }
+    // A verified email may link once to exactly one account that has no Antigen link yet.
+    if who.email.len() > 0 {
+        let same = Db.query("SELECT id, off, sub FROM people WHERE lower(email) = ? AND email != '' ORDER BY id", [text(who.email.clone())])?
+        if same.len() > 0 {
+            let unlinked = Db.query("SELECT id, off FROM people WHERE lower(email) = ?1 AND email != '' AND (sub IS NULL OR sub = '') ORDER BY id", [text(who.email.clone())])?
+            if same.len() == 1 && unlinked.len() == 1 {
+                // The UPDATE only wins while the account is still unlinked, so two first sign-ins cannot both link it.
+                let linked = Db.query("UPDATE people SET sub = ?2, email = CASE WHEN ?3 != '' THEN ?3 ELSE email END, name = CASE WHEN ?4 != '' THEN ?4 ELSE name END WHERE id = ?1 AND (sub IS NULL OR sub = '') RETURNING id, off", [
+                    int(unlinked[0].int("id")), text(who.sub.clone()), text(who.email.clone()), text(who.name.clone()),
+                ])?
+                if linked.len() == 1 { return if linked[0].int("off") == 1 { .None } else { .Some(linked[0].int("id")) } }
+            }
+            fail Refused { why: "An account with this email is already linked to another sign-in, or more than one account uses it. An admin has to link the accounts." }
+        }
+    }
+    for handle in handles_for(who.username.clone(), who.email.clone(), who.sub.clone())? {
+        let rows = Db.query(known, [text(who.sub.clone()), text(who.email.clone()), text(who.name.clone())])?
         if rows.len() == 1 { return if rows[0].int("off") == 1 { .None } else { .Some(rows[0].int("id")) } }
         // A name that someone on the waitlist has confirmed is theirs.
-        let made = Db.query("INSERT OR IGNORE INTO people (sub, handle, email, name, made_at) SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM waitlist WHERE username = ?2 AND confirmed_at > 0 AND lower(email) != ?3) RETURNING id", [text(who.sub), text(handle), text(who.email), text(who.name), int(c.now)])?
+        let made = Db.query("INSERT OR IGNORE INTO people (sub, handle, email, name, made_at) SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM waitlist WHERE username = ?2 AND confirmed_at > 0 AND lower(email) != ?3) RETURNING id", [text(who.sub.clone()), text(handle), text(who.email.clone()), text(who.name.clone()), int(c.now)])?
         if made.len() == 1 { return .Some(made[0].int("id")) }
     }
-    let rows = Db.query(known, [text(who.sub), text(who.email), text(who.name)])?
+    let rows = Db.query(known, [text(who.sub.clone()), text(who.email.clone()), text(who.name.clone())])?
     if rows.len() == 1 { return if rows[0].int("off") == 1 { .None } else { .Some(rows[0].int("id")) } }
     fail artery.BindingError { binding: "DB", reason: "no free handle for a new person" }
 }
@@ -122,7 +139,10 @@ pub fn person_for(c: Ctx, who: Claims) -> Option<i64> needs { Db, artery.Crypto 
 /// Back from the sign-in server.
 pub fn callback(c: Ctx) -> artery.Response needs { Db, artery.RequestData, artery.Fetch, artery.Crypto, artery.Vars } fails { artery.BindingError } {
     let res = come_back(c) catch {
-        Refused { why } => trouble(c, why),
+        Refused { why } => {
+            if why.starts_with("An account with this email") { say(c, 403, "Can't sign in", why, "/login/", "Try again") }
+            else { trouble(c, why) }
+        },
         artery.BindingError { binding, reason } => { if binding == "fetch" { trouble(c, reason) } else { fail artery.BindingError { binding: binding.clone(), reason: reason.clone() } } }
     }
     // Whatever came of it, it can't be used again.

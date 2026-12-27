@@ -2,12 +2,14 @@
 //   npm run admin -- list              who they are
 //   npm run admin -- add <handle>      makes someone one who has signed in before
 //   npm run admin -- remove <handle>   makes them an ordinary person again
+//   npm run admin -- link <handle> <sub>  links an account (for example one with no email) to a sign-in
 // It writes to the database of VPAGES_D1_ID, with your own Cloudflare sign-in. --local is for development.
 import { spawnSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 
 const local = process.argv.includes("--local");
 const [what, handle, ...rest] = process.argv.slice(2).filter((a) => a !== "--local");
+const quote = (v) => "'" + String(v).replaceAll("'", "''") + "'";
 const id = process.env.VPAGES_D1_ID;
 const die = (why) => { console.error(why); process.exit(1); };
 if (!local && !id) die("Set VPAGES_D1_ID first. It is in deploy.env.");
@@ -39,10 +41,14 @@ async function ask(sql) {
 if (what === "list" && !handle) {
 	const all = await ask("SELECT handle, email FROM people WHERE admin = 1 ORDER BY handle");
 	console.log(all.map((p) => `${p.handle}  ${p.email}`).join("\n") || "Nobody yet.");
+} else if (what === "link" && handle && rest.length === 1 && /^[A-Za-z0-9._~:@+-]{1,255}$/.test(rest[0]) && /^[a-z0-9-]{1,63}$/.test(handle)) {
+	const done = await ask(`UPDATE people SET sub = ${quote(rest[0])} WHERE handle = ${quote(handle)} RETURNING id, sub`);
+	if (!done.length) die(`Nobody has the handle ${handle}. They have to sign in once first.`);
+	console.log(`${handle} is linked to ${rest[0]}.`);
 } else if ((what === "add" || what === "remove") && handle && !rest.length) {
 	// A handle is a DNS label, so nothing in it needs escaping.
 	if (!/^[a-z0-9-]{1,63}$/.test(handle)) die("That isn't a handle.");
 	const done = await ask(`UPDATE people SET admin = ${what === "add" ? 1 : 0} WHERE handle = '${handle}' RETURNING handle`);
 	if (!done.length) die(`Nobody has the handle ${handle}. They have to sign in once first.`);
 	console.log(what === "add" ? `${handle} is an admin now.` : `${handle} isn't an admin any more.`);
-} else die("Use: npm run admin -- list\n or: npm run admin -- add <handle>\n or: npm run admin -- remove <handle>");
+} else die("Use: npm run admin -- list\n or: npm run admin -- add <handle>\n or: npm run admin -- remove <handle>\n or: npm run admin -- link <handle> <sub>");

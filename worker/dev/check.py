@@ -348,8 +348,15 @@ try:
     ok("a late one is added on", one("SELECT views FROM day_totals WHERE project = ?", fid) == 5)
 
     # --- What the timer clears away ----------------------------------------------------------------------------------
-    # No pictures now: each has a row before its bytes are there.
-    sql("UPDATE projects SET preview_due_at = 0"); sql("UPDATE objects SET check_at = 1 WHERE check_at > 0"); tick()
+    # No pictures now: each has a row before its bytes are there. Safe clean-up only takes small batches;
+    # due objects older than a day are cleared in pieces below the stop threshold.
+    sql("UPDATE projects SET preview_due_at = 0")
+    stale = "(key LIKE 'pages/%' OR key LIKE 'uploads/%' OR key LIKE 'profiles/%' OR key LIKE 'previews/%') AND check_at > 0 AND NOT (EXISTS (SELECT 1 FROM version_files WHERE key = objects.key) OR EXISTS (SELECT 1 FROM uploads WHERE key = objects.key) OR EXISTS (SELECT 1 FROM people WHERE picture_key = objects.key) OR EXISTS (SELECT 1 FROM projects WHERE preview_key = objects.key) OR EXISTS (SELECT 1 FROM versions WHERE picture_key = objects.key))"
+    for _ in range(80):
+        batch = sql(f"SELECT key FROM objects WHERE {stale} ORDER BY key LIMIT 20")
+        if not batch: break
+        for row in batch: sql("UPDATE objects SET check_at = 1, made_at = 1 WHERE key = ?", row["key"])
+        tick()
     used = {r["key"] for r in sql("SELECT key FROM version_files UNION SELECT key FROM uploads WHERE key IS NOT NULL UNION SELECT picture_key FROM people WHERE picture_key IS NOT NULL")}
     for _ in range(3): tick()
     ok("what is used stays, the rest goes", bucket() == used == {r["key"] for r in sql("SELECT key FROM objects")}, (len(bucket()), len(used), len(sql("SELECT key FROM objects"))))
@@ -360,7 +367,7 @@ try:
     sql("UPDATE versions SET dropped_at = 1 WHERE id = ?", live); tick()
     due = one("SELECT check_at FROM objects WHERE key = ?", lost)
     ok("then goes, and its bytes wait 15 minutes", one("SELECT COUNT(*) FROM versions WHERE id = ?", live) == 0 and lost in bucket() and 880 < due - time.time() <= 901, due - time.time())
-    sql("UPDATE objects SET check_at = 1 WHERE key = ?", lost); tick(); ok("then they go too", lost not in bucket() and at("fay", "/t/").body == "t6")
+    sql("UPDATE objects SET check_at = 1, made_at = 1 WHERE key = ?", lost); tick(); ok("then they go too", lost not in bucket() and at("fay", "/t/").body == "t6")
     # A publish that stopped halfway: bytes and a version are there, the switch never came.
     sql("INSERT INTO objects (key, made_at, check_at) VALUES ('pages/crash', 1, 1)"); pid = fay.project("t")["id"]
     sql("INSERT INTO versions (project, person, made_at, files, bytes, changes) SELECT id, person, 1, 1, 1, '{}' FROM projects WHERE id = ?", pid); left = one("SELECT MAX(id) FROM versions")
@@ -371,7 +378,7 @@ try:
     same = "again" * 100; fay.publish("t", {"index.html": "x", "same.txt": same}); fay.publish("t", {"index.html": "y"})
     for _ in range(5):
         old = next(x["id"] for x in fay.versions("t") if any(f == "same.txt" for f in x["changes"]["added"]))
-        sql("UPDATE objects SET check_at = 1")
+        for row in sql("SELECT key FROM version_files WHERE version = ?", old): sql("UPDATE objects SET check_at = 1, made_at = 1 WHERE key = ?", row["key"])
         got = together([lambda: fay.ask("restore", "t", version=old), lambda: send("GET", "/cdn-cgi/local/scheduled"), lambda: fay.ask("publish", "t", files=[{"path": "index.html", "text": "z"}], mode="replace")])
         broken = [f["path"] for f in fay.project("t")["files"] if at("fay", f"/t/{f['path']}").status != 200]
         ok("the timer never takes bytes that are live", not broken and all(r.status == 200 for r in got), (got, broken))
@@ -579,19 +586,39 @@ try:
         """Through the sign-in server and back, to where it says to go on."""
         r = b.get(path); q = urlsplit(r.to); h = http.client.HTTPConnection("127.0.0.1", IDP); h.request("GET", f"{q.path}?{q.query}"); back = R(h.getresponse()).to
         return back, b.get(back) if back else r
+    idp.person["email"] = "first-ada@example.com"
     n = Browser(); r = n.get("/login/?next=/_x"); q = parse_qs(urlsplit(r.to).query)
     ok("off to sign in", r.to.startswith(idp.issuer + "/authorize?") and q["code_challenge_method"] == ["S256"] and len(q["state"][0]) == len(q["nonce"][0]) == 43 and q["redirect_uri"] == [f"{ORIGIN}/login/callback"] and q["scope"] == ["openid profile email"], r)
     c = r.headers["set-cookie"]; ok("what it remembers is sealed", "HttpOnly" in c and "SameSite=Lax" in c and q["state"][0] not in c, c)
     back, r = go(n); ok("signed in", r.to == "/_x?a=1" and "Signed in as ada-" in n.get("/").body, (r, n.get("/").body))
     a = sql("SELECT * FROM people WHERE sub = 'sub-ada'")[0]; want = f"ada-{hashlib.sha256(b'sub-ada').hexdigest()[:6]}"
-    ok("a taken name gets a tail, and mail and name come along", a["handle"] == want and a["email"] == "ada@example.com" and a["name"] == "Ada Lovelace", a)
+    ok("a taken name gets a tail, and mail and name come along", a["handle"] == want and a["email"] == "first-ada@example.com" and a["name"] == "Ada Lovelace", a)
     s = n.jar[urlsplit(ORIGIN).netloc, "/", "vpages"]; ok("the session is only kept as a hash", not sql("SELECT 1 FROM sessions WHERE hash = ?", s) and sql("SELECT 1 FROM sessions WHERE hash = ?", b64(hashlib.sha256(s.encode()).digest())))
     ok("the way back works once", n.get(back).status == 400)
     idp.person.update(preferred_username="other", name="Ada L", email="new@example.com"); go(Browser())
     a = sql("SELECT * FROM people WHERE sub = 'sub-ada'")[0]; ok("later sign-ins bring a new email, never another handle", a["handle"] == want and a["email"] == "new@example.com" and one("SELECT COUNT(*) FROM people WHERE sub = 'sub-ada'") == 1, a)
     idp.person.update(email="victim@example.com", email_verified=False); go(Browser()); ok("an email that isn't confirmed doesn't count", one("SELECT email FROM people WHERE sub = 'sub-ada'") == "new@example.com")
     idp.person = {"sub": "sub-2", "preferred_username": "www", "name": "W", "email": "ada@example.com", "email_verified": True}; _, r = go(m := Browser())
-    ok("the same email is still someone else", one("SELECT COUNT(*) FROM people WHERE email = 'ada@example.com'") == 2 and one("SELECT handle FROM people WHERE sub = 'sub-2'").startswith("user-"), r)
+    ok("an email already linked to another sign-in is refused, not made into a second account", r.status == 403 and "already linked" in r.body and one("SELECT COUNT(*) FROM people WHERE email = 'ada@example.com'") == 1 and not sql("SELECT 1 FROM people WHERE sub = 'sub-2'"), r)
+    sql("INSERT INTO people (handle, email, made_at) VALUES ('old-one', 'one@example.com', 1)")
+    old_id = one("SELECT id FROM people WHERE handle = 'old-one'")
+    idp.person = {"sub": "sub-old", "preferred_username": "old-one", "name": "Old", "email": "one@example.com", "email_verified": True}; b = Browser(); _, r = go(b)
+    ok("a first sign-in links an unlinked account with that verified email, once", r.status == 302 and one("SELECT id FROM people WHERE sub = 'sub-old'") == old_id and "Signed in as old-one" in b.get("/").body, r)
+    idp.person = {"sub": "sub-other", "preferred_username": "someone", "name": "S", "email": "one@example.com", "email_verified": True}; _, r = go(Browser())
+    ok("after linking, that email cannot be claimed by another sign-in", r.status == 403 and one("SELECT COUNT(*) FROM people WHERE lower(email) = 'one@example.com'") == 1 and not sql("SELECT 1 FROM people WHERE sub = 'sub-other'"), r)
+    sql("INSERT INTO people (handle, email, made_at) VALUES ('two-a', 'twice@example.com', 1), ('two-b', 'twice@example.com', 1)")
+    idp.person = {"sub": "sub-twice", "preferred_username": "twice", "name": "T", "email": "twice@example.com", "email_verified": True}; _, r = go(Browser())
+    ok("an email that belongs to more than one unlinked account is refused", r.status == 403 and "more than one" in r.body and not sql("SELECT 1 FROM people WHERE sub = 'sub-twice'") and one("SELECT COUNT(*) FROM people WHERE lower(email) = 'twice@example.com'") == 2, r)
+    sql("DELETE FROM people WHERE handle IN ('old-one', 'two-a', 'two-b')")
+    sql("INSERT INTO people (handle, email, made_at) VALUES ('manual-one', '', 1)")
+    def admin(*args): return subprocess.run(["node", f"{ROOT}/tools/admin.mjs", "--local", *args], cwd=STATE, env={**ENV}, capture_output=True, text=True)
+    r = admin("link", "manual-one", "sub-manual")
+    ok("an admin can link an account with no email by hand", r.returncode == 0 and one("SELECT sub FROM people WHERE handle = 'manual-one'") == "sub-manual", (r.returncode, r.stdout, r.stderr))
+    idp.person = {"sub": "sub-manual", "preferred_username": "manual-one", "name": "M", "email": "", "email_verified": False}; b = Browser(); _, r = go(b)
+    ok("and that linked sign-in signs in as the account", r.status == 302 and "Signed in as manual-one" in b.get("/").body and one("SELECT COUNT(*) FROM people WHERE sub = 'sub-manual'") == 1, r)
+    r = admin("link", "manual-one", "bad sub")
+    ok("an admin link refuses an invalid sub", r.returncode != 0 and one("SELECT sub FROM people WHERE handle = 'manual-one'") == "sub-manual", (r.returncode, r.stderr))
+    sql("DELETE FROM people WHERE handle = 'manual-one'")
     sql("INSERT INTO waitlist (email, username, provider, made_at, confirmed_at) VALUES ('held@example.com', 'held', 'x', 1, 1)")
     idp.person = {"sub": "sub-3", "preferred_username": "held", "email": "not@example.com", "email_verified": True}; go(Browser()); ok("a name the waitlist holds", one("SELECT handle FROM people WHERE sub = 'sub-3'").startswith("held-"))
     idp.person = {"sub": "sub-4", "preferred_username": "held", "email": "Held@example.com", "email_verified": True}; go(Browser()); ok("goes to who it is held for", one("SELECT handle FROM people WHERE sub = 'sub-4'") == "held")
@@ -624,10 +651,14 @@ try:
         r = gus.ask("publish", "fast", files=[{"path": p, "text": "FAIL THIS PUT" if p == bad else f"new{n} {t}"} for p, t in many.items()], mode="replace")
         ok(f"a write that fails, {bad}, fails the publish", r.status == 503 and "on purpose" not in r.body, r)
     r = gus.ask("publish", "never", files=[{"path": "index.html", "text": "FAIL THIS PUT"}, {"path": "a.txt", "text": "a"}], visibility="public")
-    ok("also the first one of a project", r.status == 500 and not gus.project("never") and at("gus", "/never/").status == 404, r)
+    ok("also the first one of a project", r.status == 503 and "on purpose" not in r.body and not gus.project("never") and at("gus", "/never/").status == 404, r)
     ok("and nothing changed", at("gus", "/fast/").body == "one" and at("gus", "/fast/f100.txt").body == "n100" and (gus.do("versions", "fast"), one("SELECT updated_at FROM projects WHERE slug = 'fast'")) == before)
-    sql("UPDATE projects SET preview_due_at = 0"); sql("UPDATE objects SET check_at = 1 WHERE check_at > 0")
-    for _ in range(8): tick()
+    sql("UPDATE projects SET preview_due_at = 0")
+    for _ in range(80):
+        batch = sql(f"SELECT key FROM objects WHERE {stale} ORDER BY key LIMIT 20")
+        if not batch: break
+        for row in batch: sql("UPDATE objects SET check_at = 1, made_at = 1 WHERE key = ?", row["key"])
+        tick()
     ok("what was written of them is cleared away", bucket() == {r["key"] for r in sql("SELECT key FROM objects")} and at("gus", "/fast/f7.txt").body == "n7", len(bucket()))
     gus.publish("fast", {"index.html": "two"}, mode="patch"); ok("and publishing goes on", at("gus", "/fast/").body == "two")
 
