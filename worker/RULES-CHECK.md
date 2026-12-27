@@ -10,7 +10,9 @@ Fixes in this follow-up (all local commits, no push/deploy/production access):
 closed/open guard and 503 until opened, write-once load, sequences, storage 503,
 atomic visibility, clean-up safety and one-day age, settings/secrets refusal,
 nightly export/restore, strict `cf` shapes, signing-in email link refusal,
-admin link command, way back and full rehearsal. Tests: `npm test`, `dev/check.py`,
+admin link command, way back and full rehearsal; and the closed check inside every database write
+(one atomic batch of guard triggers, held-request/load tests). Tests: `npm test`, `dev/check.py`,
+`dev/check_close.py`,
 `dev/check_cleanup.py`, `check_storage.py`, `check_atomic.py`, `check_secrets.py`,
 `check_export.py`, `check_mcp.py`, `check_pictures.py`, `move/check_move.py`,
 `move/check_guard.py`, `move/check_load_safety.py`, `move/check_cf_shapes.py`,
@@ -48,7 +50,7 @@ admin link command, way back and full rehearsal. Tests: `npm test`, `dev/check.p
 | 76 | Clean-up listed prefixes, finalized gate, fail-closed errors, recheck, stop >100 or 10%, exports out of reach | fixed | Commit `f221e3d` plus age fix: `app/tidy.blood`, `dev/fault_db.js`, `dev/check_cleanup.py`; `dev/check_export.py` checks `exports/` exclusion; `dev/check.py` batches stale objects. |
 | 77 | Export consistent snapshot in bounded pieces; error stops; read back verify before latest | fixed | Commit `200bff1` plus `move/export.py` snapshot cursor fix (`986a486`); `app/export.blood`, `migrations/0008_export_snapshot.sql`, `dev/check_export.py`. |
 | 78 | A check fails when it cannot check | holds | Local checks fail closed; `dev/fault_db.js`/`check_cleanup.py` inject missing/error reads; `check_cf_shapes.py` rejects odd `cf` answers; no `|| []` swallowing in move scripts. |
-| 79 | App answers 503 until load finalized | fixed | Commit `73757bb`: Worker checks `move_guard` opened_at/closed_at before serving; 503 + `Retry-After`; `move/check_guard.py`. |
+| 79 | App answers 503 until load finalized; closed check inside the database write too | fixed | Commit `73757bb`: Worker checks `move_guard` opened_at/closed_at before serving; 503 + `Retry-After`. Follow-up: `move.py close` atomically sets closed and creates BEFORE write triggers on every app table (sqlite_master list), `reopen` drops them; trigger-aborted writes return the same 503 JSON + Retry-After; `dev/check_close.py`, `move/check_guard.py`. |
 | 80 | Upload never uses an in-use key; verify first, then row names new key | holds | Uploads get a fresh random key per PUT and `end_upload` records it (`app/uploads.blood`); publish trigger consumes uploads; tests in `dev/check.py` (reuse/expired/race). |
 | 81 | Opening is one explicit command that runs full verification itself; never by first request | fixed | Commit `73757bb`: `move.py open` calls `verify` itself then writes marker; `move/check_guard.py`, `check_move.py`, `rehearse.py`. |
 | 82 | Way back built and rehearsed; additions go to old without deleting old | fixed | Commit `a8ec63e`: `move/back.py`, `move/rehearse.py`; rehearsal checks new publish/change/delete, back, old objects retained and old server serves new bytes. |

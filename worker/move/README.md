@@ -63,8 +63,19 @@ Before: rehearse all of it with another database, bucket and address (`python mo
 8. Sign in, publish something, look at a private page and at the stats.
 
 To go back: close the new app first with
-`python move/move.py close --remote --d1 ID --bucket NAME` (or `--local`). `/` answers 503 with
-`Retry-After` again and the timer, clean-up and nightly export jobs do nothing. From the old Django
+`python move/move.py close --remote --d1 ID --bucket NAME` (or `--local`). In one D1 batch this sets
+`closed_at` and creates BEFORE INSERT/UPDATE/DELETE triggers on every table except `move_guard`
+(including tables found in `sqlite_master` at close time, skipping `sqlite_*`, `_cf_*`, `d1_*`), so a
+write that passed the Worker's earlier check cannot land after closing. `/` answers 503 with
+`Retry-After` again, writes refused by the triggers get the same 503 JSON form, and the timer,
+clean-up and nightly export jobs do nothing. Repeating `close` or `reopen` is harmless (`IF NOT
+EXISTS` triggers, drops only `_vpages_closed_*` triggers); `python move/move.py reopen
+--remote --d1 ID --bucket NAME` clears the marker and drops only those triggers in one batch, leaving
+existing triggers untouched. Closing does not stop reads or copy-back: `back.py`, exports and
+`restore.py` never look at these triggers. Checked against D1 limits: a batch counts as one query,
+its ~82 short statements are far below the 100 KB per-statement and 30 s batch limits, and the
+local D1 runtime executes the whole close batch atomically (a failed batch rolls back every
+statement, including the marker and triggers). From the old Django
 checkout with its `DATABASE_URL` and `FILE_STORE...`, run `back.py --dry-run` first and check its
 plan, then `back.py --apply` with the same new target flags (`--local --state DIR` or
 `--remote --d1 ID --bucket NAME`). It reads the live old database and new D1/R2, copies needed R2

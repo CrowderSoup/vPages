@@ -244,7 +244,11 @@ async function upload(request, env, ctx, token) {
 	if (request.method !== "PUT" && request.method !== "POST") return plain(405, "Method Not Allowed\n");
 	if (!/^[\w-]{43}$/.test(token)) return plain(404, "Not Found\n");
 	const begun = await inside(env, ctx, "upload", { body: token });
-	if (begun.status !== 200) return begun.status === 404 ? plain(404, "Not Found\n") : plain(begun.status === 503 ? 503 : 500, begun.status === 503 ? "Service Unavailable\n" : "Internal Server Error\n");
+	if (begun.status !== 200) {
+		if (begun.status === 404) return plain(404, "Not Found\n");
+		if (begun.status === 503) return new Response(begun.body, { status: 503, headers: { "content-type": begun.headers.get("content-type") ?? "text/plain; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "retry-after": begun.headers.get("retry-after") ?? "5" } });
+		return plain(500, "Internal Server Error\n");
+	}
 	const { id, key, most } = await begun.json();
 	return inTurn(request, most, async () => {
 		const body = await start(request, most);
@@ -257,7 +261,7 @@ async function upload(request, env, ctx, token) {
 			return plain(503, "Service Unavailable\n");
 		}
 		const done = await inside(env, ctx, "uploaded", { body: JSON.stringify({ id, key, size: body.length, sha256: digest }) });
-		if (done.status === 200 || done.status === 404) return new Response(done.body, { status: done.status, headers: { "content-type": done.headers.get("content-type"), "cache-control": "no-store", "x-content-type-options": "nosniff" } });
-		return plain(done.status === 503 ? 503 : 500, done.status === 503 ? "Service Unavailable\n" : "Internal Server Error\n");
+		if (done.status === 200 || done.status === 404 || done.status === 503) return new Response(done.body, { status: done.status, headers: { "content-type": done.headers.get("content-type"), "cache-control": "no-store", "x-content-type-options": "nosniff", ...(done.status === 503 ? { "retry-after": done.headers.get("retry-after") ?? "5" } : {}) } });
+		return plain(500, "Internal Server Error\n");
 	});
 }

@@ -28,6 +28,15 @@ priv fn respond(req: artery.Request) -> artery.Response needs { Db, Files, arter
     } catch {
         Stop { res } => res.clone(),
         artery.BindingError { binding, reason } => {
+            if reason.contains("app is closed") {
+                // The database's closed guard refused a write that passed the Worker's check before close.
+                let res = artery.Response.text(503, "{\"error\":{\"code\":\"unavailable\",\"message\":\"vPages is closed\"}}\n")
+                res.headers.set("content-type", "application/json")
+                res.headers.set("cache-control", "no-store")
+                res.headers.set("retry-after", "60")
+                res.log = "$binding: $reason"
+                return res
+            }
             let res = artery.Response.text(503, "Service Unavailable\n")
             res.headers.set("retry-after", "5")
             res.log = "$binding: $reason"

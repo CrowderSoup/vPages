@@ -65,6 +65,7 @@ class Site:
             except OSError: time.sleep(0.2)
         raise RuntimeError("old site didn't start")
     def start_new(self):
+        if self.log.closed: self.log = open(f"{T}/site-{self.port}.log", "a")
         for name in ["build", "dev", "worker.js", "previews.js", "cloudflare.config.ts", "migrations", "node_modules", "package.json"]:
             if not os.path.lexists(f"{STATE}/{name}"): os.symlink(f"{WORKER}/{name}", f"{STATE}/{name}")
         env = {k: v for k, v in os.environ.items() if not k.startswith("VPAGES_")}
@@ -225,8 +226,14 @@ print("seeded old", User.objects.count(), Project.objects.count(), ProjectFile.o
         r = site_new.get(PAGES, "/")
         ok("closed new app answers 503", r[0] == 503 and (r[1].get("retry-after") or "").isdigit(), r[:2])
         site_new.stop(); site_old.stop()
+        # An R2 object the database never names must not be copied back: the way back follows rows, not a bucket listing.
+        cli_env = {k: v for k, v in os.environ.items() if not k.startswith("VPAGES_")}
+        cli_env.pop("CLOUDFLARE_API_TOKEN", None)
+        cli_env |= {"VPAGES_DEV": "1", "VPAGES_ORIGIN": NEW, "VPAGES_PAGES_DOMAIN": PAGES, "VPAGES_ISSUER": f"http://localhost:{PORT + 2}"}
+        orphan = run(["npx", "--no-install", "cf", "r2", "objects", "put", "pages/orphan-never-referenced", "--bucket-name", "vpages-files", "--local", "--body", "orphan bytes"], cwd=STATE, env=cli_env, capture_output=True, text=True)
+        ok("unreferenced R2 object placed after close", orphan.returncode == 0, orphan.stderr[-500:])
         dry = run([sys.executable, "-B", f"{HERE}/back.py", *HERE_LOCAL, "--dry-run"], cwd=REPO, env=DJANGO, capture_output=True, text=True)
-        ok("back dry run plans the new publish, the changed page and the deletion", dry.returncode == 0 and "no changes made" in dry.stdout and "files +3" in dry.stdout and "projects +1" in dry.stdout and "copy 4 objects" in dry.stdout, (dry.returncode, dry.stdout, dry.stderr))
+        ok("back dry run plans the new publish, the changed page and the deletion, ignoring the R2 orphan", dry.returncode == 0 and "no changes made" in dry.stdout and "files +3" in dry.stdout and "projects +1" in dry.stdout and "copy 4 objects" in dry.stdout, (dry.returncode, dry.stdout, dry.stderr))
         # Dry run changed nothing.
         current_old = django("from apps.pages.models import Project, ProjectFile; print(Project.objects.count(), ProjectFile.objects.count())")
         ok("dry run leaves old Postgres unchanged", current_old == "5 8" or current_old.startswith("5 "), current_old)
@@ -235,6 +242,7 @@ print("seeded old", User.objects.count(), Project.objects.count(), ProjectFile.o
         # Old storage bytes were never deleted or overwritten.
         after_store = snapshot_store()
         ok("old storage kept every original object unchanged and gained the new ones", all(after_store.get(k) == v for k, v in before_store.items()) and len(after_store) > len(before_store), (len(before_store), len(after_store), [k for k in before_store if k not in after_store]))
+        ok("unreferenced R2 object was not copied back", "pages/orphan-never-referenced" not in after_store, sorted(after_store))
         old_restored = listing = set(after_store)
         site_old.start_old()
         def old_get(host, path):
@@ -251,6 +259,18 @@ print("seeded old", User.objects.count(), Project.objects.count(), ProjectFile.o
         ok("old private page still redirects a stranger", old_anon[0] == 302 and expected["secret-anon"][0] == 302 and urlsplit(old_anon[3]).path == "/auth/view/", old_anon[:2])
         seq = django("from django.db import connection\nwith connection.cursor() as c:\n c.execute(\"SELECT last_value FROM users_user_id_seq\"); print(c.fetchone()[0])")
         ok("old Postgres sequence continues from the new database", int(seq) >= 3, seq)
+        # Reopening the new app with the state that was just backed up still serves it.
+        ro = move("reopen", *HERE_LOCAL); ok("reopen after going back succeeds and drops guard triggers", ro.returncode == 0 and "Reopened vPages" in ro.stdout, ro.stdout + ro.stderr)
+        sqlite3 = __import__("sqlite3")
+        dbf = [q for q in glob.glob(f"{STATE}/.cloudflare/**/*.sqlite", recursive=True) if "metadata" not in q][0]
+        con = sqlite3.connect(dbf)
+        left = con.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE '_vpages_closed_%'").fetchone()[0]; con.close()
+        ok("reopen left no guard triggers", left == 0, left)
+        site_new.start_new()
+        def new_get(host, path):
+            st, hs, raw = site_new.get(host, path); return st, hs.get("content-type"), raw, hs.get("location")
+        ok("reopened new app still serves the new project", new_get(f"ann.{PAGES}", "/fresh/")[2] == expected["fresh"][2])
+        ok("reopened new app still serves the changed page and deleted project is gone", new_get(f"ann.{PAGES}", "/front/")[2] == expected["front"][2] and new_get(f"bob.{PAGES}", "/temp-old/")[0] == 404)
     finally:
         site_new.stop(); site_old.stop()
         run(["docker", "rm", "-f", PG_NAME])

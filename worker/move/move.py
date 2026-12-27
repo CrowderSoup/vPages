@@ -326,6 +326,23 @@ class Target:
         # Of several statements the local one only gives the last one's rows, so nothing here asks for more than that.
         return got[-1]["results"]["rows"]
 
+    def batch(self, statements):
+        """One D1 batch: all statements commit together or none do. Each is a plain SQL string."""
+        if not statements:
+            raise Failed("empty D1 batch")
+        payload = json.dumps([{"sql": q} for q in statements], ensure_ascii=False)
+        out, _ = self.cf("d1", "raw", self.d1, "--batch", payload)
+        got = parse_cf_json(out, "cf d1 raw --batch")
+        if not isinstance(got, list) or len(got) != len(statements):
+            raise Failed(f"cf d1 raw --batch: expected {len(statements)} result objects, got {len(got) if isinstance(got, list) else 'not a list'}")
+        for item in got:
+            if not isinstance(item, dict) or item.get("success") is not True:
+                raise Failed("cf d1 raw --batch: a statement did not answer with success true")
+            res = item.get("results")
+            if not isinstance(res, dict) or not isinstance(res.get("rows"), list):
+                raise Failed("cf d1 raw --batch: result has no rows array")
+        return got
+
     def tables(self):
         return [r[0] for r in self.sql("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
 
@@ -472,20 +489,71 @@ def open_app(a):
     print(f"Opened vPages at {now}; the Worker now serves it.")
 
 
+def qident(name):
+    return '"' + name.replace('"', '""') + '"'
+
+# Every table that holds app state, except move_guard itself. Read from sqlite_master at close time, so
+# tables added by later migrations are covered without a fixed list. A BEFORE trigger on each write
+# event aborts with one message that the Worker turns into its ordinary 503.
+GUARD_PREFIX = "_vpages_closed_"
+
+def guard_tables(to):
+    rows = to.sql("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+    return [r[0] for r in rows if r[0] != "move_guard" and not r[0].startswith(("sqlite_", "_cf_", "d1_"))]
+
+def guard_trigger_rows(to):
+    return [r[0] for r in to.sql("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE %s ORDER BY name" % literal(GUARD_PREFIX + "%"))]
+
+def guard_triggers(tables):
+    out = []
+    for t in tables:
+        table, name = qident(t), qident(t)
+        for op, tag in (("INSERT", "ins"), ("UPDATE", "upd"), ("DELETE", "del")):
+            trg = qident(f"{GUARD_PREFIX}{tag}_{t}")
+            out.append(f"CREATE TRIGGER IF NOT EXISTS {trg} BEFORE {op} ON {table} BEGIN SELECT RAISE(ABORT, 'app is closed'); END")
+    return out
+
+def drop_guard_triggers(to):
+    return [f"DROP TRIGGER IF EXISTS {qident(n)}" for n in guard_trigger_rows(to)]
+
 def close_app(a):
     to = Target(a)
     g = guard_of(to)
     if g is None or not g[0]:
         stop("The new vPages has not been opened yet; refusing to close it.", 1)
-    if g[1]:
-        print(f"vPages is already closed at {g[1]}")
-        return
-    now = when_text()
-    to.sql(f"UPDATE move_guard SET closed_at = {literal(now)} WHERE id = 1 AND opened_at IS NOT NULL AND closed_at IS NULL")
+    was = g[1]
+    now = was or when_text()
+    # One atomic batch: the closed marker and every guard trigger together. IF NOT EXISTS makes
+    # repeating close (also after lost output) harmless, and also adds guards for a new table.
+    to.batch([f"UPDATE move_guard SET closed_at = COALESCE(closed_at, {literal(now)}) WHERE id = 1 AND opened_at IS NOT NULL"] + guard_triggers(guard_tables(to)))
     g = guard_of(to)
-    if g is None or g[1] != now:
+    if g is None or not g[1]:
         stop("The closed marker could not be confirmed.", 2)
-    print(f"Closed vPages at {now}; the Worker answers 503 again and its jobs do nothing.")
+    if was:
+        print(f"vPages is already closed at {was}")
+        return
+    print(f"Closed vPages at {g[1]}; the Worker answers 503 again and its jobs do nothing.")
+
+def reopen_app(a):
+    to = Target(a)
+    g = guard_of(to)
+    if g is None or not g[0]:
+        stop("The new vPages has not been opened yet; refusing to reopen it.", 1)
+    was_closed = bool(g[1])
+    # One atomic batch: clear the marker and drop every guard trigger by our own prefix. Existing
+    # app triggers and tables are untouched. Idempotent, including after a lost answer.
+    statements = ["UPDATE move_guard SET closed_at = NULL WHERE id = 1 AND opened_at IS NOT NULL"] + drop_guard_triggers(to)
+    to.batch(statements)
+    g = guard_of(to)
+    if g is None or not g[0] or g[1]:
+        stop("The open marker could not be confirmed after reopen.", 2)
+    left = guard_trigger_rows(to)
+    if left:
+        stop(f"Reopen left guard triggers behind: {', '.join(left[:5])}", 2)
+    if was_closed:
+        print(f"Reopened vPages at {when_text()}; the Worker serves it again.")
+    else:
+        print("vPages is already open.")
 
 
 def apply_sequences(a, to, plan):
@@ -784,9 +852,10 @@ def main():
             x.add_argument("folder"); x.add_argument("mapping"); x.add_argument("--old"); x.add_argument("--old-at"); x.add_argument("--new"); x.add_argument("--only-pages", action="store_true")
         x.add_argument("--local", action="store_true"); x.add_argument("--remote", action="store_true"); x.add_argument("--d1"); x.add_argument("--bucket")
         x.add_argument("--state", default=f"{WORKER}/.cloudflare/state"); x.add_argument("--at-once", type=int, default=6)
-    x = s.add_parser("close"); x.add_argument("--local", action="store_true"); x.add_argument("--remote", action="store_true"); x.add_argument("--d1"); x.add_argument("--bucket"); x.add_argument("--state", default=f"{WORKER}/.cloudflare/state")
+    for name in ("close", "reopen"):
+        x = s.add_parser(name); x.add_argument("--local", action="store_true"); x.add_argument("--remote", action="store_true"); x.add_argument("--d1"); x.add_argument("--bucket"); x.add_argument("--state", default=f"{WORKER}/.cloudflare/state")
     a = p.parse_args(); os.umask(0o077)
-    try: {"unpack": unpack, "build": build, "load": load, "verify": verify, "open": open_app, "close": close_app}[a.do](a)
+    try: {"unpack": unpack, "build": build, "load": load, "verify": verify, "open": open_app, "close": close_app, "reopen": reopen_app}[a.do](a)
     except (Failed, OSError, ValueError) as err: stop(f"It stopped: {err}\n{'Do the same again: it goes on where it was.' if a.do == 'load' else ''}")
 
 

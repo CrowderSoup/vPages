@@ -57,7 +57,7 @@ Stopping anywhere before 3 changes nothing for readers. The timer deletes what i
 
 ## Moving, opening and exports
 
-Before the move is finalized `/` answers 503 with `Retry-After`, and the timer, clean-up and nightly export do nothing. `move/move.py open` runs full verification itself and writes the marker; `close` puts it back to 503 and jobs off before going back with `move/back.py`. `move/check_move.py` and `move/rehearse.py` cover the move, open, new writes, close, way back and live page comparison.
+Before the move is finalized `/` answers 503 with `Retry-After`, and the timer, clean-up and nightly export do nothing. `move/move.py open` runs full verification itself and writes the marker; `close` puts it back to 503 and jobs off before going back with `move/back.py`, and in one atomic D1 batch also creates BEFORE INSERT/UPDATE/DELETE guard triggers on every app table so a request that passed the Worker check before close cannot write afterwards. `reopen` drops exactly those triggers and clears the marker in one batch; both are idempotent. `dev/check_close.py` proves held requests, close under load, retries and R2 safety; `move/check_move.py` and `move/rehearse.py` cover the move, open, new writes, close, way back, reopening and live page comparison.
 
 The scheduled export at 03:00 UTC writes `exports/` in the bucket in `common/backup/FORMAT.md`. `move/restore.py` restores it into an empty D1 and the Worker serves the same pages and permissions byte for byte (`dev/check_export.py` checks this with `common/backup/check_export.py`).
 
