@@ -17,19 +17,25 @@ pub fn tidy(c: Ctx) -> artery.Response needs { Db, Files } fails { artery.Bindin
     if g.len() != 1 || g[0].text("opened_at").len() == 0 || g[0].text("closed_at").len() > 0 {
         return artery.Response.text(200, "0")
     }
-    // What has nothing to do with objects comes first, so that it goes on when the clean-up of objects refuses, as it does
-    // for as long as a large deleted project waits for someone to look.
+    // What has nothing to do with objects comes first, so that it goes on when the clean-up of objects refuses.
     let _ = Db.run("DELETE FROM sessions WHERE expires_at < ?", [int(c.now)])?
     let _ = Db.run("DELETE FROM waitlist_attempts WHERE at < ?", [int(c.now - 86400)])?
     let _ = Db.run("DELETE FROM outbox WHERE made_at < ?", [int(c.now - 172800)])?
     tidy_oauth(c)?
     fold_days(c)?
-    // Then objects: if that refuses or fails, no version or upload that names one is deleted either.
+    // Objects whose own row says why they go (a project deleted, a version replaced, an upload expired)
+    // go in bounded portions without the guard; each part is checked again right before deleting.
     let gone = sweep(c)?
     let _ = Db.run("DELETE FROM versions WHERE number = 0 AND made_at < ?", [int(c.now - LEFT_AFTER)])?
     let _ = Db.run("DELETE FROM versions WHERE dropped_at > 0 AND dropped_at < ? AND kept = 0 AND id NOT IN (SELECT current FROM projects)", [int(c.now - LEFT_AFTER)])?
     // Used ones stay a while so that sending to one again is refused, and not taken for a mistake in the address.
     let _ = Db.run("DELETE FROM uploads WHERE expires_at < ?", [int(c.now)])?
+    // Objects nobody knows are found only by listing the bucket. They still have the guard, checked once a day;
+    // a refusal there is reported then and does not undo the work above or ring every minute.
+    match sweep_unknown(c)? {
+        .Some(refused) => return refused,
+        .None => {},
+    }
     artery.Response.text(200, "$gone")
 }
 
@@ -40,22 +46,13 @@ priv fn clear_gone(keys_json: str) needs { Db } {
     } catch { artery.BindingError { .. } => false }
 }
 
-/// Deletes the bytes nothing uses any more. Candidates are read first, checked against the limits
-/// (more than 100 or 10% stops and reports), asked about again before marking, and checked once
-/// more right before a single R2 delete pass. Any read error, odd answer or mismatch changes
-/// nothing. Only the listed prefixes are ever considered; exports are not in reach.
+/// Deletes bytes named by object rows whose check_at came due and that no living row uses any more.
+/// Bounded to AT_ONCE per run, asked about again before marking and once more right before each R2
+/// delete pass. Any read error, odd answer or mismatch changes nothing. Only listed prefixes.
 priv fn sweep(c: Ctx) -> u64 needs { Db, Files } fails { artery.BindingError } {
     // Nothing is deleted while it is younger than a day, even if its check_at came due.
     let old_enough = c.now - 86400
-    let candidate_rows = Db.query("/* tidy-candidates */ SELECT key FROM objects WHERE $SWEEP_PREFIXES AND check_at > 0 AND check_at <= ? AND made_at <= ? AND gone = 0 AND NOT $USED ORDER BY key", [int(c.now), int(old_enough)])?
-    let total_rows = Db.query("/* tidy-total */ SELECT COUNT(*) AS n FROM objects WHERE $SWEEP_PREFIXES", [])?
-    if total_rows.len() != 1 || total_rows[0].is_null("n") {
-        fail artery.BindingError { binding: "clean-up", reason: "the object count answer is missing or odd; refusing" }
-    }
-    let total = total_rows[0].int("n")
-    if total < 0 {
-        fail artery.BindingError { binding: "clean-up", reason: "the object count is negative; refusing" }
-    }
+    let candidate_rows = Db.query("/* tidy-candidates */ SELECT key FROM objects WHERE $SWEEP_PREFIXES AND check_at > 0 AND check_at <= ? AND made_at <= ? AND gone = 0 AND NOT $USED ORDER BY key LIMIT ?", [int(c.now), int(old_enough), int(AT_ONCE.to_i64())])?
     let keys: Vec<str> = []
     for r in candidate_rows {
         let k = r.text("key")
@@ -65,9 +62,6 @@ priv fn sweep(c: Ctx) -> u64 needs { Db, Files } fails { artery.BindingError } {
         keys.push(k)
     }
     let count = keys.len().to_i64()
-    if count > 100 || (total > 0 && count * 10 > total) {
-        fail artery.BindingError { binding: "clean-up", reason: "clean-up would delete $count of $total objects, above 100 or 10%; refusing and reporting" }
-    }
     if count == 0 {
         // Used objects whose check_at came due are marked checked without touching bytes.
         let _ = Db.run("UPDATE objects SET check_at = 0 WHERE $SWEEP_PREFIXES AND check_at > 0 AND check_at <= ? AND gone = 0 AND $USED", [int(c.now)])?
@@ -95,8 +89,17 @@ priv fn sweep(c: Ctx) -> u64 needs { Db, Files } fails { artery.BindingError } {
             fail artery.BindingError { binding: "clean-up", reason: "marking returned another key; refusing" }
         }
     }
-    // Last look before any bytes are deleted.
-    let claimed_rows = Db.query("/* tidy-claimed */ SELECT key FROM objects WHERE key IN (SELECT value FROM json_each(?)) AND $SWEEP_PREFIXES AND gone = 1 AND check_at > 0 AND check_at <= ? AND made_at <= ? AND NOT $USED ORDER BY key", [text(keys_json.clone()), int(c.now), int(old_enough)])?
+    // Last look before any bytes are deleted. A read error here clears the marks before failing.
+    let claimed_opt: Result<Vec<artery.Row>, artery.BindingError> = try {
+        .Ok(Db.query("/* tidy-claimed */ SELECT key FROM objects WHERE key IN (SELECT value FROM json_each(?)) AND $SWEEP_PREFIXES AND gone = 1 AND check_at > 0 AND check_at <= ? AND made_at <= ? AND NOT $USED ORDER BY key", [text(keys_json.clone()), int(c.now), int(old_enough)])?)
+    } catch { artery.BindingError { binding, reason } => {
+        clear_gone(keys_json.clone());
+        .Err(artery.BindingError { binding: binding, reason: reason })
+    } }
+    let claimed_rows = match claimed_opt {
+        .Ok(rows) => rows,
+        .Err(e) => fail e,
+    }
     if claimed_rows.len().to_i64() != count {
         clear_gone(keys_json.clone())
         fail artery.BindingError { binding: "clean-up", reason: "the final claimed check returned ${claimed_rows.len()} of $count; refusing" }
@@ -122,8 +125,67 @@ priv fn sweep(c: Ctx) -> u64 needs { Db, Files } fails { artery.BindingError } {
             n
         },
         .Err(e) => {
-            clear_gone(keys_json.clone())
+            clear_gone(keys_json.clone());
             fail e
         },
     }
+}
+
+/// Finds R2 objects in the cleanup prefixes that have no row in objects at all. Once a day: the
+/// guard (more than 100 or 10% of all checked) refuses them in one report, without touching them
+/// and without failing the timer every minute.
+priv fn sweep_unknown(c: Ctx) -> Option<artery.Response> needs { Db, Files } fails { artery.BindingError } {
+    let last_rows = Db.query("SELECT unknown_checked_at FROM tidy_state WHERE id = 1 LIMIT 1", [])?
+    let mut_last: i64 = 0
+    if last_rows.len() > 0 { mut_last = last_rows[0].int("unknown_checked_at") }
+    if mut_last > 0 && c.now - mut_last < 86400 { return .None }
+    let bucket_keys: Vec<str> = []
+    let old_keys: Vec<str> = []
+    let old_cut_ms = (c.now - 86400) * 1000
+    for prefix in ["pages/", "uploads/", "profiles/", "previews/"] {
+        let cursor = ""
+        let done = false
+        while !done {
+            let page = Files.list(artery.R2List { prefix: prefix.clone(), cursor: cursor.clone(), limit: 1000, delimiter: "" })?
+            for obj in page.objects {
+                let k = obj.key.clone()
+                bucket_keys.push(k.clone())
+                if obj.uploaded.to_i64() > 0 && obj.uploaded.to_i64() <= old_cut_ms {
+                    old_keys.push(k)
+                }
+            }
+            if page.truncated && page.cursor.len() > 0 && page.cursor != cursor {
+                cursor = page.cursor.clone()
+            } else { done = true }
+        }
+    }
+    let unknown: Vec<str> = []
+    let checked = bucket_keys.len().to_i64()
+    let at: u64 = 0
+    while at < bucket_keys.len() {
+        let end: u64 = if at + 100 > bucket_keys.len() { bucket_keys.len() } else { at + 100 }
+        let chunk: Vec<str> = []
+        let i = at
+        while i < end { chunk.push(bucket_keys[i].clone()); i += 1 }
+        let known_rows = Db.query("SELECT key FROM objects WHERE key IN (SELECT value FROM json_each(?))", [text(json_texts(chunk.clone()))])?
+        let known: Vec<str> = []
+        for r in known_rows { known.push(r.text("key")) }
+        for k in chunk {
+            if !known.contains(k.clone()) && old_keys.contains(k.clone()) { unknown.push(k.clone()) }
+        }
+        at = end
+    }
+    let count = unknown.len().to_i64()
+    if count > 100 || (checked > 0 && count * 10 > checked) {
+        let _ = Db.run("INSERT INTO tidy_state (id, unknown_checked_at, unknown_alert_at, unknown_count, unknown_total) VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET unknown_checked_at = excluded.unknown_checked_at, unknown_alert_at = excluded.unknown_alert_at, unknown_count = excluded.unknown_count, unknown_total = excluded.unknown_total", [int(c.now), int(c.now), int(count), int(checked)])?
+        let res = artery.Response.text(409, "clean-up would delete $count of $checked unknown objects, above 100 or 10%; refusing and reporting")
+        return .Some(res)
+    }
+    for k in unknown.clone() {
+        // Right before deleting, make sure no row has appeared for it.
+        let rows = Db.query("SELECT 1 AS y FROM objects WHERE key = ? LIMIT 1", [text(k.clone())])?
+        if rows.len() == 0 { Files.delete(k.clone())? }
+    }
+    let _ = Db.run("INSERT INTO tidy_state (id, unknown_checked_at, unknown_alert_at, unknown_count, unknown_total) VALUES (1, ?, 0, ?, ?) ON CONFLICT(id) DO UPDATE SET unknown_checked_at = excluded.unknown_checked_at, unknown_count = excluded.unknown_count, unknown_total = excluded.unknown_total", [int(c.now), int(count), int(checked)])?
+    .None
 }
