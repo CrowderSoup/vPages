@@ -12,7 +12,7 @@ python move/move.py open plan export mapping.json --local --old-export "COMMAND"
 python move/move.py verify plan export mapping.json --only-pages --old https://vpages.site --new http://localhost:8820
 ```
 
-`move.py` needs Python 3.12 or newer, `npm ci` in this project, and nothing else. `--local` is the database and bucket of `cf dev` (`--state` for another place). `--remote` works with your own Cloudflare sign-in. **The tar, the export and the plan hold private pages and email addresses**: keep them off shared disks and delete them afterwards.
+`move.py` needs Python 3.12 or newer, `npm ci` in this project, and nothing else. `--local` is the database and bucket of `cf dev` (`--state` for another place). `--remote` works with your own Cloudflare sign-in. **The tar, the export and the plan hold private pages and email addresses.** Do all of it in the shell of `python3 ../../vSuite-blood/common/backup/private.py`: its folder (`$PRIVATE`, for nobody else) is removed when you leave it, also after an error, Ctrl-C or a closed terminal. What `unpack` and `build` leave half done they remove themselves, and `open` keeps its copy of the old database only while it compares.
 
 `mapping.json` says who people are at the sign-in server. An `email` replaces the old one, also where pages are shared with it (not on the waitlist):
 

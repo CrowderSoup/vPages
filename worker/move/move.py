@@ -35,8 +35,10 @@ def write(path, data):
     with open(path, "w", encoding="utf-8") as f: json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
 def secs(iso): return int(datetime.datetime.fromisoformat(iso).timestamp()) if iso else 0
 def address(raw): return (raw or "").strip().lower()
+MADE = []  # What this run is filling. main() removes it when the run doesn't end well: it has people's data in it.
 def own_folder(path, what):
     if os.path.exists(path) and os.listdir(path): stop(f"{path} isn't empty. Give {what} a folder of its own.")
+    MADE.append(path)
     os.makedirs(path, mode=0o700, exist_ok=True); os.chmod(path, 0o700)
 
 
@@ -479,22 +481,22 @@ def still_the_same(a):
     Someone may have published after the export in a.folder, or that may be the one of a rehearsal."""
     e = Export(a.folder)
     with tempfile.TemporaryDirectory(prefix="live-", dir=a.plan) as t:
-        with open(f"{HERE}/export.py", "rb") as program, open(f"{t}/live.tar", "wb") as tar:
-            r = subprocess.run(shlex.split(a.old_export), input=f'ASKED = "{asked}"\n'.encode() + program.read(), stdout=tar, stderr=subprocess.PIPE)
         # Only an export.py that runs now can give this back. A tar from before can't, however alike it is.
         asked = secrets.token_hex(16)
+        with open(f"{HERE}/export.py", "rb") as program, open(f"{t}/live.tar", "wb") as tar:
+            r = subprocess.run(shlex.split(a.old_export), input=f'ASKED = "{asked}"\n'.encode() + program.read(), stdout=tar, stderr=subprocess.PIPE)
         if r.returncode: stop(f"The old database couldn't be exported, so nothing was opened: {r.stderr.decode('utf-8', 'replace').strip()[-500:]}")
         live = unpack(argparse.Namespace(tar=f"{t}/live.tar", folder=f"{t}/live"))
-        if live.about.get("read_only") is not True: stop("The old database still takes changes. Make it read-only first (README.md); nothing was opened.", 1)
-        other = [n for n in sorted({*e.rows, *live.rows}) if e.rows.get(n) != live.rows.get(n)]
         if live.about.get("asked") != asked:
             age = (datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(live.about["at"])).total_seconds()
             stop(f"--old-export gave an export that was made earlier, at {live.about['at']} ({age / 60:.0f} minutes ago), not one of the old database as it is now. It has to run the export.py that it gets on stdin. Nothing was opened.", 1)
+        if live.about.get("read_only") is not True: stop("The old database still takes changes. Make it read-only first (README.md); nothing was opened.", 1)
+        other = [n for n in sorted({*e.rows, *live.rows}) if e.rows.get(n) != live.rows.get(n)]
         if live.objects != e.objects or live.lost != e.lost: other.append("the files in storage")
         if live.sequences != e.sequences: other.append("sequences")
+        print(f"compared with {live.about.get('database') or 'the old database'} as it was at {live.about['at']}")
         if other: stop(f"The old site changed after the export that was moved: {', '.join(other)}. Nothing was opened. Export, build and load again (README.md).", 1)
 
-        print(f"compared with {live.about.get('database') or 'the old database'} as it was at {live.about['at']}")
 
 def open_app(a):
     # Explicitly open only after the full data verification passes itself; no force flag.
@@ -884,8 +886,15 @@ def main():
     for name in ("close", "reopen"):
         x = s.add_parser(name); x.add_argument("--local", action="store_true"); x.add_argument("--remote", action="store_true"); x.add_argument("--d1"); x.add_argument("--bucket"); x.add_argument("--state", default=f"{WORKER}/.cloudflare/state")
     a = p.parse_args(); os.umask(0o077)
+    def told(number, _): raise KeyboardInterrupt
+    for s in (signal.SIGTERM, signal.SIGHUP): signal.signal(s, told)
     try: {"unpack": unpack, "build": build, "load": load, "verify": verify, "open": open_app, "close": close_app, "reopen": reopen_app}[a.do](a)
     except (Failed, OSError, ValueError) as err: stop(f"It stopped: {err}\n{'Do the same again: it goes on where it was.' if a.do == 'load' else ''}")
+    except KeyboardInterrupt: stop("Stopped.", 130)
+    finally:
+        if sys.exc_info()[0]:
+            for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP): signal.signal(s, signal.SIG_IGN)
+            for path in MADE: shutil.rmtree(path, ignore_errors=True)
 
 
 if __name__ == "__main__": main()
