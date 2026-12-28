@@ -12,6 +12,14 @@ Findings are in `vSuite-blood/reviews/2026-12-27.md`.
 | M15 | fixed: `restore.py` b583784, `move.py` 072c238 | rows end at a newline only |
 | M3 | runbook, commit b583784 | `README.md`, step 7 |
 | M16 | half fixed, commit eb2436c | `app/tidy.blood`: sessions, waitlist attempts, outbox, OAuth and the day's stats go on while the clean-up of objects refuses |
+| M1, more | commit 183e0f4 | `open` only takes an export made for it just now; an earlier one, also of a read-only database, is refused with its age |
+| M19 | commit 937e803 | `unpack`, `build` and `open` leave nothing behind; the rest is done in the shell of `common/backup/private.py` |
+| M14 | commit cf22c41 | `move/restore.py`, shared part in `common/backup/restore.py`; rehearsed from the encrypted backup alone |
+
+**M16, for Aaron to decide (not built):** when clean-up refuses, its report says how many objects it would delete. You look, and run
+`python3 move/move.py confirm-deletes N --remote --d1 ID` with that number. It writes the number and the time in one row. The next
+clean-up may delete once, if it is within 24 hours and not more than N objects, and removes the row. Every other check stays.
+It is the same idea as `backup.py confirm-missing`. Without a yes, large deletes keep refusing every night and only cost storage.
 
 Proofs: `move/rehearse.py` (the whole way there and back, 36 checks) passes on c14a5d3 and again on eb2436c; with the old `move.py` and `back.py` 6 checks fail, for
 M1 (twice), M6 (twice), M11 and M17. `dev/check_cleanup.py`, `move/check_sequences.py`, `check_guard.py`, `check_load_safety.py` and `check_cf_shapes.py`

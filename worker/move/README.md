@@ -128,6 +128,8 @@ sequence and file back into a new, empty D1 and bucket, compares all of it, and 
 `vSuite-blood/common/backup/README.md`, "Restoring an app to Cloudflare". For step 4 there: `VPAGES_D1_ID`, `VPAGES_BUCKET`, and the secrets
 `SIGNING_KEY`, `OIDC_CLIENT_SECRET` and `RESEND_KEY` (`deploy.env.sample`). With a new `SIGNING_KEY` everyone signs in again. Sessions,
 uploads nobody published and the day's salt aren't in the export.
+**Take back again what was taken back after that night**, before the name points there: a page that was made private or no longer shared is
+public or shared again. Ask the people who use it.
 
 `python dev/check_export.py` rehearses it: export, encrypted backup, everything else lost, restore, every row, sequence and byte
 compared, and the same public, private, shared, renamed and profile pages served.
