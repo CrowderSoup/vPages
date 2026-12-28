@@ -7,11 +7,13 @@ the new app, goes back with move/back.py without deleting old storage, and compa
 Needs docker and a Python with the Django app's dependencies, run from the repository root:
     ../vPages/.venv/bin/python -B worker/move/rehearse.py
 """
-import base64, concurrent.futures, glob, hashlib, http.client, http.server, json, os, re, secrets, shlex, shutil, signal, sqlite3, subprocess, sys, tempfile, threading, time, uuid
+import base64, concurrent.futures, glob, hashlib, http.client, http.server, json, os, re, secrets, shlex, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time, uuid
 from urllib.parse import parse_qs, quote, urlencode, urlsplit, unquote
 
 HERE = os.path.dirname(os.path.abspath(__file__)); WORKER = os.path.dirname(HERE); REPO = os.path.dirname(WORKER)
-PG_NAME, PG_PORT = "vpages-rehearse", 55434
+def free_port():
+    with socket.socket() as x: x.bind(("127.0.0.1", 0)); return x.getsockname()[1]
+PG_NAME, PG_PORT = "vpages-rehearse", free_port()
 PORT = int(os.environ.get("VPAGES_REHEARSE_PORT") or 8850)
 OLD_PORT = PORT + 1
 OLD, NEW = f"http://localhost:{OLD_PORT}", f"http://localhost:{PORT}"
@@ -210,7 +212,7 @@ print("seeded old", User.objects.count(), Project.objects.count(), ProjectFile.o
         v = move("verify", f"{T}/plan", f"{T}/export", f"{T}/who.json", *HERE_LOCAL); ok("verify new database, storage and sequences before open", v.returncode == 0 and "Everything is the same." in v.stdout, v.stdout + v.stderr)
         # What open runs itself: export.py in the old app, here in this checkout.
         live = shlex.join(["env", "-C", REPO, *(f"{k}={v}" for k, v in DJANGO.items()), sys.executable, "-B", "-"])
-        def open_(): return move("open", f"{T}/plan", f"{T}/export", f"{T}/who.json", *HERE_LOCAL, "--old-export", live)
+        def open_(command=live): return move("open", f"{T}/plan", f"{T}/export", f"{T}/who.json", *HERE_LOCAL, "--old-export", command)
         def marker():
             with_ = new_db()
             try: return with_.execute("SELECT COUNT(*) FROM move_guard").fetchone()[0]
@@ -219,8 +221,28 @@ print("seeded old", User.objects.count(), Project.objects.count(), ProjectFile.o
         if marker():
             print("the old code opened here; the marker is taken away to go on", flush=True)
             sq = new_db(); sq.execute("DELETE FROM move_guard"); sq.commit(); sq.close()
-        django("from apps.pages.models import Project\nProject.objects.filter(slug='stats-site').update(title='published after the export')")
+        def refused(name, o, words):
+            ok(name, o.returncode == 1 and words in o.stderr and marker() == 0 and os.listdir(f"{T}/plan") == before, (o.returncode, o.stdout, o.stderr, marker(), os.listdir(f"{T}/plan")))
+            if marker():
+                sq = new_db(); sq.execute("DELETE FROM move_guard"); sq.commit(); sq.close()
+        before = os.listdir(f"{T}/plan")
+        # The export of a rehearsal, or of an hour ago: read-only, and the same as what was moved. Then someone publishes.
         role(True)
+        with open(f"{T}/old.tar", "wb") as f: need(subprocess.run(shlex.split(live), stdin=open(f"{HERE}/export.py", "rb"), stdout=f, stderr=subprocess.PIPE), "the older export")
+        refused("M1 open refuses an export that was made earlier, and says how old it is", open_(f"cat {T}/old.tar"), "minutes ago")
+        role(False); django("from apps.pages.models import Project\nProject.objects.filter(slug='stats-site').update(title='published after the export')")
+        role(True)
+        refused("M1 and also when something was published after that export", open_(f"cat {T}/old.tar"), "made earlier")
+        # M19: told to stop while the old database is being copied, and a tar that is damaged halfway.
+        slow = shlex.join(["sh", "-c", f"head -c 200000 {T}/old.tar; touch {T}/halfway; exec sleep 60"])
+        p = subprocess.Popen([sys.executable, "-B", f"{HERE}/move.py", "open", f"{T}/plan", f"{T}/export", f"{T}/who.json", *HERE_LOCAL, "--old-export", slow], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        while not os.path.exists(f"{T}/halfway") and p.poll() is None: time.sleep(0.1)
+        during = [n for n in os.listdir(f"{T}/plan") if n not in before]; mode = [os.stat(f"{T}/plan/{n}").st_mode & 0o777 for n in during]
+        p.send_signal(signal.SIGTERM); p.communicate(timeout=20)
+        ok("M19 open leaves nothing of the old database behind when it is stopped", p.returncode == 130 and mode == [0o700] and os.listdir(f"{T}/plan") == before and marker() == 0, (p.returncode, during, mode, os.listdir(f"{T}/plan")))
+        whole = open(f"{T}/old.tar", "rb").read(); open(f"{T}/bad.tar", "wb").write(whole[:len(whole) // 2])
+        bad = move("unpack", f"{T}/bad.tar", f"{T}/bad"); full = move("unpack", f"{T}/old.tar", f"{T}/export")
+        ok("M19 unpack leaves nothing of a damaged tar, and never touches a folder that was there", bad.returncode == 2 and not os.path.exists(f"{T}/bad") and full.returncode == 2 and os.path.exists(f"{T}/export/export.json"), (bad.returncode, bad.stderr, full.returncode))
         o = open_(); ok("M1 open refuses when something was published after the export", o.returncode == 1 and "changed after the export" in o.stderr and marker() == 0, (o.returncode, o.stdout, o.stderr, marker()))
         if marker():
             sq = new_db(); sq.execute("DELETE FROM move_guard"); sq.commit(); sq.close()

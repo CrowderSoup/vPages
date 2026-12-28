@@ -5,7 +5,8 @@ in the live container, where the app may not write anyway:
 
     docker exec -i <web container> python - < move/export.py > export.tar
 
-or, in a checkout of the Django app, with DATABASE_URL and FILE_STORE... pointing at a restored copy:
+`move.py open` runs it like that too, with a line `ASKED = "..."` in front that comes back in export.json: so it knows the
+export was made for it. Or, in a checkout of the Django app, with DATABASE_URL and FILE_STORE... pointing at a restored copy:
 
     python - < worker/move/export.py > export.tar
 
@@ -105,7 +106,7 @@ def main():
         new = {f.attname for f in model._meta.concrete_fields} - set(take.split()) - set(leave.split())
         if new: sys.exit(f"{model.__name__} has columns this doesn't know: {', '.join(sorted(new))}. Nothing was exported.")
     began = time.time()
-    read_only = read_only_now()
+    read_only, where = read_only_now(), "{NAME} at {HOST}:{PORT}".format(**connection.settings_dict)
     rows, left, at, sequences = read_rows()
     connection.close()
     say(f"rows: {', '.join(f'{len(v)} {k}' for k, v in rows.items())} ({time.time() - began:.1f} s)")
@@ -131,7 +132,7 @@ def main():
         for name, list_ in rows.items(): add(f"{name}.json", json.dumps(list_, ensure_ascii=False, indent=0).encode())
         add("sequences.json", json.dumps(sequences, ensure_ascii=False, indent=1).encode())
         # Last, so that a tar without it is one that was cut off.
-        add("export.json", json.dumps({"format": 1, "at": at.isoformat(), "read_only": read_only, "public_url": settings.PUBLIC_URL, "admins": sorted(settings.ADMIN_HANDLES),
+        add("export.json", json.dumps({"format": 1, "at": at.isoformat(), "asked": globals().get("ASKED", ""), "database": where, "read_only": read_only, "public_url": settings.PUBLIC_URL, "admins": sorted(settings.ADMIN_HANDLES),
             "counts": {k: len(v) for k, v in rows.items()}, "left_out": left, "objects": objects, "missing": missing, "sequences": len(sequences)}, ensure_ascii=False, indent=1).encode())
     out.close()
     say(f"files: {len(objects)} read, {len(written)} different ones, {size} bytes ({time.time() - began:.1f} s in all)")

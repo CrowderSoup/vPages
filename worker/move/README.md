@@ -50,7 +50,7 @@ ALTER ROLE <the app's role> IN DATABASE <the database> SET default_transaction_r
 SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '<the app''s role>' AND pid <> pg_backend_pid();
 ```
 
-`open` never trusts the export it is given. It runs `export.py` itself against the live old database, with the command in `--old-export` (the same one as in step 2, without `<` and `>`: `open` gives it the program and takes the tar), and refuses unless the old app's role is read-only and every row, file and sequence is still what was moved. So somebody's late publish, or the export of a rehearsal, stops it.
+`open` never trusts the export it is given. It runs `export.py` itself against the live old database, with the command in `--old-export` (the same one as in step 2, without `<` and `>`: `open` gives it the program and takes the tar), and refuses unless that export was made for this very `open`, the old app's role is read-only, and every row, file and sequence is still what was moved. So somebody's late publish, the export of a rehearsal, or a tar from earlier stops it: `open` sends a number along that only an `export.py` running now can give back. What it can't know is whether the command reaches the live server or a copy of it, so it says which database, address and time it compared with. Read that line.
 
 Before: rehearse all of it with another database, bucket and address (`python move/rehearse.py`). Have the mapping ready, and an empty D1 with the migrations and an empty bucket for the real one. The Worker answers 503 to everything and its timer does nothing until the explicit `open` below.
 

@@ -10,7 +10,7 @@ It ends with 0 when all is well, 1 when something is different or missing, 2 whe
 FOLDER and PLAN hold private pages and email addresses. `build` names people and files it has a question about; load and
 verify only print numbers, and put the details in a file in PLAN.
 """
-import argparse, base64, concurrent.futures, datetime, glob, hashlib, http.client, json, os, re, shutil, shlex, sqlite3, ssl, subprocess, sys, tarfile, tempfile, threading, time
+import argparse, base64, concurrent.futures, datetime, glob, hashlib, http.client, json, os, re, secrets, shutil, shlex, signal, sqlite3, ssl, subprocess, sys, tarfile, tempfile, threading, time
 from urllib.parse import quote, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__)); WORKER = os.path.dirname(HERE)
@@ -480,15 +480,21 @@ def still_the_same(a):
     e = Export(a.folder)
     with tempfile.TemporaryDirectory(prefix="live-", dir=a.plan) as t:
         with open(f"{HERE}/export.py", "rb") as program, open(f"{t}/live.tar", "wb") as tar:
-            r = subprocess.run(shlex.split(a.old_export), stdin=program, stdout=tar, stderr=subprocess.PIPE)
+            r = subprocess.run(shlex.split(a.old_export), input=f'ASKED = "{asked}"\n'.encode() + program.read(), stdout=tar, stderr=subprocess.PIPE)
+        # Only an export.py that runs now can give this back. A tar from before can't, however alike it is.
+        asked = secrets.token_hex(16)
         if r.returncode: stop(f"The old database couldn't be exported, so nothing was opened: {r.stderr.decode('utf-8', 'replace').strip()[-500:]}")
         live = unpack(argparse.Namespace(tar=f"{t}/live.tar", folder=f"{t}/live"))
         if live.about.get("read_only") is not True: stop("The old database still takes changes. Make it read-only first (README.md); nothing was opened.", 1)
         other = [n for n in sorted({*e.rows, *live.rows}) if e.rows.get(n) != live.rows.get(n)]
+        if live.about.get("asked") != asked:
+            age = (datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(live.about["at"])).total_seconds()
+            stop(f"--old-export gave an export that was made earlier, at {live.about['at']} ({age / 60:.0f} minutes ago), not one of the old database as it is now. It has to run the export.py that it gets on stdin. Nothing was opened.", 1)
         if live.objects != e.objects or live.lost != e.lost: other.append("the files in storage")
         if live.sequences != e.sequences: other.append("sequences")
         if other: stop(f"The old site changed after the export that was moved: {', '.join(other)}. Nothing was opened. Export, build and load again (README.md).", 1)
 
+        print(f"compared with {live.about.get('database') or 'the old database'} as it was at {live.about['at']}")
 
 def open_app(a):
     # Explicitly open only after the full data verification passes itself; no force flag.
