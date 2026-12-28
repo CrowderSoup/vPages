@@ -24,22 +24,7 @@ def raises_failed(fn, has=None):
     except Exception as e: return False
     return False
 
-def odd_restore():
-    """M15: a title with U+2028, U+2029 and U+0085, which JSON leaves as they are, is one row of a nightly export."""
-    spec = importlib.util.spec_from_file_location("vpages_restore", f"{HERE}/restore.py"); restore = importlib.util.module_from_spec(spec); spec.loader.exec_module(restore)
-    title = "a\u2028b\u2029c\u0085d"; piece = json.dumps({"id": "p", "title": title}, ensure_ascii=False).encode() + b"\n"
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as root:
-        os.makedirs(f"{root}/exports/r1"); open(f"{root}/exports/r1/projects.ndjson", "wb").write(piece)
-        tables = [{"table": t, "rows": 0, "row_digest": "a" * 64, "pieces": []} for t in sorted(restore.REQUIRED - {"projects"})]
-        tables.append({"table": "projects", "rows": 1, "row_digest": "a" * 64, "pieces": [{"key": "exports/r1/projects.ndjson", "rows": 1, "bytes": len(piece), "file_sha256": restore.sha(piece)}]})
-        m = json.dumps({"version": 2, "run": "r1", "created_at": "2026-12-27T03:00:00Z", "rows": 1, "tables": tables}).encode(); open(f"{root}/exports/r1/manifest.json", "wb").write(m)
-        json.dump({"run": "r1", "manifest": "exports/r1/manifest.json", "manifest_sha256": restore.sha(m)}, open(f"{root}/exports/latest.json", "w"))
-        try: got = restore.read_export(root)[1]["projects"]
-        except SystemExit: got = "refused"
-    ok("M15 a restored title keeps its line separators", got == [{"id": "p", "title": title}], got)
-
 def main():
-    odd_restore()
     # --- move.py Target.sql (cf d1 raw) -----------------------------------------------------
     good = b'[{"success":true,"results":{"rows":[[1],["x"]]},"meta":{}}]'
     t = FakeTarget([(good, b"")])

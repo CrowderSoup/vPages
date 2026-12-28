@@ -100,8 +100,8 @@ write that passed the Worker's earlier check cannot land after closing. `/` answ
 clean-up and nightly export jobs do nothing. Repeating `close` or `reopen` is harmless (`IF NOT
 EXISTS` triggers, drops only `_vpages_closed_*` triggers); `python move/move.py reopen
 --remote --d1 ID --bucket NAME` clears the marker and drops only those triggers in one batch, leaving
-existing triggers untouched. Closing does not stop reads or copy-back: `back.py`, exports and
-`restore.py` never look at these triggers. Checked against D1 limits: a batch counts as one query,
+existing triggers untouched. Closing does not stop reads or copy-back: `back.py` and exports
+never look at these triggers. Checked against D1 limits: a batch counts as one query,
 its ~82 short statements are far below the 100 KB per-statement and 30 s batch limits, and the
 local D1 runtime executes the whole close batch atomically (a failed batch rolls back every
 statement, including the marker and triggers). From the old Django
@@ -119,12 +119,18 @@ profile, large-file and statistics projects are moved, the new app is opened, so
 published, a page changed and a project deleted, then the app is closed, `back.py` goes back, and
 old and new pages, permissions and storage are compared.
 
-The nightly export is `exports/` in the Worker's bucket in `common/backup/FORMAT.md`. Restore it
-into an empty local D1 with `python move/restore.py EXPORT_ROOT --state DIR` (or `--sqlite FILE`)
-after copying the bucket's page objects; it verifies the manifest/pieces, loads every row and
-sequence, and checks foreign keys and every row afterwards. `python dev/check_export.py` proves
-the export with `common/backup/check_export.py` and restores it into an empty place that serves the
-same public, private, shared, renamed and profile pages byte for byte.
+The nightly export is `exports/` in the Worker's bucket in `common/backup/FORMAT.md`.
+
+## Back from the backup
+
+When the D1 or the bucket is lost: `python3 move/restore.py --backup FOLDER --target d1=ID,bucket=NAME --identity KEY` brings every row,
+sequence and file back into a new, empty D1 and bucket, compares all of it, and only then opens. The form and the runbook are in
+`vSuite-blood/common/backup/README.md`, "Restoring an app to Cloudflare". For step 4 there: `VPAGES_D1_ID`, `VPAGES_BUCKET`, and the secrets
+`SIGNING_KEY`, `OIDC_CLIENT_SECRET` and `RESEND_KEY` (`deploy.env.sample`). With a new `SIGNING_KEY` everyone signs in again. Sessions,
+uploads nobody published and the day's salt aren't in the export.
+
+`python dev/check_export.py` rehearses it: export, encrypted backup, everything else lost, restore, every row, sequence and byte
+compared, and the same public, private, shared, renamed and profile pages served.
 
 ## How long it takes
 
