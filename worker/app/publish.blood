@@ -215,7 +215,9 @@ priv fn make_project(c: Ctx, id: str, slug: str, version: i64, count: u64, title
 priv fn why_not(c: Ctx, version: i64, base: i64, files: Vec<Entry>) needs { Db } fails { Refused, artery.BindingError } {
     let used: Vec<artery.Row> = Db.query("SELECT f.path FROM version_files f LEFT JOIN uploads u ON u.id = f.upload AND u.person = ?1 AND u.key = f.key AND u.consumed_at = 0 AND u.expires_at > ?3 WHERE f.version = ?2 AND f.upload IS NOT NULL AND u.id IS NULL ORDER BY f.path LIMIT 1", [int(c.person.id), int(version), int(c.now)])?
     let full = Db.query("SELECT $STORED AS n, (SELECT COUNT(*) FROM version_files WHERE version = ?2) AS have", [int(c.person.id), int(version), int(base)])?[0].clone()
+    let _ = Db.run("INSERT OR IGNORE INTO tidy_explained (key, at) SELECT DISTINCT key, -1 FROM version_files WHERE version = ?", [int(version)])?
     let _ = Db.run("DELETE FROM versions WHERE id = ? AND number = 0", [int(version)])?
+    tidy_finish_pending()?
     if used.len() > 0 { fail Refused { why: "${used[0].text("path")}: that upload is missing, expired, or has not been uploaded yet." } }
     if full.int("n") > MAX_PERSON { fail Refused { why: "This would put you over the per-user size cap." } }
     if full.int("have") != files.len().to_i64() { fail Refused { why: "Some of these files were just deleted. Publish them again." } }

@@ -11,6 +11,19 @@ def ok(name, good, more=""):
     if good: passed += 1; print("PASS " + name)
     else: failed.append(name); print("FAIL " + name + ": " + str(more)[:1700])
 
+def del_keys(keys):
+    keys = list(keys)
+    if not keys: return
+    c = sqlite3.connect(files("R2BucketObject")[0], timeout=30)
+    try:
+        c.executemany("DELETE FROM _mf_objects WHERE key = ?", [(k,) for k in keys])
+        c.commit()
+    finally:
+        c.close()
+
+def clear_bucket(keep_exports=False):
+    del_keys([k for k in bucket() if not (keep_exports and k.startswith("exports/"))])
+
 def put_old(key, body="x"):
     r = cf("r2", "objects", "put", key, "--bucket-name", "vpages-files", "--local", "--body", body)
     assert r.returncode == 0, r.stderr
@@ -28,6 +41,8 @@ def main():
     start(VPAGES_DEV="1", VPAGES_ENTRY="./dev/fault_db.js")
     def tick():
         return send("GET", "/cdn-cgi/local/scheduled")
+    def tick_at(ts):
+        return send("GET", "/cdn-cgi/local/scheduled?" + urllib.parse.urlencode({"time": str(int(ts) * 1000), "cron": "* * * * *"}))
     def fault(mode):
         r = send("POST", f"/__test/fault?mode={mode}"); assert r.status == 200
     def due(key, check_at=1, gone=0, made_at=1):
@@ -70,8 +85,8 @@ def main():
         ok("third tick deletes the last 100 and leaves no bytes in the bucket", r.status == 200 and not (keys & {r["key"] for r in sql("SELECT key FROM objects")})
            and not (keys & bucket()), (r.status, len(keys & bucket()), len(keys & {r["key"] for r in sql("SELECT key FROM objects")})))
 
-        # 2. More than 10% due objects are also fine: their own rows say they go.
-        sql("DELETE FROM objects")
+        # 2. More than 10% due objects are still fine when their own short wait is up.
+        sql("DELETE FROM objects"); sql("DELETE FROM tidy_state"); sql("DELETE FROM tidy_explained")
         for i in range(10): due(f"pages/keep-{i}", check_at=0)
         for i in range(2): due(f"pages/few-{i}")
         r = tick()
@@ -137,7 +152,7 @@ def main():
            and one("SELECT unknown_count FROM tidy_state") == 10 and one("SELECT unknown_total FROM tidy_state") == 20,
            (r.status, len(bucket()), len(sql("SELECT 1 FROM objects")), gone_rows(),
             sql("SELECT unknown_count, unknown_total FROM tidy_state")))
-        for i in range(20): cf("r2", "objects", "delete", f"pages/half-{i}", "--bucket-name", "vpages-files", "--local", "--force")
+        del_keys([f"pages/half-{i}" for i in range(20)])
         sql("DELETE FROM objects"); sql("DELETE FROM tidy_state")
 
         # 7. Unknown objects found only by listing the bucket still have the guard; a refusal is
@@ -165,8 +180,92 @@ def main():
         sql("UPDATE tidy_state SET unknown_checked_at = 0")
         r = tick()
         ok("checking unknown objects again still refuses and deletes nothing", r.status != 200 and all(f"pages/unknown-{i}" in bucket() for i in range(20)), (r.status, r.body[:200]))
-        for i in range(20): cf("r2", "objects", "delete", f"pages/unknown-{i}", "--bucket-name", "vpages-files", "--local", "--force")
+        del_keys([f"pages/unknown-{i}" for i in range(20)])
         sql("UPDATE tidy_state SET unknown_checked_at = 0")
+
+        # 8. A fault (not a person) makes version rows vanish: bytes stay a day, and >100/10%
+        #    unexplained due objects report once a day before then.
+        sql("DELETE FROM objects"); sql("DELETE FROM tidy_state"); sql("DELETE FROM tidy_explained")
+        clear_bucket(keep_exports=True)
+        fault_files = {f"f{i}.txt": f"fault {i}" for i in range(199)}
+        fault_files["index.html"] = "fault"
+        ada.publish("fault", fault_files)
+        fpid = ada.project("fault")["id"]
+        fver = one("SELECT current FROM projects WHERE id = ?", fpid)
+        all_fkeys = {r["key"] for r in sql("SELECT key FROM version_files WHERE version = ?", fver)}
+        ok("fault project has 200 rows", len(all_fkeys) == 200, len(all_fkeys))
+        sql("UPDATE objects SET made_at = 1 WHERE key IN (SELECT key FROM version_files WHERE version = ?)", fver)
+        gone_fkeys = {r["key"] for r in sql("SELECT key FROM version_files WHERE version = ? AND path IN (SELECT path FROM version_files WHERE version = ? ORDER BY path LIMIT 150)", fver, fver)}
+        row_del_at = int(time.time())
+        sql("DELETE FROM version_files WHERE version = ? AND path IN (SELECT path FROM version_files WHERE version = ? ORDER BY path LIMIT 150)", fver, fver)
+        due_now = sql("SELECT key, check_at FROM objects WHERE key IN (SELECT key FROM objects WHERE check_at > 0)")
+        ok("fault: vanished rows set check_at a full 24 hours away (not 15 minutes)",
+           len(gone_fkeys) == 150 and len(due_now) == 150 and all(r["key"] in gone_fkeys and 86400 - 5 <= r["check_at"] - row_del_at <= 86400 + 5 for r in due_now),
+           (len(gone_fkeys), len(due_now), [(r["check_at"] - row_del_at) for r in due_now[:3]]))
+        t1 = row_del_at + 300
+        r = tick_at(t1)
+        ok("fault: reported before the day is over, once, while every byte stays",
+           r.status != 200 and all(k in bucket() for k in gone_fkeys)
+           and sql("SELECT due_count, due_total, due_alert_at FROM tidy_state")[0] == {"due_count": 150, "due_total": 200, "due_alert_at": t1},
+           (r.status, r.body[:200], len([k for k in gone_fkeys if k in bucket()]), sql("SELECT due_count, due_total, due_alert_at FROM tidy_state")))
+        r = tick_at(t1 + 60)
+        ok("fault: no second report the next minute, no bytes gone yet",
+           r.status == 200 and one("SELECT due_alert_at FROM tidy_state") == t1 and all(k in bucket() for k in gone_fkeys),
+           (r.status, r.body[:200], one("SELECT due_alert_at FROM tidy_state")))
+        t3 = row_del_at + 86300
+        r = tick_at(t3)
+        ok("fault: a minute before 24 hours the bytes are still there", all(k in bucket() for k in gone_fkeys),
+           (r.status, len([k for k in gone_fkeys if k in bucket()])))
+        t4 = row_del_at + 86405
+        r = tick_at(t4)
+        left_keys = {x["key"] for x in sql("SELECT key FROM objects")}
+        ok("fault: after 24 hours the bytes may go (in bounded portions)",
+           r.status == 200 and not any(k in bucket() for k in gone_fkeys) and not (left_keys & gone_fkeys)
+           and len(left_keys & all_fkeys) == 50,
+           (r.status, r.body[:200], len([k for k in gone_fkeys if k in bucket()]), len(left_keys & gone_fkeys), len(left_keys & all_fkeys)))
+
+        # 8b. Also 10 percent without 100 objects reports once (3 of 20 rows).
+        sql("DELETE FROM objects"); sql("DELETE FROM tidy_state"); sql("DELETE FROM tidy_explained")
+        clear_bucket(keep_exports=True)
+        ten_files = {f"t{i}.txt": f"ten {i}" for i in range(19)}
+        ten_files["index.html"] = "ten"
+        ada.publish("ten", ten_files)
+        tpid = ada.project("ten")["id"]
+        tver = one("SELECT current FROM projects WHERE id = ?", tpid)
+        sql("UPDATE objects SET made_at = 1 WHERE key IN (SELECT key FROM version_files WHERE version = ?)", tver)
+        tdel_at = int(time.time())
+        ten_gone = [r["key"] for r in sql("SELECT key FROM version_files WHERE version = ? AND path IN (SELECT path FROM version_files WHERE version = ? ORDER BY path LIMIT 3)", tver, tver)]
+        sql("DELETE FROM version_files WHERE version = ? AND path IN (SELECT path FROM version_files WHERE version = ? ORDER BY path LIMIT 3)", tver, tver)
+        r = tick_at(tdel_at + 60)
+        ten_due = sql("SELECT key, check_at FROM objects WHERE key IN (" + ",".join("?" * len(ten_gone)) + ")", *ten_gone)
+        ok("fault: 3 of 20 due objects (15%) also report once",
+           r.status != 200 and sql("SELECT due_count, due_total FROM tidy_state")[0] == {"due_count": 3, "due_total": 20}
+           and len(ten_due) == 3 and all(row["check_at"] >= tdel_at + 86390 for row in ten_due),
+           (r.status, r.body[:200], sql("SELECT due_count, due_total FROM tidy_state"), ten_due))
+
+        # 9. A person deleting a project still deletes its bytes sooner (15 minutes), without a report.
+        sql("DELETE FROM objects"); sql("DELETE FROM tidy_state"); sql("DELETE FROM tidy_explained")
+        clear_bucket(keep_exports=True)
+        person_files = {f"p{i}.txt": f"person {i}" for i in range(119)}
+        person_files["index.html"] = "person"
+        ada.publish("person", person_files)
+        ppid = ada.project("person")["id"]
+        pkeys = {r["key"] for r in sql("SELECT f.key FROM version_files f JOIN projects p ON p.current=f.version WHERE p.id = ?", ppid)}
+        ada.do("delete", "person", token=ada.do("delete_token", "person"))
+        sql("UPDATE objects SET made_at = 1 WHERE key IN (SELECT key FROM objects WHERE check_at > 0)")
+        pdel_at = int(time.time())
+        ok("person delete: explained, check_at about 15 minutes away",
+           len(pkeys) == 120 and one("SELECT COUNT(*) FROM objects WHERE check_at > 0 AND key IN (SELECT key FROM objects)") == 120
+           and all(880 <= r["check_at"] - pdel_at <= 901 for r in sql("SELECT check_at FROM objects WHERE check_at > 0"))
+           and one("SELECT COUNT(*) FROM tidy_explained WHERE at >= 0") == 120,
+           (sql("SELECT check_at FROM objects WHERE check_at > 0 LIMIT 2"), pdel_at, one("SELECT COUNT(*) FROM tidy_explained WHERE at >= 0")))
+        r = tick_at(pdel_at + 301)
+        ok("person delete: when the 15 minutes are up the bytes go, with no unexplained report",
+           all(k in bucket() for k in pkeys) and r.status == 200, (r.status, len([k for k in pkeys if k in bucket()])))
+        r = tick_at(pdel_at + 905)
+        ok("person delete: bytes gone after 15 minutes, no report",
+           not any(k in bucket() for k in pkeys) and r.status == 200 and one("SELECT COALESCE(SUM(due_count), 0) FROM tidy_state") == 0,
+           (r.status, r.body[:200], len([k for k in pkeys if k in bucket()]), sql("SELECT due_count, due_total, due_alert_at FROM tidy_state")))
     finally:
         stop()
     if failed:
