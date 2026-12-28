@@ -23,7 +23,8 @@ export default defineConfig({
 		// Checks put something in front of it, to look like https.
 		entrypoint: env.VPAGES_ENTRY || "./worker.js",
 		...(online ? { domains: [...new Set([new URL(origin).hostname, ...(env.VPAGES_OLD_HOME ? [pages] : [])])] } : {}),
-		workersDev: false,
+		// Without its names, on the day of the move, its workers.dev address is the only one, for move/export_now.py.
+		workersDev: !!env.VPAGES_NO_DOMAIN,
 		previewUrls: false,
 		// Publishing asks the database several things, one after the other, so it is done next to it.
 		...(env.VPAGES_PLACEMENT ? { placement: { region: env.VPAGES_PLACEMENT } } : {}),
@@ -53,6 +54,8 @@ export default defineConfig({
 			// Email goes out through Resend with RESEND_KEY. In development it stays in the outbox, to be read there.
 			MAIL_FROM: bindings.text(env.VPAGES_MAIL_FROM || (local ? "vPages <vpages@example.com>" : "")),
 			...(dev ? { MAIL_KEPT: bindings.text("1") } : { RESEND_KEY: bindings.secret() }),
+			// The key of the move, at least 32 characters, for move/export_now.py. Empty: that door isn't there.
+			LOADER_TOKEN: local ? bindings.text(env.VPAGES_LOADER_TOKEN ?? "") : bindings.secret(),
 			// SIGNING_KEY: 32 random bytes in base64. Links, cookies for private pages and unfinished sign-ins are signed or sealed with it.
 			...(dev
 				? { DEV: bindings.text("1"), SIGNING_KEY: bindings.text("ZGV2ZWxvcG1lbnQtb25seS1rZXktMzItYnl0ZXMhISE="), OIDC_CLIENT_SECRET: bindings.text("dev-secret") }

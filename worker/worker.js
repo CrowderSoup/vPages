@@ -41,6 +41,53 @@ async function openState(env) {
 	}
 }
 
+// --- The nightly export: by the timer, or now because the operator asked ---
+
+/** Longer than a timer may run (15 minutes). One that began before that was cut off, and the next takes over from it. */
+const EXPORT_MOST = 960_000;
+
+/** Every export goes through here, so that two never run together. `make` does the work. */
+async function exportOnce(env, make) {
+	const now = Date.now();
+	const mine = await env.DB.prepare("INSERT INTO export_job (id, state, started_ms) VALUES (1, 'running', ?1) ON CONFLICT (id) DO UPDATE SET state = 'running', asked = 0, started_ms = ?1, error = '' WHERE NOT (state = 'running' AND started_ms > ?2)").bind(now, now - EXPORT_MOST).run();
+	if (!mine.meta.changes) return console.log("vpages: an export is running already");
+	const ended = (state, error) => env.DB.prepare("UPDATE export_job SET state = ?, error = ? WHERE id = 1 AND started_ms = ?").bind(state, error, now).run();
+	try {
+		await make();
+		await ended("done", "");
+	} catch (e) {
+		try { await ended("failed", String(e?.message ?? e).slice(0, 200)); } catch {}
+		throw e;
+	}
+}
+
+const exportAsked = async (env) => (await env.DB.prepare("SELECT asked FROM export_job WHERE id = 1").first())?.asked === 1;
+
+/** The key of the move, compared in constant time. Without a proper one set there is no door. */
+async function moveKey(request, env) {
+	const want = String(env.LOADER_TOKEN ?? ""), got = request.headers.get("x-loader-token") ?? "";
+	if (want.length < 32 || !got) return false;
+	const digest = (s) => crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+	return crypto.subtle.timingSafeEqual(await digest(want), await digest(got));
+}
+
+/** POST /_load/export_now, for move/export_now.py: {"action":"ask"} wants an export now, and the minute timer makes it; anything else
+ * says how it goes. Never what is in it. Nothing without the key: then it is an address like any other that isn't there. */
+async function exportNow(request, env) {
+	if (!(await moveKey(request, env))) return null;
+	const say = (status, body) => new Response(JSON.stringify(body) + "\n", { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+	if (request.method !== "POST") return say(405, { error: "POST only" });
+	let ask = false;
+	try { ask = (await request.json())?.action === "ask"; } catch {}
+	if (ask) {
+		if ((await openState(env)) !== "open") return say(409, { error: "vPages isn't open, and only an open app makes an export" });
+		const res = await env.DB.prepare("INSERT INTO export_job (id, asked) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET asked = 1 WHERE NOT (state = 'running' AND started_ms > ?)").bind(Date.now() - EXPORT_MOST).run();
+		if (!res.meta.changes) return say(409, { error: "an export is running" });
+	}
+	const job = await env.DB.prepare("SELECT asked, state, error FROM export_job WHERE id = 1").first();
+	return say(ask ? 202 : 200, job?.asked ? { state: "asked", error: "" } : { state: job?.state ?? "none", error: job?.error ?? "" });
+}
+
 function nonempty(v) { return typeof v === "string" && v.trim().length > 0; }
 function signingKeyOk(v) {
 	if (!nonempty(v)) return false;
@@ -61,6 +108,11 @@ function requireSettings(env) {
 export default {
 	async fetch(request, env, ctx) {
 		requireSettings(env);
+		const url = new URL(request.url);
+		if (url.pathname === "/_load/export_now") {
+			const said = await exportNow(request, env);
+			if (said) return said;
+		}
 		const state = await openState(env);
 		if (state !== "open") {
 			return new Response(JSON.stringify({ error: { code: "unavailable", message: state === "closed" ? "vPages is closed" : "vPages is not open yet" } }) + "\n", {
@@ -68,7 +120,6 @@ export default {
 				headers: { "content-type": "application/json", "cache-control": "no-store", "retry-after": "60" },
 			});
 		}
-		const url = new URL(request.url);
 		// The dashboard used to be at the bare domain of people's pages. 307 and 308 keep the method and the body.
 		if (env.OLD_HOME && url.host === env.PAGES_DOMAIN && url.origin !== env.APP_ORIGIN) {
 			return new Response(null, { status: env.OLD_HOME === "permanent" ? 308 : 307, headers: { location: env.APP_ORIGIN + url.pathname + url.search, "cache-control": "no-store" } });
@@ -89,20 +140,24 @@ export default {
 		if ((await openState(env)) !== "open") return;
 		const cron = String(event.cron ?? "");
 		const at = event.scheduledTime ? Math.floor(new Date(event.scheduledTime).getTime() / 1000) : Math.floor(Date.now() / 1000);
-		if (cron && cron !== "* * * * *") {
+		const backup = () => exportOnce(env, async () => {
 			const out = await inside(env, ctx, "export", { now: at });
 			if (out.status !== 200) {
 				let detail = "";
 				try { detail = (await out.text()).slice(0, 200); } catch {}
 				throw new Error(`export failed with HTTP ${out.status}${detail ? `: ${detail}` : ""}`);
 			}
-			return;
-		}
+		});
+		if (cron && cron !== "* * * * *") return backup();
+		// The operator waits for one. When it fails, the minute's own work is still done.
+		let failed;
+		if (await exportAsked(env)) await backup().catch((e) => { failed = e; });
 		const done = await inside(env, ctx, "tidy", { now: at });
 		// Letters that couldn't go out right away.
 		const sent = await inside(env, ctx, "mail", { now: at });
 		const drawn = await pictures(env, ctx, (path, more) => inside(env, ctx, path, { ...more, now: at }), (job, method, url) => shown(env, ctx, job, method, url));
 		if (done.status !== 200 || sent.status !== 200 || !drawn) throw new Error("the timer's work wasn't done, see the line above");
+		if (failed) throw failed;
 	},
 };
 
