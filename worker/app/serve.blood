@@ -159,7 +159,7 @@ pub struct Card { pub slug: str, pub title: str, pub url: str, pub path: str, pu
 
 pub fn public_projects(c: Ctx, person: i64) -> Vec<Card> needs { Db } fails { artery.BindingError } {
     let out: Vec<Card> = []
-    for r in Db.query("SELECT p.slug, p.title, p.updated_at, p.id = o.profile_project AS is_root, o.handle FROM projects p JOIN people o ON o.id = p.person WHERE p.person = ? AND p.visibility = 'public' ORDER BY p.slug", [int(person)])? {
+    for r in rows_by_text(Db.query("SELECT p.slug, p.title, p.updated_at, p.id = o.profile_project AS is_root, o.handle FROM projects p JOIN people o ON o.id = p.person WHERE p.person = ? AND p.visibility = 'public'", [int(person)])?, "slug", "") {
         let is_root = r.int("is_root") == 1
         let path: str = if is_root { "/" } else { "/${r.text("slug")}/" }
         out.push(Card { slug: r.text("slug"), title: r.text("title"), url: "${c.root(r.text("handle"))}${path[1..]}", path, is_root, updated_at: r.int("updated_at") })

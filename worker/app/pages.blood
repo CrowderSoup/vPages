@@ -128,14 +128,15 @@ pub fn profile_settings(c: Ctx) -> artery.Response needs { Db, artery.RequestDat
     let d = desk_of(c)?
     let slug: str = ""
     let name: str = ""
-    let open: Vec<ProjectRow> = []
-    for p in d.shell.projects { if !p.private { open.push(p.clone()) } }
-    open.sort_by { a, b => a.slug.cmp(b.slug) }
-    let choices: Vec<PageChoice> = []
-    for p in open {
-        if p.is_root { slug = p.slug.clone(); name = p.name() }
-        choices.push(PageChoice { slug: p.slug.clone(), name: p.name(), chosen: p.is_root })
+    let open: Vec<PageChoice> = []
+    for p in d.shell.projects {
+        if !p.private {
+            if p.is_root { slug = p.slug.clone(); name = p.name() }
+            open.push(PageChoice { slug: p.slug.clone(), name: p.name(), chosen: p.is_root })
+        }
     }
+    open.sort_by { a, b => text_order(a.slug.clone(), b.slug.clone()) }
+    let choices = open
     let picture = d.shell.picture(c)
     let body = artery.render(ProfileForm { custom: slug.len() > 0, custom_slug: slug, custom_name: name, pictured: picture.len() > 0, picture, letter: initials(c.person.handle, 1), name: d.shell.name(c), site: c.root(c.person.handle), choices, display_name: d.shell.display_name.clone(), bio: d.shell.bio.clone(), theme: ThemeSwitch { inline: true }, handle: c.person.handle.clone() })
     settings_page(c, d, "profile", "Profile", move body)

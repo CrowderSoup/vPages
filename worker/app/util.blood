@@ -28,6 +28,39 @@ pub fn int(n: i64) -> artery.Value { artery.Value.Int { value: n } }
 
 pub fn maybe(s: Option<str>) -> artery.Value { if s is .Some(v) { text(v) } else { artery.Value.Null } }
 
+
+pub fn text_order(a: str, b: str) -> std.Ordering { vsuite.en_us_key(a).cmp(vsuite.en_us_key(b)) }
+
+struct TextKeyRow { pub k1: str, pub k2: str, pub row: artery.Row }
+
+/// Rows ordered by one or two text columns as PostgreSQL en_US.UTF-8 collation does (Django Postgres ORDER BY).
+pub fn rows_by_text(rows: Vec<artery.Row>, first: str, second: str) -> Vec<artery.Row> {
+    let keyed: Vec<TextKeyRow> = []
+    for r in rows {
+        let k1 = vsuite.en_us_key(r.text(first))
+        let k2: str = if second.len() > 0 { vsuite.en_us_key(r.text(second)) } else { "" }
+        keyed.push(TextKeyRow { k1, k2, row: r.clone() })
+    }
+    keyed.sort_by { a, b => if a.k1 == b.k1 { a.k2.cmp(b.k2) } else { a.k1.cmp(b.k1) } }
+    let out: Vec<artery.Row> = []
+    for x in keyed { out.push(x.row.clone()) }
+    out
+}
+
+struct RecentKeyRow { pub at: i64, pub key: str, pub row: artery.Row }
+
+/// Rows ordered newest first, then by a text column under en_US.UTF-8.
+pub fn rows_by_recent_text(rows: Vec<artery.Row>, at_col: str, text_col: str) -> Vec<artery.Row> {
+    let keyed: Vec<RecentKeyRow> = []
+    for r in rows {
+        keyed.push(RecentKeyRow { at: r.int(at_col), key: vsuite.en_us_key(r.text(text_col)), row: r.clone() })
+    }
+    keyed.sort_by { a, b => if a.at != b.at { b.at.cmp(a.at) } else { a.key.cmp(b.key) } }
+    let out: Vec<artery.Row> = []
+    for x in keyed { out.push(x.row.clone()) }
+    out
+}
+
 pub fn b64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
 
 /// Strict base64url without padding, or nothing.

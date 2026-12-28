@@ -133,9 +133,9 @@ pub fn summary(c: Ctx, id: str) -> Obj needs { Db } fails { Refused, artery.Bind
 /// `projects` are their own, `shared` those of others that are private and shared with them.
 pub fn list_projects(c: Ctx) -> str needs { Db } fails { artery.BindingError } {
     let mine: Vec<str> = []
-    for r in Db.query("SELECT $COLUMNS, $SUMMARY FROM projects p JOIN people o ON o.id = p.person WHERE p.person = ? ORDER BY p.slug", [int(c.person.id)])? { mine.push(summary_of(c, r, true).done()) }
+    for r in rows_by_text(Db.query("SELECT $COLUMNS, $SUMMARY FROM projects p JOIN people o ON o.id = p.person WHERE p.person = ?", [int(c.person.id)])?, "slug", "") { mine.push(summary_of(c, r, true).done()) }
     let shared: Vec<str> = []
-    for r in Db.query("SELECT $COLUMNS, $SUMMARY FROM projects p JOIN people o ON o.id = p.person WHERE p.id IN (SELECT g.project FROM grants g JOIN people w ON w.id = ?1 AND w.email != '' AND g.email = lower(w.email)) AND p.visibility = 'private' AND p.person != ?1 AND o.off = 0 ORDER BY o.handle, p.slug", [int(c.person.id)])? { shared.push(summary_of(c, r, false).done()) }
+    for r in rows_by_text(Db.query("SELECT $COLUMNS, $SUMMARY FROM projects p JOIN people o ON o.id = p.person WHERE p.id IN (SELECT g.project FROM grants g JOIN people w ON w.id = ?1 AND w.email != '' AND g.email = lower(w.email)) AND p.visibility = 'private' AND p.person != ?1 AND o.off = 0", [int(c.person.id)])?, "handle", "slug") { shared.push(summary_of(c, r, false).done()) }
     let o = Obj.new()
     o.raw("projects", json_list(mine))
     o.raw("shared", json_list(shared))

@@ -43,16 +43,21 @@ pub fn Shell.picture(s: Shell, c: Ctx) -> str { let path = picture_path(s.pictur
 pub fn shell_of(c: Ctx) -> Shell needs { Db } fails { artery.BindingError } {
     let s = Shell { display_name: "", bio: "", picture_key: "", admin: false, projects: [], shared: [] }
     let home = c.root(c.person.handle)
-    for r in Db.query("SELECT o.display_name, o.bio, o.picture_key, o.admin, p.id, p.slug, p.title, p.visibility, p.updated_at, p.preview_key, (o.profile_project = p.id AND p.visibility = 'public') AS is_root, v.bytes FROM people o LEFT JOIN projects p ON p.person = o.id LEFT JOIN versions v ON v.id = p.current WHERE o.id = ? ORDER BY p.updated_at DESC, p.slug", [int(c.person.id)])? {
-        s.display_name = r.text("display_name")
-        s.bio = r.text("bio")
-        s.picture_key = r.text("picture_key")
-        s.admin = r.int("admin") == 1
-        if r.is_null("id") { continue }
+    let rows = Db.query("SELECT o.display_name, o.bio, o.picture_key, o.admin, p.id, p.slug, p.title, p.visibility, p.updated_at, p.preview_key, (o.profile_project = p.id AND p.visibility = 'public') AS is_root, v.bytes FROM people o LEFT JOIN projects p ON p.person = o.id LEFT JOIN versions v ON v.id = p.current WHERE o.id = ?", [int(c.person.id)])?
+    if rows.len() > 0 {
+        let who = rows[0].clone()
+        s.display_name = who.text("display_name")
+        s.bio = who.text("bio")
+        s.picture_key = who.text("picture_key")
+        s.admin = who.int("admin") == 1
+    }
+    let project_rows: Vec<artery.Row> = []
+    for r in rows { if !r.is_null("id") { project_rows.push(r.clone()) } }
+    for r in rows_by_recent_text(project_rows, "updated_at", "slug") {
         let is_root = r.int("is_root") == 1
         s.projects.push(ProjectRow { id: r.text("id"), slug: r.text("slug"), title: r.text("title"), private: r.text("visibility") == "private", updated_at: r.int("updated_at"), bytes: r.int("bytes"), is_root, preview_key: r.text("preview_key"), url: if is_root { home.clone() } else { "$home${r.text("slug")}/" } })
     }
-    for r in Db.query("SELECT o.handle, p.slug, p.title, v.bytes FROM projects p JOIN people o ON o.id = p.person JOIN versions v ON v.id = p.current WHERE p.id IN (SELECT g.project FROM grants g JOIN people w ON w.id = ?1 AND w.email != '' AND g.email = lower(w.email)) AND p.visibility = 'private' AND p.person != ?1 AND o.off = 0 ORDER BY o.handle, p.slug", [int(c.person.id)])? {
+    for r in rows_by_text(Db.query("SELECT o.handle, p.slug, p.title, v.bytes FROM projects p JOIN people o ON o.id = p.person JOIN versions v ON v.id = p.current WHERE p.id IN (SELECT g.project FROM grants g JOIN people w ON w.id = ?1 AND w.email != '' AND g.email = lower(w.email)) AND p.visibility = 'private' AND p.person != ?1 AND o.off = 0", [int(c.person.id)])?, "handle", "slug") {
         s.shared.push(SharedRow { owner: r.text("handle"), slug: r.text("slug"), title: r.text("title"), url: "${c.root(r.text("handle"))}${r.text("slug")}/", bytes: r.int("bytes") })
     }
     s
