@@ -144,7 +144,22 @@ compared, and the same public, private, shared, renamed and profile pages served
 
 ## How long it takes
 
-With 61 projects, 513 files and 61 previews (37 MB) and 60 days of stats, all on one computer: export 1 s, unpack and build under 1 s, load 2.5 minutes, verify 2.5 minutes. Nearly all of that is `cf` starting once for each file. The real one adds the way over the network, which hasn't been measured. A load and a verify make some 1200 requests together, which is what Cloudflare takes in five minutes; when it says no, they wait and go on.
+Meanwhile the old site can be read, but nobody can publish or sign in there. Going back, nobody can do anything.
+
+| 5 people, 61 projects, 574 files, 43 MB, 19,185 rows | measured on Cloudflare, 2026-12-27 | expected now, not measured |
+|---|---|---|
+| export, unpack, build | 1 s | 1 s |
+| `load` | 137 s | 45 s |
+| `verify` | 93 s | 0: only in `open` |
+| `open` | 94 s | 20 s |
+| **nobody can publish** | **325 s** | **about 70 s** |
+| back, with 405 new objects: dry run and apply | 820 + 1,244 s | 30 + 45 s |
+
+Measured (`vSuite-blood/trial/small/REPORT.md`) when `cf` was still started for every file. How the last column was made: `rehearse.py` counts
+21 `cf` starts for `load`, 22 for `open` and 14 for `back`, however many files there are; a start took about 1.1 s there. Then one
+request an object (two for a new one when going back, and one or two to the old storage): 0.4 s for a PUT and 0.06 s for a GET as
+measured, 16 at a time. The rest of `load` is what its rows took. By hand and thinking come on top. More files hardly
+matter: a thousand more is about 25 s in `load`.
 
 ## Checking the tools
 
