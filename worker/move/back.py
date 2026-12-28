@@ -74,7 +74,7 @@ def new_waiting(w):
     return (w["email"], w["username"], w["provider"], raw, w["made_at"], w["confirmed_at"], w["confirm_by"], w["invited_at"])
 
 def read_new(a):
-    to = move.Target(a)
+    to = move.Target(a, files=True)
     g = move.guard_of(to)
     if g is None or not g[0]:
         stop("the new vPages was never opened; there is nothing to go back from", 1)
@@ -120,27 +120,29 @@ def plan(a):
     grants = {(g["project"], g["email"]) for g in rows["grants"]}
 
     # Every object a current page/profile/preview needs, and its real bytes/digest.
-    required = {}
+    needed = {}
     def need(key, kind, declared=None, size=0):
-        if not key: return
-        data = to.get(key)
-        got = sha(data)
-        if declared and declared != got:
-            stop(f"new R2 object {key} has sha256 {got}, but its row says {declared}", 1)
-        if size and int(size) != len(data):
-            stop(f"new R2 object {key} has size {len(data)}, but its row says {size}", 1)
-        required[key] = {"type": kind or "application/octet-stream", "sha256": got, "size": len(data)}
+        if key: needed.setdefault(key, []).append((kind, declared, size))
     for p in rows["people"]:
         if p["picture_key"]: need(p["picture_key"], p["picture_type"] or "image/png", None, p["picture_size"])
     for proj in rows["projects"]:
         if proj["preview_key"]: need(proj["preview_key"], proj["preview_type"] or "image/jpeg")
         for f in files[proj["id"]]: need(f["key"], f["type"], f["sha256"], f["size"])
-    copies = []
-    for key, meta in required.items():
-        old = old_get(store, key)
-        if old is None:
+    def look(key):
+        data, old = to.get(key), old_get(store, key)
+        return key, sha(data), len(data), None if old is None else sha(old)
+    required, copies = {}, []
+    # Each once, and several at a time, from both sides.
+    for key, got, length, was in move.together(look, needed, to.at_once):
+        for kind, declared, size in needed[key]:
+            if declared and declared != got:
+                stop(f"new R2 object {key} has sha256 {got}, but its row says {declared}", 1)
+            if size and int(size) != length:
+                stop(f"new R2 object {key} has size {length}, but its row says {size}", 1)
+            required[key] = {"type": kind or "application/octet-stream", "sha256": got, "size": length}
+        if was is None:
             copies.append(key)
-        elif sha(old) != meta["sha256"]:
+        elif was != got:
             stop(f"old storage already has {key} with different bytes; refusing to overwrite or delete it", 1)
 
     # Compare live old Postgres rows with the new state to make the plan.
@@ -233,14 +235,15 @@ def plan(a):
 def apply(p):
     rows, store, required = p["rows"], p["store"], p["required"]
     # Copy bytes to old storage first, never overwriting/deleting an old object.
-    for key in p["copies"]:
+    def copy(key):
         data = p["to"].get(key)
         if sha(data) != required[key]["sha256"]: stop(f"new R2 object {key} changed after planning; refusing", 1)
         old = old_get(store, key)
         if old is not None:
             if sha(old) != required[key]["sha256"]: stop(f"old storage object {key} appeared with different bytes; refusing", 1)
-            continue
+            return
         store.put(key, data, required[key]["type"])
+    for _ in move.together(copy, p["copies"], p["to"].at_once): pass
     now = datetime.datetime.now(UTC)
     with transaction.atomic():
         # Projects that were deleted on the new side are removed from old Postgres (their old storage stays).
@@ -340,7 +343,7 @@ def apply(p):
                     c.execute("SELECT setval(pg_get_serial_sequence(%s, 'id'), 1, false)", [table])
 
 def verify(p):
-    rows, store, required = p["rows"], p["store"], p["required"]
+    rows, store, required, at_once = p["rows"], p["store"], p["required"], p["to"].at_once
     problems = []
     projs = {x["id"]: x for x in rows["projects"]}
     people = {x["id"]: x for x in rows["people"]}
@@ -399,10 +402,12 @@ def verify(p):
     want_dr = sorted((d["person"], d["project"], d["day"], d["host"], d["views"], d["visits"]) for d in rows["day_referrers"])
     if old_dr != want_dr: problems.append("old Postgres day_referrers differ from new")
     # Storage: every needed new object is in old storage with exactly its bytes.
-    for key, meta in required.items():
+    def look(key):
         old = old_get(store, key)
-        if old is None: problems.append(f"old storage missing {key}")
-        elif sha(old) != meta["sha256"]: problems.append(f"old storage {key} has different bytes")
+        return key, None if old is None else sha(old)
+    for key, got in move.together(look, required, at_once):
+        if got is None: problems.append(f"old storage missing {key}")
+        elif got != required[key]["sha256"]: problems.append(f"old storage {key} has different bytes")
     if problems:
         for x in problems[:30]: print("back: " + x, file=sys.stderr)
         stop(f"verification failed with {len(problems)} differences", 1)
@@ -431,4 +436,5 @@ def main():
     print(f"Back applied and verified: {summary}; old storage objects were never deleted or overwritten.")
 
 if __name__ == "__main__":
-    main()
+    try: main()
+    except move.Failed as e: stop(f"it stopped: {e}")

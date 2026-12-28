@@ -52,12 +52,20 @@ SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '<the app
 
 `open` never trusts the export it is given. It runs `export.py` itself against the live old database, with the command in `--old-export` (the same one as in step 2, without `<` and `>`: `open` gives it the program and takes the tar), and refuses unless that export was made for this very `open`, the old app's role is read-only, and every row, file and sequence is still what was moved. So somebody's late publish, the export of a rehearsal, or a tar from earlier stops it: `open` sends a number along that only an `export.py` running now can give back. What it can't know is whether the command reaches the live server or a copy of it, so it says which database, address and time it compared with. Read that line.
 
+The files go over R2's S3 address, 16 at a time, because `cf` starts a program for each. Make a **temporary R2 API token: Object Read & Write, only the new bucket**, and set it where the tools run, also for going back:
+
+```sh
+export R2_ENDPOINT=https://<account id>.r2.cloudflarestorage.com R2_ACCESS_KEY_ID=... R2_SECRET_ACCESS_KEY=...
+```
+
+**Delete the token when the move is done** (after step 10), and make a new one if you go back. The app itself never has it: it uses its binding.
+
 Before: rehearse all of it with another database, bucket and address (`python move/rehearse.py`). Have the mapping ready, and an empty D1 with the migrations and an empty bucket for the real one. The Worker answers 503 to everything and its timer does nothing until the explicit `open` below.
 
 1. Make the old database read-only, as above. Try to publish something: it has to fail. Don't restart or deploy the old app from here on.
 2. `export.py`, `unpack`, `build`. `build` may only name what was known from the rehearsal.
-3. `load --remote`. If it stops, run it again. It refuses a database or bucket that has anything else in it. If that is what happens, see "When a newer export has to replace a load" below.
-4. `verify --remote`, without `--old` and `--new`: rows, files, storage, sequences and counters. Go on only if it ends with "Everything is the same."
+3. `load --remote --d1 ID --bucket NAME`, with the bucket's temporary token set (above). If it stops, run it again. It refuses a database or bucket that has anything else in it. If that is what happens, see "When a newer export has to replace a load" below.
+4. Don't run `verify --remote` now: `open` does exactly that first, and opens nothing unless it ends with "Everything is the same." Doing it twice only keeps everybody waiting. By itself it is for the rehearsal, and for looking again when `open` refuses.
 5. Deploy the Worker with this database and bucket and with `VPAGES_NO_DOMAIN=1`, so that it doesn't take the names yet: it answers 503 with `Retry-After` and its timer, clean-up and nightly export do nothing.
 6. `open plan export mapping.json --remote --d1 ID --bucket NAME --old-export "ssh <old server> docker exec -i <web container> python -"` runs `verify` itself, then exports the live old database again and compares, and only then writes the open marker. Nobody can reach the new app yet: the names still point at the old one. (`load` and full `verify` refuse once opened; `--only-pages` stays available for comparing live pages.)
 7. **Backup, before anybody comes in.** The app makes no export before the marker of step 6, so this is the first moment it can. Let the nightly export run once (its schedule is `0 3 * * *` UTC; for today, add a schedule a few minutes ahead in `cloudflare.config.ts`, deploy, and take it out again afterwards), switch `vpages` on in the backup, and prove one backup: `vSuite-blood/common/backup/README.md`, "Switching an app on". Its `bucket` there is the NAME of step 3. If it fails, `close`, and find out why with the old site still untouched.

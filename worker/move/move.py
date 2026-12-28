@@ -1,4 +1,4 @@
-"""The move from the Django vPages to this one, after export.py. Python 3.12 or newer and `cf`, nothing else. See README.md here.
+"""The move from the Django vPages to this one, after export.py. Python 3.12 or newer, `cf`, and vSuite-blood next to this project. See README.md here.
 
     move.py unpack export.tar FOLDER
     move.py build  FOLDER MAPPING.json PLAN [--unmapped=keep] [--missing=skip] [--altered=keep]
@@ -14,6 +14,8 @@ import argparse, base64, concurrent.futures, datetime, glob, hashlib, http.clien
 from urllib.parse import quote, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__)); WORKER = os.path.dirname(HERE)
+sys.path.append(os.path.join(os.path.dirname(os.path.dirname(WORKER)), "vSuite-blood/common/backup"))
+from bucket import S3Error, WriteS3, again  # noqa: E402
 DEV_D1, DEV_BUCKET = "00000000-0000-4000-8000-000000000000", "vpages-files"
 # What History says about the version everyone starts with. app/history_pages.blood knows it too.
 MOVED = "Moved from the old vPages"
@@ -285,8 +287,9 @@ class Failed(Exception): pass
 
 
 class Target:
-    """D1 and R2, by `cf`: the ones of `cf dev` on this computer, or the real ones."""
-    def __init__(self, a):
+    """D1 by `cf`, and R2 by its S3 address, several files at a time: `cf` starts a program for each. Only on this computer, and
+    without R2_ENDPOINT, `cf` does the files too."""
+    def __init__(self, a, files=False):
         if a.local == a.remote: stop("Say where: --local, or --remote with --d1 and --bucket.")
         if a.remote and not (a.d1 and a.bucket): stop("--remote needs --d1 ID and --bucket NAME.")
         if a.local and (a.d1 or a.bucket): stop("--d1 and --bucket are for --remote.")
@@ -295,12 +298,16 @@ class Target:
         self.more = ["--local", "--persist-to", os.path.abspath(a.state)] if a.local else []
         self.env = {**os.environ, **({"VPAGES_DEV": "1"} if a.local else {})}
         if a.local: self.env.pop("CLOUDFLARE_API_TOKEN", None)
+        said = [os.environ.get(f"R2_{k}") for k in ("ENDPOINT", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY")]
+        if files and not all(said) and (a.remote or any(said)): stop("The files go over R2's S3 address: set R2_ENDPOINT, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY, a temporary token for this one bucket (README.md).")
+        self.s3 = WriteS3(*said) if files and all(said) else None
+        self.at_once = getattr(a, "at_once", None) or (16 if self.s3 else 6)
 
     def cf(self, *args, sql=False):
         wait = 1
         for left in range(5, -1, -1):
             # Now and then one of several local ones never ends. All of these can be done twice.
-            try: r = subprocess.run([f"{WORKER}/node_modules/.bin/cf", *args, *self.more], cwd=WORKER, env=self.env, capture_output=True, timeout=20 if self.more else 120)
+            try: r = subprocess.run([os.environ.get("VPAGES_CF") or f"{WORKER}/node_modules/.bin/cf", *args, *self.more], cwd=WORKER, env=self.env, capture_output=True, timeout=20 if self.more else 120)
             except subprocess.TimeoutExpired: why = "no answer"
             else:
                 if r.returncode == 0: return r.stdout, r.stderr
@@ -361,6 +368,8 @@ class Target:
             after = f" WHERE ({', '.join(key)}) > ({', '.join(literal(page[-1][i]) for i in spot)})"
 
     def objects(self):
+        """{key: (size, MD5)}"""
+        if self.s3: return {o["key"]: (o["size"], o["etag"]) for o in self.over_s3(lambda: self.s3.list_all(self.bucket))}
         out, cursor = {}, None
         while True:
             body, note = self.cf("r2", "objects", "list", "--bucket-name", self.bucket, "--per-page", "1000", *(["--cursor", cursor] if cursor else []))
@@ -393,9 +402,22 @@ class Target:
                 raise Failed("cf r2 objects list: a repeated cursor does not make progress")
             cursor = nxt
 
-    # `cf` takes no empty file, but it does take no text.
-    def put(self, key, path): self.cf("r2", "objects", "put", key, "--bucket-name", self.bucket, *(["--file", path] if os.path.getsize(path) else ["--body", ""]), "--content-type", "application/octet-stream")
-    def get(self, key): return self.cf("r2", "objects", "get", key, "--bucket-name", self.bucket)[0]
+    def over_s3(self, work):
+        try: return again(work)
+        except (S3Error, OSError, http.client.HTTPException) as e: raise Failed(f"R2 over S3: {e}")
+
+    def put(self, key, path):
+        if self.s3:
+            with open(path, "rb") as f: data = f.read()
+            return self.over_s3(lambda: self.s3.put(self.bucket, key, data, len(data), hashlib.sha256(data).hexdigest(), "application/octet-stream"))
+        # `cf` takes no empty file, but it does take no text.
+        self.cf("r2", "objects", "put", key, "--bucket-name", self.bucket, *(["--file", path] if os.path.getsize(path) else ["--body", ""]), "--content-type", "application/octet-stream")
+    def get(self, key):
+        if self.s3:
+            got = self.over_s3(lambda: self.s3.get(self.bucket, key))
+            if got is None: raise Failed(f"{key} isn't in the bucket")
+            return got["bytes"]
+        return self.cf("r2", "objects", "get", key, "--bucket-name", self.bucket)[0]
 
 
 def together(work, items, n):
@@ -591,28 +613,26 @@ def apply_sequences(a, to, plan):
     if not isinstance(seqs, list) or not seqs:
         stop("The plan has no old sequences; build it again from an export that has them.", 1)
     by = {q["table"]: q for q in seqs if isinstance(q, dict) and "table" in q}
+    want = {}
     for old_table, new_table in SEQUENCE_TABLES.items():
         q = by.get(old_table)
         if q is None: stop(f"The plan is missing the sequence for {old_table} ({new_table}).", 1)
-        target = seq_target(q)
-        top = to.sql(f"SELECT COALESCE(MAX(id), 0) FROM {new_table}")[0][0]
-        if target < top:
-            stop(f"The sequence for {old_table} ({new_table}) is lower than the highest id {top}; refusing.", 1)
-        got = to.sql(f"SELECT seq FROM sqlite_sequence WHERE name = {literal(new_table)}")
-        if target == 0:
-            if got and got[0][0] != 0: to.sql(f"UPDATE sqlite_sequence SET seq = 0 WHERE name = {literal(new_table)}")
-            continue
-        if got:
-            if got[0][0] != target: to.sql(f"UPDATE sqlite_sequence SET seq = {target} WHERE name = {literal(new_table)}")
-        else:
-            to.sql(f"INSERT INTO sqlite_sequence (name, seq) VALUES ({literal(new_table)}, {target})")
-        got = to.sql(f"SELECT seq FROM sqlite_sequence WHERE name = {literal(new_table)}")
-        if not got or got[0][0] != target:
-            stop(f"Could not set the {new_table} sequence to {target}.", 2)
+        want[new_table] = (seq_target(q), old_table)
+    # One question, one batch and one look, since every one of them starts `cf`.
+    tops = to.sql("SELECT " + ", ".join(f"(SELECT COALESCE(MAX(id), 0) FROM {t})" for t in want))[0]
+    for (t, (target, old_table)), top in zip(want.items(), tops):
+        if target < top: stop(f"The sequence for {old_table} ({t}) is lower than the highest id {top}; refusing.", 1)
+    there = lambda: dict(map(tuple, to.sql("SELECT name, seq FROM sqlite_sequence")))
+    have = there(); change = {t: target for t, (target, _) in want.items() if have.get(t, 0) != target}
+    if not change: return
+    to.batch([x for t, target in change.items() for x in (f"DELETE FROM sqlite_sequence WHERE name = {literal(t)}", f"INSERT INTO sqlite_sequence (name, seq) VALUES ({literal(t)}, {target})")])
+    have = there()
+    for t, target in change.items():
+        if have.get(t) != target: stop(f"Could not set the {t} sequence to {target}.", 2)
 
 
 def load(a):
-    plan, to, began = plan_of(a.plan), Target(a), time.time()
+    plan, to, began = plan_of(a.plan), Target(a, files=True), time.time()
     refuse_if_opened(to, "load")
     rows, wrong = read_target(to, plan)
     if wrong: refuse(a, "The database isn't ready for this.", wrong)
@@ -641,7 +661,7 @@ def load(a):
     began, n = time.time(), run(first)
     missing = [o for o in plan["objects"] if o["key"] not in have]
     done = 0
-    for _ in together(lambda o: to.put(o["key"], os.path.abspath(f"{a.plan}/bytes/{o['sha256']}")), missing, a.at_once):
+    for _ in together(lambda o: to.put(o["key"], os.path.abspath(f"{a.plan}/bytes/{o['sha256']}")), missing, to.at_once):
         done += 1
         if done % 100 == 0: print(f"  {done} of {len(missing)} files", flush=True)
     print(f"files: {len(missing)} sent, {len(known) - len(missing)} were there ({time.time() - began:.1f} s)", flush=True)
@@ -807,7 +827,7 @@ def verify(a):
         found.append(("sequence", "", "the plan's sequences differ from the export's"))
         said(False, "sequences: the plan differs from the export")
     if not a.only_pages:
-        to = Target(a); refuse_if_opened(to, "verify"); rows, wrong = read_target(to, plan)
+        to = Target(a, files=True); refuse_if_opened(to, "verify"); rows, wrong = read_target(to, plan)
         found += [("tables", "", w) for w in wrong]
         if not rows: said(False, "the tables aren't what the plan was built for")
         else:
@@ -848,7 +868,7 @@ def verify(a):
             def fetch(k):
                 try: return k, to.get(k)
                 except Failed as err: return k, err
-            for k, data in together(fetch, [k for k in known if k in have], a.at_once):
+            for k, data in together(fetch, [k for k in known if k in have], to.at_once):
                 if isinstance(data, Failed): d.append(("bucket", k, f"couldn't be read: {data}")); continue
                 real[k] = hashlib.sha256(data).hexdigest()
                 if (real[k], len(data)) != (known[k]["sha256"], known[k]["size"]): d.append(("bucket", k, f"{len(data)} bytes with SHA-256 {real[k]}, and should be {known[k]['size']} with {known[k]['sha256']}"))
@@ -882,7 +902,7 @@ def main():
             x.add_argument("folder"); x.add_argument("mapping"); x.add_argument("--old"); x.add_argument("--old-at"); x.add_argument("--new"); x.add_argument("--only-pages", action="store_true")
         if name == "open": x.add_argument("--old-export", required=True, metavar="COMMAND")
         x.add_argument("--local", action="store_true"); x.add_argument("--remote", action="store_true"); x.add_argument("--d1"); x.add_argument("--bucket")
-        x.add_argument("--state", default=f"{WORKER}/.cloudflare/state"); x.add_argument("--at-once", type=int, default=6)
+        x.add_argument("--state", default=f"{WORKER}/.cloudflare/state"); x.add_argument("--at-once", type=int)
     for name in ("close", "reopen"):
         x = s.add_parser(name); x.add_argument("--local", action="store_true"); x.add_argument("--remote", action="store_true"); x.add_argument("--d1"); x.add_argument("--bucket"); x.add_argument("--state", default=f"{WORKER}/.cloudflare/state")
     a = p.parse_args(); os.umask(0o077)

@@ -11,7 +11,7 @@ def ok(name, good, more=""):
 
 class FakeTarget(move.Target):
     def __init__(self, responses):
-        self.responses = list(responses); self.calls = []; self.d1 = "standin"; self.bucket = "bucket"
+        self.responses = list(responses); self.calls = []; self.d1 = "standin"; self.bucket = "bucket"; self.s3 = None
     def cf(self, *args, sql=False):
         self.calls.append(args)
         r = self.responses.pop(0) if self.responses else (b"[]", b"")
