@@ -16,6 +16,7 @@ Findings are in `vSuite-blood/reviews/2026-12-27.md`.
 | M19 | commit 937e803 | `unpack`, `build` and `open` leave nothing behind; the rest is done in the shell of `common/backup/private.py` |
 | M14 | commit cf22c41 | `move/restore.py`, shared part in `common/backup/restore.py`; rehearsed from the encrypted backup alone |
 | Trial A, C, D, E | commits 67896ac, 4133277, c34bf71 | files over R2's S3 address, 16 at a time; one verify, in `open`; schedules 20 minutes ahead; measured and expected times in `README.md` |
+| Export right after opening | commit 637435e | `move/export_now.py`, `POST /_load/export_now`, one lock (`export_job`), `dev/check_export_now.py` |
 
 **M16, for Aaron to decide (not built):** when clean-up refuses, its report says how many objects it would delete. You look, and run
 `python3 move/move.py confirm-deletes N --remote --d1 ID` with that number. It writes the number and the time in one row. The next
