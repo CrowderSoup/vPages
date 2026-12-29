@@ -3,7 +3,7 @@
     move.py unpack export.tar FOLDER
     move.py build  FOLDER MAPPING.json PLAN [--unmapped=keep] [--missing=skip] [--altered=keep]
     move.py load   PLAN  --local [--state DIR]  |  --remote --d1 ID --bucket NAME
-    move.py verify PLAN FOLDER MAPPING.json  (the same as load)  [--old URL [--old-at IP]] [--new URL] [--only-pages]
+    move.py verify PLAN FOLDER MAPPING.json  (the same as load)  [--old URL [--old-at IP]] [--new URL [--new-at IP]] [--only-pages]
     move.py open   PLAN FOLDER MAPPING.json  (the same as load)  --old-export "COMMAND THAT RUNS export.py FROM STDIN"
 
 It ends with 0 when all is well, 1 when something is different or missing, 2 when it couldn't do its work.
@@ -792,7 +792,7 @@ def looks(site, answer, how):
 
 
 def pages(a, e):
-    old, new, bad = Site(a.old, a.old_at), Site(a.new), []
+    old, new, bad = Site(a.old, a.old_at), Site(a.new, a.new_at), []
     # The old site has lost the bytes of these. It answers with an error, and the new one doesn't know them.
     owner = {p["id"]: (p["owner_id"], p["slug"]) for p in e.rows["projects"]}; person = {p["id"]: p for p in e.rows["people"]}
     gone = set()
@@ -899,7 +899,7 @@ def main():
     for name in ("load", "verify", "open"):
         x = s.add_parser(name); x.add_argument("plan")
         if name in ("verify", "open"):
-            x.add_argument("folder"); x.add_argument("mapping"); x.add_argument("--old"); x.add_argument("--old-at"); x.add_argument("--new"); x.add_argument("--only-pages", action="store_true")
+            x.add_argument("folder"); x.add_argument("mapping"); x.add_argument("--old"); x.add_argument("--old-at"); x.add_argument("--new"); x.add_argument("--new-at"); x.add_argument("--only-pages", action="store_true")
         if name == "open": x.add_argument("--old-export", required=True, metavar="COMMAND")
         x.add_argument("--local", action="store_true"); x.add_argument("--remote", action="store_true"); x.add_argument("--d1"); x.add_argument("--bucket")
         x.add_argument("--state", default=f"{WORKER}/.cloudflare/state"); x.add_argument("--at-once", type=int)
