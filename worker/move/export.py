@@ -63,8 +63,12 @@ def plain(v): return v if v is None or isinstance(v, (bool, int, str)) else v.is
 def read_only_now():
     """Whether whoever connects as the app can only read, which is how the old site is held still for the move (README.md)."""
     with connection.cursor() as c:
-        c.execute("SELECT current_setting('default_transaction_read_only')")
-        return c.fetchone()[0] == "on"
+        # DigitalOcean's connection pool gives every client the setting it once saw, also after the role's changed. So the role may have lost
+        # its right to write instead: then no table is left that takes anything from it, over whatever connection.
+        c.execute("SELECT current_setting('default_transaction_read_only') = 'on' OR (SELECT count(*) > 0 AND NOT bool_or("
+                  "has_table_privilege(c.oid, 'INSERT') OR has_table_privilege(c.oid, 'UPDATE') OR has_table_privilege(c.oid, 'DELETE') OR has_table_privilege(c.oid, 'TRUNCATE')) "
+                  "FROM pg_class c WHERE c.relkind IN ('r', 'p') AND c.relnamespace = 'public'::regnamespace)")
+        return c.fetchone()[0] is True
 
 
 def read_rows():
