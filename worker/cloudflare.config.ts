@@ -15,6 +15,10 @@ if (!local) {
 const pages = env.VPAGES_PAGES_DOMAIN || (local ? "localhost:8820" : "");
 // `cf dev` answers for every host. A deploy needs the dashboard's domain and a route for all the pages'.
 const online = origin.startsWith("https://") && !env.VPAGES_NO_DOMAIN;
+// VPAGES_BARE=route: the bare pages domain is a route too, not a custom domain. Then nothing about its DNS changes with a
+// deploy, and all the names move, and move back, when their DNS records go through Cloudflare or not.
+const bareRoute = online && !!env.VPAGES_OLD_HOME && env.VPAGES_BARE === "route";
+const zone = env.VPAGES_PAGES_ZONE || pages;
 
 export default defineConfig({
 	worker: {
@@ -22,13 +26,13 @@ export default defineConfig({
 		compatibilityDate: "2026-12-01",
 		// Checks put something in front of it, to look like https.
 		entrypoint: env.VPAGES_ENTRY || "./worker.js",
-		...(online ? { domains: [...new Set([new URL(origin).hostname, ...(env.VPAGES_OLD_HOME ? [pages] : [])])] } : {}),
+		...(online ? { domains: [...new Set([new URL(origin).hostname, ...(env.VPAGES_OLD_HOME && !bareRoute ? [pages] : [])])] } : {}),
 		// Without its names, on the day of the move, its workers.dev address is the only one, for move/export_now.py.
 		workersDev: !!env.VPAGES_NO_DOMAIN,
 		previewUrls: false,
 		// Publishing asks the database several things, one after the other, so it is done next to it.
 		...(env.VPAGES_PLACEMENT ? { placement: { region: env.VPAGES_PLACEMENT } } : {}),
-		triggers: [{ type: "scheduled", schedule: "* * * * *" }, { type: "scheduled", schedule: "0 3 * * *" }, ...(online ? [{ type: "fetch" as const, pattern: `*.${pages}/*`, zone: env.VPAGES_PAGES_ZONE || pages }] : [])],
+		triggers: [{ type: "scheduled", schedule: "* * * * *" }, { type: "scheduled", schedule: "0 3 * * *" }, ...(online ? [`*.${pages}/*`, ...(bareRoute ? [`${pages}/*`] : [])].map((pattern) => ({ type: "fetch" as const, pattern, zone })) : [])],
 		env: {
 			DB: bindings.d1({ name: env.VPAGES_D1_NAME || "vpages", id: env.VPAGES_D1_ID || (local ? "00000000-0000-4000-8000-000000000000" : "") }),
 			// Private. Everything in it is served by the Worker, after it has looked at who asks.
