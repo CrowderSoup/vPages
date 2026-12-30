@@ -1,0 +1,283 @@
+/// The History tab: the last five versions, the ones that are kept, and looking at one. Everything works as plain links and
+/// forms; history.js puts the same in dialogs.
+namespace vpages
+
+pub struct Moment { pub size: str, pub iso: str, pub date: str }
+
+priv fn moment(at: i64, size: str) -> Moment { Moment { size: size.clone(), iso: iso(at), date: long_date(at) } }
+
+priv fn draw_moment(m: Moment, mut v: web.View<()>) {
+    v.el("time") { v => v.attr("data-when", m.size); v.attr("datetime", m.iso); v.text(m.date) }
+}
+
+pub struct VersionRow { pub id: i64, pub slug: str, pub iso: str, pub date: str, pub time: Moment, pub live: bool, pub live_word: str, pub thumb: Thumb, pub by_name: bool, pub title: str, pub unnamed: bool, pub marked: bool, pub named: bool, pub name: str, pub size: str, pub restored: bool, pub from: Moment, pub moved: bool, pub by: str, pub what: str, pub none: bool, pub changed: Vec<str>, pub added: Vec<str>, pub removed: Vec<str>, pub last: bool, pub kept: bool }
+
+priv fn draw_version_row(r: VersionRow, mut v: web.View<()>) {
+    v.li(class: "ver") { v =>
+        v.attr("data-version", "${r.id}"); v.attr("data-iso", r.iso); v.attr("data-date", r.date); v.attr("data-live", r.live_word)
+        v.link("/projects/${r.slug}/history/${r.id}/", class: "ver-thumb") { v =>
+            v.attr("data-look", ""); v.attr("aria-label", "Preview the version from ${r.date}")
+            draw_thumb(r.thumb, mut v)
+        }
+        v.div { v =>
+            v.div(class: "ver-when") { v =>
+                if r.by_name {
+                    v.text(r.title)
+                    if r.unnamed { draw_moment(r.time, mut v) }
+                } else {
+                    draw_moment(r.time, mut v)
+                }
+                if r.live { v.span(class: "chip") { v => v.text("Live now") } }
+                if r.marked {
+                    v.span(class: "chip copper") { v =>
+                        v.text("Kept")
+                        if r.named { v.text(": ${r.name}") }
+                    }
+                }
+            }
+            v.div(class: "ver-what") { v =>
+                if r.by_name {
+                    draw_moment(r.time, mut v)
+                    v.text(" · ${r.size}")
+                } else if r.restored {
+                    v.text("You restored the version from ")
+                    draw_moment(r.from, mut v)
+                } else {
+                    if !r.moved { v.text("Published by ") }
+                    v.text("${r.by} · ${r.what}")
+                }
+            }
+            v.el("details") { v =>
+                v.el("summary") { v => v.text("What changed") }
+                v.ul { v =>
+                    if r.none { v.li { v => v.text("Nothing. The files are the same as before.") } }
+                    for p in r.changed { v.li { v => v.text("Changed "); v.code { v => v.text(p) } } }
+                    for p in r.added { v.li { v => v.text("Added "); v.code { v => v.text(p) } } }
+                    for p in r.removed { v.li { v => v.text("Removed "); v.code { v => v.text(p) } } }
+                }
+            }
+            if r.last { v.p(class: "hint") { v => v.text("Goes away with the next publish, unless you keep it.") } }
+        }
+        v.div(class: "ver-side") { v =>
+            if r.kept {
+                if r.by_name {
+                    v.link("/projects/${r.slug}/history/${r.id}/drop/", class: "btn-sm quiet") { v => v.attr("data-drop", ""); v.text("Stop keeping") }
+                } else {
+                    v.el("form") { v =>
+                        v.attr("method", "post"); v.attr("action", "/projects/${r.slug}/history/${r.id}/drop/")
+                        v.el("button", class: "btn-sm quiet") { v => v.attr("type", "submit"); v.text("Stop keeping") }
+                    }
+                }
+            } else {
+                v.link("/projects/${r.slug}/history/${r.id}/keep/", class: "btn-sm quiet") { v => v.attr("data-keep", ""); v.text("Keep") }
+            }
+            if !r.live {
+                v.el("form") { v =>
+                    v.attr("method", "post"); v.attr("action", "/projects/${r.slug}/history/${r.id}/restore/"); v.attr("data-restore", "")
+                    v.el("button", class: "btn-sm quiet") { v => v.attr("type", "submit"); v.text("Restore") }
+                }
+            }
+        }
+    }
+}
+
+priv fn names_at(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in list_at(v, key) ?? [] { if i is .Str { value } { out.push(value.clone()) } }
+    out
+}
+
+/// "2 files changed, 1 added"
+pub fn change_summary(first: bool, changed: u64, added: u64, removed: u64) -> str {
+    if first { return "First version" }
+    let out: Vec<str> = []
+    for k in [(changed, "changed"), (added, "added"), (removed, "removed")] {
+        if k.0 == 0 { continue }
+        out.push(if out.len() == 0 { "${k.0} ${if k.0 == 1 { "file" } else { "files" }} ${k.1}" } else { "${k.0} ${k.1}" })
+    }
+    if out.len() == 0 { "No files changed" } else { std.text.join(out, ", ") }
+}
+
+pub struct HistoryData { pub single: bool, pub recent: Vec<VersionRow>, pub old: Vec<VersionRow>, pub any_kept: bool, pub used: str, pub most: str }
+
+pub fn history_data(c: Ctx, p: ProjectRow) -> HistoryData needs { Db } fails { cf.BindingError } {
+    let recent: Vec<VersionRow> = []
+    let old: Vec<VersionRow> = []
+    let any_kept = false
+    for r in version_rows(p.id)? {
+        let v = parsed(r.text("changes")) ?? std.json.Value.Null
+        let changed = names_at(v, "changed")
+        let added = names_at(v, "added")
+        let removed = names_at(v, "removed")
+        let at = r.int("made_at")
+        let kept = r.int("kept") == 1
+        let is_recent = r.int("recent") == 1
+        let live = r.int("live") == 1
+        let name = r.text("name")
+        let moved = r.text("client") == MOVED
+        any_kept = any_kept || kept
+        let thumb = thumb_at(p, r.text("picture_key"), "/projects/${p.slug}/history/${r.int("id")}/picture/")
+        let row = VersionRow { id: r.int("id"), slug: p.slug.clone(), iso: iso(at), date: long_date(at), time: moment(at, if !is_recent && name.len() == 0 { "small" } else { "big" }), live, live_word: if live { "1" } else { "" }, thumb, by_name: !is_recent, title: if name.len() > 0 { name.clone() } else { "Version from " }, unnamed: name.len() == 0, marked: kept && is_recent, named: name.len() > 0, name, size: file_size(r.int("bytes")), restored: !r.is_null("restored_from"), from: moment(r.int("restored_at"), "small"), moved, by: if r.text("client").len() > 0 { r.text("client") } else { "you" }, what: if moved { files_words(r.int("files")) } else { change_summary(r.int("number") == 1, changed.len(), added.len(), removed.len()) }, none: changed.len() + added.len() + removed.len() == 0, changed, added, removed, last: recent.len() == 4 && !kept, kept }
+        if is_recent { recent.push(row) } else { old.push(row) }
+    }
+    HistoryData { single: recent.len() + old.len() == 1, recent, old, any_kept, used: file_size(stored(c.person)?), most: file_size(MAX_PERSON) }
+}
+
+pub fn draw_history_tab(h: HistoryData, mut v: web.View<()>) {
+    v.div(class: "detail-wide stack", id: "history") { v =>
+        v.section(class: "card panel") { v =>
+            v.h2 { v => v.text("Recent versions") }
+            v.p(class: "muted") { v =>
+                if h.single { v.text("Each time this page is published, the version before it shows up here, so you can go back.") }
+                else { v.text("The last five are here. Restoring one brings back its files. The title, address and sharing stay as they are now.") }
+            }
+            v.ul(class: "ver-list") { v =>
+                for row in h.recent { draw_version_row(row, mut v) }
+            }
+        }
+        if h.old.len() > 0 {
+            v.section(class: "card panel") { v =>
+                v.h2 { v => v.text("Kept") }
+                v.p(class: "muted") { v => v.text("Older versions you chose to keep. They stay until you say otherwise.") }
+                v.ul(class: "ver-list") { v =>
+                    for row in h.old { draw_version_row(row, mut v) }
+                }
+            }
+        }
+        if h.any_kept {
+            v.p(class: "hint") { v => v.text("The live version and the ones you keep count toward your storage. Other recent versions don't. You're using ${h.used} of ${h.most}.") }
+        }
+    }
+    v.el("dialog", class: "ver-ask", id: "ask-restore") { v =>
+        v.attr("aria-labelledby", "ask-restore-h")
+        v.el("form") { v =>
+            v.attr("method", "post"); v.attr("action", "/")
+            v.h2(id: "ask-restore-h") { v => v.text("Restore this version?") }
+            v.p { v =>
+                v.text("The page goes back to how it was ")
+                v.el("time") { v => v.attr("data-when", "at") }
+                v.text(". Anyone with access sees it right away.")
+            }
+            v.p { v => v.text("The version that's live now stays in the list, so you can undo this.") }
+            v.div(class: "ver-acts") { v =>
+                v.el("button", class: "btn quiet") { v => v.attr("type", "button"); v.attr("data-close", ""); v.text("Cancel") }
+                v.el("button", class: "btn") { v => v.attr("type", "submit"); v.text("Restore") }
+            }
+        }
+    }
+    v.el("dialog", class: "ver-ask", id: "ask-keep") { v =>
+        v.attr("aria-labelledby", "ask-keep-h")
+        v.el("form") { v =>
+            v.attr("method", "post"); v.attr("action", "/")
+            v.h2(id: "ask-keep-h") { v => v.text("Keep this version") }
+            v.p { v => v.text("It stays until you say otherwise, however often the page is published.") }
+            v.label { v =>
+                v.text("Name, if you like")
+                v.el("input") { v => v.attr("name", "name"); v.attr("maxlength", "60"); v.attr("placeholder", "Before the redesign"); v.attr("autocomplete", "off") }
+            }
+            v.div(class: "ver-acts") { v =>
+                v.el("button", class: "btn quiet") { v => v.attr("type", "button"); v.attr("data-close", ""); v.text("Cancel") }
+                v.el("button", class: "btn") { v => v.attr("type", "submit"); v.text("Keep") }
+            }
+        }
+    }
+    v.el("dialog", class: "ver-ask", id: "ask-drop") { v =>
+        v.attr("aria-labelledby", "ask-drop-h")
+        v.el("form") { v =>
+            v.attr("method", "post"); v.attr("action", "/")
+            v.h2(id: "ask-drop-h") { v => v.text("Delete this version?") }
+            v.p { v => v.text("It isn't one of the last five, so it goes away for good when you stop keeping it.") }
+            v.div(class: "ver-acts") { v =>
+                v.el("button", class: "btn quiet") { v => v.attr("type", "button"); v.attr("data-close", ""); v.text("Cancel") }
+                v.el("button", class: "btn") { v => v.attr("type", "submit"); v.text("Delete it") }
+            }
+        }
+    }
+    v.el("dialog", class: "ver-look", id: "look") { v =>
+        v.attr("aria-label", "Preview")
+        v.div(class: "look-bar") { v =>
+            v.div { v =>
+                v.el("b") { v => v.el("time") { v => v.attr("data-when", "big") } }
+                v.span { v => v.attr("data-words", "") }
+            }
+            v.div(class: "look-acts") { v =>
+                v.el("button", class: "btn quiet") { v => v.attr("type", "button"); v.attr("data-close", ""); v.text("Close") }
+                v.el("button", class: "btn") { v => v.attr("type", "button"); v.attr("data-look-restore", ""); v.text("Restore") }
+            }
+        }
+        v.el("iframe") { v => v.attr("sandbox", "allow-scripts allow-forms allow-popups allow-modals"); v.attr("title", "The page") }
+    }
+}
+
+/// /projects/<slug>/history/<id>/ shows a version, .../picture/ is what it looked like, .../keep/ and .../drop/ ask before they do it.
+pub fn history_get(c: Ctx, d: Desk, p: ProjectRow, id: i64, what: str) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails { Refused, cf.BindingError } {
+    let rows = Db.query("SELECT made_at, picture_key FROM versions WHERE id = ? AND project = ? AND number > 0 AND dropped_at = 0", [int(id), text(p.id)])?
+    if rows.len() != 1 { return missing_page(c) }
+    let slug = p.slug.clone()
+    match what {
+        "keep" => return framed(c, d, PageLook { title: "Keep a version · vPages" }) { v =>
+            v.section(class: "card panel narrow") { v =>
+                v.h1 { v => v.text("Keep this version") }
+                v.p(class: "muted") { v => v.text("It stays until you say otherwise, however often the page is published.") }
+                v.el("form", class: "stack") { v =>
+                    v.attr("method", "post"); v.attr("action", "/projects/$slug/history/$id/keep/")
+                    v.label(class: "field") { v =>
+                        v.span { v => v.text("Name, if you like") }
+                        v.el("input") { v => v.attr("name", "name"); v.attr("maxlength", "60"); v.attr("placeholder", "Before the redesign"); v.attr("autocomplete", "off") }
+                    }
+                    v.div(class: "actions") { v =>
+                        v.el("button", class: "btn") { v => v.attr("type", "submit"); v.text("Keep") }
+                        v.link("/projects/$slug/?tab=history", class: "btn quiet") { v => v.text("Cancel") }
+                    }
+                }
+            }
+        },
+        "drop" => return framed(c, d, PageLook { title: "Delete a version · vPages" }) { v =>
+            v.section(class: "card panel narrow") { v =>
+                v.h1 { v => v.text("Delete this version?") }
+                v.p(class: "muted") { v => v.text("It isn't one of the last five, so it goes away for good when you stop keeping it.") }
+                v.el("form", class: "actions") { v =>
+                    v.attr("method", "post"); v.attr("action", "/projects/$slug/history/$id/drop/")
+                    v.el("button", class: "btn solid-danger") { v => v.attr("type", "submit"); v.text("Delete it") }
+                    v.link("/projects/$slug/?tab=history", class: "btn quiet") { v => v.text("Cancel") }
+                }
+            }
+        },
+        "picture" => return if rows[0].is_null("picture_key") { missing_page(c) } else { picture_file(c, rows[0].text("picture_key"), "image/jpeg") },
+        "" => {}
+        _ => return missing_page(c),
+    }
+    let url = version_link(c, p.id, id)?
+    if (c.req.header("accept") ?? "").contains("application/json") {
+        let o = Obj.new()
+        o.text("url", url)
+        let res = cf.Response.json(200, o.done())
+        no_store(mut res)
+        return res
+    }
+    let live = Db.query("SELECT 1 AS yes FROM projects WHERE id = ? AND current = ?", [text(p.id), int(id)])?.len() == 1
+    let time = moment(rows[0].int("made_at"), "big")
+    let words = look_words(live)
+    look_page(c) { v =>
+        v.div(class: "look-page") { v =>
+            v.div(class: "look-bar") { v =>
+                v.div { v =>
+                    v.el("b") { v => draw_moment(time, mut v) }
+                    v.span { v => v.text(words) }
+                }
+                v.div(class: "look-acts") { v =>
+                    v.link("/projects/$slug/?tab=history", class: "btn quiet") { v => v.text("Close") }
+                    if !live {
+                        v.el("form") { v =>
+                            v.attr("method", "post"); v.attr("action", "/projects/$slug/history/$id/restore/")
+                            v.el("button", class: "btn") { v => v.attr("type", "submit"); v.text("Restore") }
+                        }
+                    }
+                }
+            }
+            v.el("iframe") { v => v.attr("src", url); v.attr("sandbox", "allow-scripts allow-forms allow-popups allow-modals"); v.attr("title", "The page") }
+        }
+    }
+}
+
+priv fn look_words(live: bool) -> str { if live { "This is the version that's live now." } else { "Only you can see this preview. The live page hasn't changed." } }

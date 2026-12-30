@@ -1,0 +1,106 @@
+/// R2, a Worker's file storage, by the name of its binding.
+// Adapted from Artery (https://github.com/matthewp/artery), MIT.
+namespace cf
+
+/// What R2 knows about an object. `etag` is bare (no quotes); `uploaded` is milliseconds
+/// since the epoch (0 in memory).
+pub struct ObjectInfo {
+    pub key: str = ""
+    pub size: u64 = 0
+    pub etag: str = ""
+    pub content_type: str = "application/octet-stream"
+    pub uploaded: u64 = 0
+}
+
+/// An object and its bytes.
+pub struct Object {
+    pub key: str = ""
+    pub size: u64 = 0
+    pub etag: str = ""
+    pub content_type: str = "application/octet-stream"
+    pub uploaded: u64 = 0
+    pub body: Vec<u8> = []
+}
+
+/// The body as text.
+pub fn Object.text(o: Object) -> str { std.text.from_utf8_lossy(o.body) }
+
+/// An object to write with `put_all`, which writes up to six at a time and answers when all are written.
+pub struct R2Item {
+    pub key: str
+    pub content_type: str
+    pub body: Vec<u8>
+}
+
+pub struct R2List {
+    pub prefix: str = ""
+    pub cursor: str = ""
+    pub limit: u32 = 0
+    pub delimiter: str = ""
+}
+
+pub struct R2Page {
+    pub objects: Vec<ObjectInfo> = []
+    pub prefixes: Vec<str> = []
+    pub truncated: bool = false
+    pub cursor: str = ""
+}
+
+pub service R2 {
+    fn get(binding: str, key: str) -> Option<Object> fails { BindingError };
+    fn put(binding: str, key: str, body: [u8], content_type: str) -> ObjectInfo fails { BindingError };
+    fn put_all(binding: str, items: Vec<R2Item>) fails { BindingError };
+    fn head(binding: str, key: str) -> Option<ObjectInfo> fails { BindingError };
+    fn delete(binding: str, key: str) fails { BindingError };
+    fn list(binding: str, opts: R2List) -> R2Page fails { BindingError };
+}
+
+pub fn encode_r2_items(items: Vec<R2Item>) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(items.len().to_u32())
+    for i in items {
+        out.push_u32_le(i.key.len().to_u32())
+        out.push_str(i.key)
+        out.push_u32_le(i.content_type.len().to_u32())
+        out.push_str(i.content_type)
+        out.push_u32_le(i.body.len().to_u32())
+        out.push_bytes(i.body)
+    }
+    out
+}
+
+priv fn rd_info(b: [u8], mut at: u64) -> ObjectInfo fails { std.Malformed } {
+    let key: str = wire_str(b, mut at)?
+    let etag: str = wire_str(b, mut at)?
+    let content_type: str = wire_str(b, mut at)?
+    let size: u64 = wire_u64(b, mut at)?
+    let uploaded: u64 = wire_u64(b, mut at)?
+    ObjectInfo { key, size, etag, content_type, uploaded }
+}
+
+pub fn decode_object_info(b: [u8]) -> ObjectInfo fails { std.Malformed } {
+    let at: u64 = 0
+    rd_info(b, mut at)?
+}
+
+pub fn decode_object(b: [u8]) -> Object fails { std.Malformed } {
+    let at: u64 = 0
+    let i: ObjectInfo = rd_info(b, mut at)?
+    let body: Vec<u8> = wire_bytes(b, mut at)?
+    Object { key: i.key, size: i.size, etag: i.etag, content_type: i.content_type, uploaded: i.uploaded, body }
+}
+
+pub fn decode_r2_page(b: [u8]) -> R2Page fails { std.Malformed } {
+    let at: u64 = 0
+    let nobj: u64 = wire_u32(b, mut at)?
+    let objects: Vec<ObjectInfo> = []
+    for _ in 0..nobj { objects.push(rd_info(b, mut at)?) }
+    let npref: u64 = wire_u32(b, mut at)?
+    let prefixes: Vec<str> = []
+    for _ in 0..npref { prefixes.push(wire_str(b, mut at)?) }
+    if at + 1 > b.len() { fail std.Malformed { at } }
+    let truncated: bool = b[at] != 0
+    at += 1
+    let cursor: str = wire_str(b, mut at)?
+    R2Page { objects, prefixes, truncated, cursor }
+}

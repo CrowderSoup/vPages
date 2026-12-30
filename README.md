@@ -1,45 +1,98 @@
 # vPages
 
-A static site host with an MCP server, part of the vSuite family alongside vTodo and vJournal. Someone tells any MCP-connected agent "publish this to vPages" and gets `https://<handle>.vpages.site/<project>/`, and other agents can read files directly or open private pages in a browser without logging in.
+One Cloudflare Worker written in Blood with [blood-web](https://github.com/CrowderSoup/blood-web), a D1 database, and a private R2 bucket.
 
-The handle comes from the first sign-in. Callers never pass it. Pocket ID people get it from Pocket ID. An invited Google sign-in gets the username the waitlist is holding. Each person has their own subdomain so one person's pages cannot read another's. The landing page and the dashboard stay on `vpages.site`.
+It has publishing, versions, serving, private pages, uploads, sign-in, pictures of pages, the dashboard with History, stats and the waitlist, and MCP with its own OAuth server. `move/` brings the data over from the Django app: see [its README](move/README.md).
 
-## What v1 does
+## Commands
 
-- **vSuite UI:** Shares the vSuite design tokens, typography (`Plus Jakarta Sans` + `Literata`), light/dark/auto theme switcher, app switcher (`VTODO_URL`, `VJOURNAL_URL`), and responsive sidebar/bottombar frame vendored from vJournal via `scripts/vsuite_theme.py`.
-- **Landing page:** Pocket ID login, Google for an invited email, and a waitlist (username, email, confirmation link, honeypot, rate limit). Confirming the email holds that username. Joining does not create a site. The sign-in provider is inferred from the email domain. The Google button appears only when `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are set.
-- **Dashboard, once you are logged in:** Copy a project URL, open it, edit the title and slug, change public/private, share a private project by email, browse private projects shared with you, or delete a project in two steps. No uploader. The same page explains how to connect any remote MCP client to `{PUBLIC_URL}/mcp`. Name, bio, and picture for `https://<handle>.vpages.site/` are edited at `/_profile`. That public page lists public projects only, by title. A public project can take over that address instead: pick it under **Profile page** in `/_profile`, or call `set_profile`. It is then served at `/` (its `/<slug>/` address redirects there, and root paths like `/style.css` resolve from it unless another project owns that first path segment, which `publish` and renaming warn about). `/_profile.json` on the subdomain returns the live name, bio, picture path and public projects for such a page to read. Making that project private, deleting it, or deactivating the account goes back to the default card.
-- **Waitlist review:** `/_admin`, accessible only to handles in `ADMIN_HANDLES` (default `crowdersoup`). Other logins get a 404. The queue searches username or email and filters by confirmed, waiting, invited, signed in, and collision.
-- **MCP tools on `/mcp`:** `create_upload`, `publish`, `list`, `read_file`, `create_view_link`, `set_project`, `set_visibility`, `get_profile`, `set_profile`, `delete`, `stats`.
-  - `get_profile` and `set_profile` read and change the display name, bio, and profile page (`profile_project`, by id or slug; `""` clears it). Projects carry `is_profile`, and the profile project's `url` is the root address.
-  - `list` returns both `projects` (yours) and `shared` (private projects other people shared with your email).
-  - `read_file` reads a file directly from any project you own or have shared access to (`id`, `slug`, former slug, or `owner/slug`), returning text inline or a short-lived (120s) signed `download_url` for large/binary files.
-  - `create_view_link` mints a short-lived signed browser handoff URL (default 120 seconds, 10–600s allowed) for any private project you can view, setting a project-path-scoped `vpages_view` cookie (1-hour lifetime) without needing a human login or exposing your parent session.
-  - `stats` returns views and visits for one of your projects (daily rows, top pages, top referrers) or for all of them, over `7d`, `30d` or `90d`, or `from_date`/`to_date` within 400 days, compared with the period before. Owners only.
-  - `delete` returns a confirm token first. `publish` sets visibility only when creating a project. Each project has a stable `id`, `title`, and `slug`; former slugs still resolve and redirect.
-- **Stats:** every view of an HTML page is counted on the server as it is served (`apps/stats`). Nothing is added to the page: no script, no cookie. A visit is one browser on one UTC day, from a hash keyed by a salt that is deleted once its day is rolled up, so IP addresses and user agents are never stored. Bots, link previews and prefetches are left out. Finished days are folded into daily tables lazily, with no scheduler (`manage.py stats_rollup` does it by hand). Each dashboard card shows its last 30 days, linking to `/projects/<slug>/stats/` (7, 30 or 90 days: totals, a daily chart, top pages and referrers). **Stats** in the sidebar is `/_stats`, every project together. "All pages" and "All referrers" open the full lists, site-wide or per project, with a filter, sorting by views or visits, and 50 rows at a time. Charts are SVG drawn on the server, because the CSP allows no inline styles. Design and mockups: `docs/analytics/`.
-- A file that is already on disk is uploaded with `create_upload`, then `curl -T` to the returned URL, then `{path, upload_id}` in `publish`. `text` and `content_base64` are for short files composed in the tool call. `publish` mode `patch` updates only the files you send; `replace` is the default and drops the rest. `list` and `publish` return `bytes` and `sha256` for each file.
-- Files are static. A project must include `index.html`. Private projects are served by this app after a host-only cookie on that project path. The dashboard session cookie is never scoped at `.vpages.site`.
-
-## Run
+Needs Node, the Blood compiler on your `PATH`, and for the checks a Python with `cryptography`, and with `playwright` and Chrome for the last one.
 
 ```sh
-uv sync
-cp .env.example .env
-uv run python manage.py migrate
-uv run uvicorn config.asgi:application --reload
+npm ci
+npm run build
+npm test                  # unit tests
+python dev/check.py       # everything else: its own server on 8820, with an empty database in a temporary folder
+python dev/check_pictures.py  # pictures of pages, also of pages that try to misuse the browser; needs playwright and Chrome
+python dev/browser.py OUT  # clicks through the dashboard in Chrome, with pictures of every page in OUT
+python dev/check_mcp.py   # MCP and OAuth, on 8830. With the `mcp` package it runs the official client too
+VPAGES_CHECK_PORT=8840 python dev/check.py   # any of the three on another port, and the one after it
+python move/check_move.py  # the move from the Django app, with made-up data. Needs docker and the Django app's Python
+python move/rehearse.py   # one full rehearsal: move, open, publish/delete, close, back and compare
+python dev/check_cleanup.py  # clean-up bounds, errors, rechecks and age (also check_storage/atomic/secrets/export)
+python dev/oidc.py &      # a stand-in for the sign-in server, on 8821
+node dev/chrome.mjs &     # a stand-in for Browser Run, on 8822, with the Chrome that is installed
+npm run dev               # http://localhost:8820, and http://<handle>.localhost:8820
 ```
 
-Tests: `uv run pytest`.
+The checks use the same ports, so run them one after another.
 
-Pocket ID has to be configured (`POCKET_ID_URL`, client id, secret) before that login works. Google sign-in needs `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Add those two names to the Kamal secret list once the client exists. The waitlist email uses the Resend SMTP settings in `.env`. With the console backend, the confirmation link is printed instead of sent.
+`cf dev` doesn't run the timer by itself. `curl http://localhost:8820/cdn-cgi/local/scheduled` does it once.
 
-## Security
+## Settings
 
-MCP clients register their own OAuth 2.1 + PKCE client via dynamic client registration (`/o/register/`). Allowed redirect URIs are HTTPS callbacks with a real host, loopback HTTP callbacks (`localhost`, `127.0.0.1`, `[::1]` on any port/path), and allowed desktop app schemes (`cursor:`, `vscode:`, `vscode-insiders:`, `windsurf:`, `claude:`, `antigravity:`, `zed:`, `raycast:`). Non-loopback HTTP, fragments, userinfo, and unsafe schemes are rejected. Refresh tokens do not rotate, with a 120-second overlap window for replaced access tokens so concurrent agents never revoke each other's grant. The HTML form for creating OAuth clients by hand is off. Django admin requires both staff and a handle in `ADMIN_HANDLES`.
+All come from the environment when it is deployed: see `deploy.env.sample`. Three are secrets of the Worker:
 
-Sign-in redirects stay on the parent host. Parent pages restrict `form-action` to `'self'` and the configured IdPs; `/o/authorize/` omits `form-action` because Chromium and Safari enforce it across the full redirect chain after a consent POST (for example, Google's `oauth-redirect.googleusercontent.com` relaying to `gemini.google.com`), while the server still strictly validates `redirect_uri` against the registered client. Login, OAuth, download, and admin routes do not run on a user subdomain. The dashboard session cookie is host-only and uses the `__Host-` prefix, so a published page cannot plant it. Signed download URLs (`/_download/<token>`) always force `Content-Disposition: attachment` and `Content-Security-Policy: default-src 'none'; sandbox` on the parent host. Projects under one handle share an origin, so viewer cookies are scoped strictly to `/<slug>/`.
+- `SIGNING_KEY`: 32 random bytes in base64 (`openssl rand -base64 32`). Signs links and the cookies for private pages, and seals unfinished sign-ins. A new one ends all of those.
+- `OIDC_CLIENT_SECRET`: from the sign-in server. The return address to give it is `<origin>/login/callback`.
 
-## Not done yet
+- `RESEND_KEY`: sends email through [Resend](https://resend.com). `VPAGES_MAIL_FROM` has to be at a domain it may send for.
 
-Deploy with `kamal deploy` from a checkout that has `.kamal/secrets`. The proxy does not buffer responses, so Claude's subscription stream is delivered while it is still open. The wildcard certificate is not issued by Kamal. `SSL_CERTIFICATE_PEM` and `SSL_PRIVATE_KEY_PEM` are a DNS-01 certificate for `vpages.site` and `*.vpages.site`. Renew it before it expires and deploy again. The app serves files itself so a private project can be gated. A public CDN in front is a later choice.
+Admins see the waitlist and invite people. No page can make someone an admin: once they have signed in, use `npm run admin -- add <handle>` with `deploy.env` loaded. An account without an email, or one whose sign-in has to be linked by hand, can be linked with `npm run admin -- link <handle> <sub>`. Inviting only marks someone here. The invitation itself is made at the sign-in server, which `VPAGES_INVITE_URL` leads to.
+
+In development no email is sent. It stays in the `outbox` table, readable.
+
+`VPAGES_DEV=1` turns on `/_dev/in` and `/_dev/do`, which sign in as anyone and do what MCP will. They only answer when the address is `http://localhost` as well.
+
+Don't let Cloudflare cache people's pages (no Workers Cache, no cache rule): who may see them is asked every time.
+
+## How publishing works
+
+1. The new files go to R2 under names never used before, each with a row in `objects` written first.
+2. A complete new version goes into `versions` and `version_files`. Nobody sees it yet.
+3. One `UPDATE` makes it live, if the version it was based on is still the live one, its uploads are unused, every file is there and there is room for it. Triggers in the migration do what belongs to that within the same statement: number it, use up its uploads, push the sixth version off the list, remember a former address.
+4. If someone else was first, it starts again at 2 on top of theirs, so a patch never loses another's files.
+
+Stopping anywhere before 3 changes nothing for readers. The timer deletes what is left behind after an hour (never anything younger than a day), and bytes at least a day old after the last thing that used them is gone. Clean-up only touches listed prefixes, stops above 100 objects or 10%, rechecks before deleting, and never touches `exports/`.
+
+## Moving, opening and exports
+
+Before the move is finalized `/` answers 503 with `Retry-After`, and the timer, clean-up and nightly export do nothing. `move/move.py open` runs full verification itself and writes the marker; `close` puts it back to 503 and jobs off before going back with `move/back.py`, and in one atomic D1 batch also creates BEFORE INSERT/UPDATE/DELETE guard triggers on every app table so a request that passed the Worker check before close cannot write afterwards. `reopen` drops exactly those triggers and clears the marker in one batch; both are idempotent. `dev/check_close.py` proves held requests, close under load, retries and R2 safety; `move/check_move.py` and `move/rehearse.py` cover the move, open, new writes, close, way back, reopening and live page comparison.
+
+The scheduled export at 03:00 UTC writes `exports/` in the bucket in `common/backup/FORMAT.md`. `move/restore.py` brings it all back from the backup into an empty D1 and bucket (`move/README.md`, "Back from the backup"), and `dev/check_export.py` checks that the same pages and permissions come out byte for byte.
+
+## Apps
+
+An app finds everything from `<origin>/mcp`: it registers itself, a person says yes at `/o/authorize/`, and it gets an access token for an hour and a refresh token for 30 days. A refresh gives a new access token and the same refresh token, whose 30 days start over, because several agents can share one connection. The access tokens before it keep their hour. A code that is used twice ends the connection. People see and disconnect their apps at `/_settings/mcp/`.
+
+`dev/django_tools.json` is what the Django app's `tools/list` said, for `dev/check_mcp.py` to compare with.
+
+## Pictures of pages
+
+Each version has its own picture, and a project shows its live version's. The timer takes them in [Browser Run](https://developers.cloudflare.com/browser-run/), up to four a minute, each in a browser of its own that is closed right after.
+
+- **When:** 30 seconds after the last publish. A page can have eight right after another, then one every three hours, so one that is published every hour costs eight a day. Refresh takes one anyway: 20 at once for a person, then one every three minutes. Restoring a version takes its picture along.
+- **If it fails:** again after 5 and after 20 minutes, then not until the next publish. When there is no browser to be had, that doesn't count.
+- **What the page sees:** itself at its real address. `previews.js` answers for that address with the files of that one version, so there is no cookie and no view. Other requests go out only to public https sites. Not to the dashboard, anyone else's pages, other projects, addresses in numbers, or names that lead to a private address. Names are looked up at `cloudflare-dns.com`.
+- **What it can't do:** open windows, download, use sockets or service workers, or go somewhere else. If it leaves its own files there is no picture.
+
+Browser Run is billed by the time browsers are open, and needs no setting besides the binding.
+
+## Where things are
+
+- `worker.js`: sends files from R2, takes uploads, serves `static/`, counts views and sends email after the answer, the timer
+- `app/app.blood`: routes; `context.blood`: whose address it is and who is signed in
+- `publish.blood`, `history.blood`, `projects.blood`, `uploads.blood`, `profile.blood`: what the dashboard and MCP call
+- `serve.blood`: people's addresses, private pages, older versions, downloads
+- `mcp.blood`: the protocol; `mcp_tools.blood`: the tools and their descriptions
+- `oauth.blood`: registering, codes and tokens; `oauth_consent.blood`: the question, and connected apps
+- `stats_read.blood`: reading views and visits back
+- `previews.js`: takes the pictures; `previews.blood`: when, and whose they are
+- `signin.blood`, `tokens.blood`, `stats.blood`, `tidy.blood`, `export.blood`
+- `shell.blood`: the frame around a page, its policy, and what was just done; `frame.blood`: its markup
+- `pages.blood`, `project_pages.blood`, `history_pages.blood`, `landing.blood`, `connected.blood`: the pages; `forms.blood`: what their forms do
+- `stats_data.blood`, `stats_pages.blood`, `charts.blood`; `waitlist.blood`, `mail.blood`
+- `dev.blood`: the doors for developing
+- `dev/`: the checks and their stand-ins: `oidc.py`, `chrome.mjs`, `fake_web.js` and others
+- `static/`: the vSuite theme, scripts and pictures. `tools/static.mjs` puts them in the Worker, which serves them only at the dashboard's address, so that they never hide a file of someone's
+- `packages/cf`, `packages/cf_host`, `packages/worker`: Cloudflare bindings (D1, R2, Crypto, Vars, Fetch) and the `blood-web` JSPI Worker bridge

@@ -1,0 +1,70 @@
+/// What people say about themselves on their public page.
+namespace vpages
+
+const BIO_MOST: u64 = 500
+const PICTURE_MOST: u64 = 2097152
+
+pub fn check_name(raw: str) -> str fails { Refused } {
+    let n = one_line(raw)
+    if has_controls(n) { fail Refused { why: "Display name can't include control characters." } }
+    if letters(n) > 80 { fail Refused { why: "Display name must be 80 characters or fewer." } }
+    n
+}
+
+pub fn check_bio(raw: str) -> str fails { Refused } {
+    let b: str = raw.replace("\r\n", "\n").replace("\r", "\n").trim()
+    if b.contains("\0") { fail Refused { why: "Bio can't include a null character." } }
+    if letters(b) > BIO_MOST { fail Refused { why: "Bio must be $BIO_MOST characters or fewer." } }
+    b
+}
+
+priv fn begins(data: [u8], with: [u8], at: u64) -> bool {
+    if data.len() < at + with.len() { return false }
+    for i in 0..with.len() { if data[at + i] != with[i] { return false } }
+    true
+}
+
+/// Only pictures made of pixels. An SVG is a document, and would run at the same address as their pages.
+pub fn picture_type(data: [u8]) -> str fails { Refused } {
+    if data.len() == 0 { fail Refused { why: "That picture is empty." } }
+    if data.len() > PICTURE_MOST { fail Refused { why: "That picture is over 2 MB." } }
+    if begins(data, [0x89, 'P', 'N', 'G', 13, 10, 26, 10], 0) { return "image/png" }
+    if begins(data, [0xff, 0xd8, 0xff], 0) { return "image/jpeg" }
+    if begins(data, std.bytes.of_str("GIF87a"), 0) || begins(data, std.bytes.of_str("GIF89a"), 0) { return "image/gif" }
+    if begins(data, std.bytes.of_str("RIFF"), 0) && begins(data, std.bytes.of_str("WEBP"), 8) { return "image/webp" }
+    fail Refused { why: "Use a PNG, JPEG, GIF, or WebP picture." }
+}
+
+pub struct ProfileChange {
+    pub display_name: Option<str> = .None
+    pub bio: Option<str> = .None
+    pub picture: Vec<u8> = []
+    pub remove_picture: bool = false
+    /// An id or slug of a public project to show at the root, or "" for the card.
+    pub project: Option<str> = .None
+}
+
+pub fn update_profile(c: Ctx, ch: ProfileChange) needs { Db, Files, cf.Crypto } fails { Refused, cf.BindingError } {
+    let name: Option<str> = if ch.display_name is .Some(n) { .Some(check_name(n)?) } else { .None }
+    let bio: Option<str> = if ch.bio is .Some(b) { .Some(check_bio(b)?) } else { .None }
+    let kind: str = if ch.picture.len() > 0 { picture_type(ch.picture)? } else { "" }
+    let chosen: Option<str> = .None
+    let slug: str = ""
+    if ch.project is .Some(ref) {
+        chosen = .Some("")
+        if ref.trim().len() > 0 {
+            let p = owned(c.person, ref)?
+            if p.private { fail Refused { why: "${p.slug} is private. Make it public before setting it as your profile page." } }
+            chosen = .Some(p.id.clone())
+            slug = p.slug.clone()
+        }
+    }
+    let key: Option<str> = .None
+    if kind.len() > 0 { key = .Some(keep_bytes(c, "profiles/${c.person.id}", [Body { data: ch.picture.clone(), kind: kind.clone() }])?[0].clone()) }
+    let before = Db.query("SELECT COALESCE(profile_project, '') AS project FROM people WHERE id = ?", [int(c.person.id)])?[0].text("project")
+    let done = Db.query("UPDATE people SET display_name = COALESCE(?2, display_name), bio = COALESCE(?3, bio), picture_key = CASE WHEN ?4 IS NOT NULL THEN ?4 WHEN ?7 = 1 THEN NULL ELSE picture_key END, picture_type = CASE WHEN ?4 IS NOT NULL THEN ?5 WHEN ?7 = 1 THEN '' ELSE picture_type END, picture_size = CASE WHEN ?4 IS NOT NULL THEN ?6 WHEN ?7 = 1 THEN 0 ELSE picture_size END, profile_project = CASE WHEN ?8 IS NULL THEN profile_project ELSE NULLIF(?8, '') END WHERE id = ?1 AND (COALESCE(?8, '') = '' OR EXISTS (SELECT 1 FROM projects WHERE id = ?8 AND person = ?1 AND visibility = 'public')) RETURNING COALESCE(profile_project, '') AS project",
+        [int(c.person.id), maybe(name), maybe(bio), maybe(key), text(kind), int(ch.picture.len().to_i64()), int(if ch.remove_picture { 1 } else { 0 }), maybe(chosen)])?
+    if done.len() != 1 { fail Refused { why: "$slug is private. Make it public before setting it as your profile page." } }
+    // The page at the root usually shows what was changed here, and another page may be there now.
+    let _ = Db.run("UPDATE projects SET preview_due_at = ?1 + $PREVIEW_WAIT WHERE person = ?2 AND ((?3 != ?4 AND id IN (?3, ?4)) OR (id = ?4 AND ?5 = 1))", [int(c.now), int(c.person.id), text(before), text(done[0].text("project")), int(if name is .Some(_) || bio is .Some(_) || kind.len() > 0 || ch.remove_picture { 1 } else { 0 })])?
+}

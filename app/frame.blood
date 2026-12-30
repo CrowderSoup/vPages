@@ -1,0 +1,343 @@
+/// The markup around every page of the dashboard: head, sidebar, bottom bar and messages.
+/// Built as blood-web views (`web.View<()>`) rendered directly to HTML via `web.page`.
+namespace vpages
+
+const ICONS_SVG: str = r##"<svg xmlns="http://www.w3.org/2000/svg" class="svg-sprite" aria-hidden="true"><symbol id="i-more-h" viewBox="0 0 24 24"><circle cx="5.5" cy="12" r="1.2" fill="currentColor"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/><circle cx="18.5" cy="12" r="1.2" fill="currentColor"/></symbol><symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol><symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol><symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol><symbol id="i-logout" viewBox="0 0 24 24"><path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4"/><path d="M10 16l-4-4 4-4M6 12h10"/></symbol><symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></symbol><symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></symbol><symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol><symbol id="i-switch" viewBox="0 0 24 24"><path d="M7 9l5-5 5 5M7 15l5 5 5-5"/></symbol><symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/></symbol><symbol id="i-people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.6 3.4-5.5 6.5-5.5s5.7 1.9 6.5 5.5"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18.5 14.8c1.6.9 2.6 2.6 3 5.2"/></symbol><symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M21 20H3"/></symbol><symbol id="i-code" viewBox="0 0 24 24"><path d="M9 8l-4 4 4 4M15 8l4 4-4 4"/></symbol><symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5a13 13 0 0 1 0 17M12 3.5a13 13 0 0 0 0 17"/></symbol><symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4.5 20c1.2-3.8 4-5.5 7.5-5.5s6.3 1.7 7.5 5.5"/></symbol><symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.8-3 8.5-7 10-4-1.5-7-5.2-7-10V6l7-3z"/></symbol><symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5"/></symbol><symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M10 14L20 4"/><path d="M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5"/></symbol><symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.5 12h-2M21.5 12h-2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M18.4 5.6L17 7M7 17l-1.4 1.4"/></symbol><symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></symbol><symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></symbol><symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></symbol><symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol><symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></symbol><symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0 2 5.3"/><path d="M20 4v7h-7"/></symbol><symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol></svg>"##
+
+const HILLS_HTML: str = r##"<div class="hills-scene" aria-hidden="true"><span class="hills-sun"></span><svg class="hills" viewBox="0 0 390 300" preserveAspectRatio="none"><path class="h1" d="M0 120 C70 80 130 96 190 118 C250 140 320 104 390 88 L390 300 L0 300 Z"/><path class="h2" d="M0 170 C80 140 150 150 220 172 C290 194 340 160 390 150 L390 300 L0 300 Z"/><path class="h3" d="M0 222 C90 200 170 206 240 224 C300 240 350 222 390 214 L390 300 L0 300 Z"/></svg></div>"##
+
+pub fn draw_icons(mut v: web.View<()>) { v.html(web.Html.trusted(ICONS_SVG)) }
+
+pub fn draw_hills(mut v: web.View<()>) { v.html(web.Html.trusted(HILLS_HTML)) }
+
+pub fn svg_icon(id: str, class: str, mut v: web.View<()>) {
+    v.el("svg", class: class) { v =>
+        v.attr("aria-hidden", "true")
+        v.el("use") { v => v.attr("href", "#$id") }
+    }
+}
+
+pub fn render_layout(c: Ctx, title: str, class: str, move extra_head: Vec<web.Head.Tag>, history: bool, body: (mut web.View<()>) -> ()) -> str {
+    let styles: Vec<str> = [
+        c.asset("fonts.css"),
+        c.asset("tokens.css"),
+        c.asset("components.css"),
+        c.asset("frame.css"),
+        c.asset("app.css"),
+    ]
+    if history { styles.push(c.asset("history.css")) }
+    let more: Vec<web.Head.Tag> = [
+        web.Head.Tag.meta("theme-color", "#F2EDE6").attr("media", "(prefers-color-scheme: light)"),
+        web.Head.Tag.meta("theme-color", "#11161D").attr("media", "(prefers-color-scheme: dark)"),
+        web.Head.Tag.script(c.asset("scheme.js"), false),
+    ]
+    for t in move extra_head { more.push(move t) }
+    web.page(web.Head {
+        title,
+        viewport: "width=device-width, initial-scale=1, viewport-fit=cover",
+        icons: web.Icons { svg: c.asset("favicon.svg") },
+        styles,
+        preload_fonts: [c.asset("fonts/plus-jakarta-sans.woff2")],
+        body_class: class,
+        more: move more,
+    }) { v =>
+        draw_icons(mut v)
+        body(mut v)
+        v.el("script") { v => v.attr("src", c.asset("app.js")); v.attr("defer", "") }
+        if history {
+            v.el("script") { v => v.attr("src", c.asset("history.js")); v.attr("defer", "") }
+        }
+    }
+}
+
+pub struct AppLink { pub name: str, pub url: str }
+
+pub struct Face { pub pictured: bool, pub url: str, pub letter: str }
+
+pub fn draw_face(f: Face, mut v: web.View<()>) {
+    if f.pictured {
+        v.el("img", class: "frame-account-avatar") { v => v.attr("src", f.url); v.attr("alt", "") }
+    } else {
+        v.span(class: "frame-account-avatar") { v => v.attr("aria-hidden", "true"); v.text(f.letter) }
+    }
+}
+
+pub fn draw_theme_switch(inline: bool, mut v: web.View<()>) {
+    v.div(class: if inline { "frame-theme-switch frame-theme-inline js-only" } else { "frame-theme-switch js-only" }) { v =>
+        v.attr("role", "group")
+        v.attr("aria-label", "Theme")
+        v.el("button") { v =>
+            v.attr("type", "button"); v.attr("data-theme-choice", "system"); v.attr("aria-pressed", "true")
+            svg_icon("i-monitor", "i sm", mut v)
+            v.span { v => v.text("Auto") }
+        }
+        v.el("button") { v =>
+            v.attr("type", "button"); v.attr("data-theme-choice", "light"); v.attr("aria-pressed", "false")
+            svg_icon("i-sun", "i sm", mut v)
+            v.span { v => v.text("Light") }
+        }
+        v.el("button") { v =>
+            v.attr("type", "button"); v.attr("data-theme-choice", "dark"); v.attr("aria-pressed", "false")
+            svg_icon("i-moon", "i sm", mut v)
+            v.span { v => v.text("Dark") }
+        }
+    }
+}
+
+pub struct NoteLine { pub level: str, pub words: str, pub dated: bool, pub iso: str, pub date: str, pub after: str, pub linked: bool, pub href: str, pub label: str, pub undoable: bool, pub undo: str }
+
+pub fn draw_notes(all: Vec<NoteLine>, mut v: web.View<()>) {
+    if all.len() == 0 { return }
+    v.ul(class: "messages") { v =>
+        v.attr("role", "status")
+        for n in all {
+            v.li(class: n.level) { v =>
+                v.span { v =>
+                    v.text(n.words)
+                    if n.dated {
+                        v.el("time") { v => v.attr("data-when", "small"); v.attr("datetime", n.iso); v.text(n.date) }
+                        v.text(n.after)
+                    }
+                    if n.linked {
+                        v.text(" ")
+                        v.link(n.href) { v => v.attr("target", "_blank"); v.attr("rel", "noopener"); v.text(n.label) }
+                    }
+                }
+                if n.undoable {
+                    v.el("form") { v =>
+                        v.attr("method", "post"); v.attr("action", n.undo)
+                        v.el("button", class: "btn-inline") { v => v.attr("type", "submit"); v.text("Undo") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub struct SideRow { pub slug: str, pub name: str, pub url: str, pub private: bool, pub current: str }
+
+pub struct SideShared { pub url: str, pub name: str, pub owner: str }
+
+pub struct Sidebar { pub logo: str, pub more_apps: bool, pub apps: Vec<AppLink>, pub at_home: str, pub at_stats: str, pub at_settings: str, pub at_admin: str, pub any_public: bool, pub publics: Vec<SideRow>, pub any_private: bool, pub privates: Vec<SideRow>, pub empty: bool, pub any_shared: bool, pub shared: Vec<SideShared>, pub handle: str, pub name: str, pub face: Face, pub site: str, pub admin: bool }
+
+priv fn draw_side_row(p: SideRow, mut v: web.View<()>) {
+    v.div(class: "frame-project-row") { v =>
+        v.link("/projects/${p.slug}/", class: "frame-link") { v =>
+            v.attr("aria-current", p.current)
+            if p.private { svg_icon("i-lock", "i sm copper", mut v) } else { svg_icon("i-globe", "i sm teal", mut v) }
+            v.span(class: "name") { v => v.text(p.name) }
+        }
+        v.link(p.url, class: "frame-project-ext") { v =>
+            v.attr("target", "_blank"); v.attr("rel", "noopener")
+            v.attr("title", "Open live page"); v.attr("aria-label", "Open ${p.name} live")
+            svg_icon("i-external", "i xs", mut v)
+        }
+    }
+}
+
+pub fn draw_sidebar(s: Sidebar, mut v: web.View<()>) {
+    v.nav(class: "frame-sidebar", id: "sidebar") { v =>
+        v.attr("aria-label", "vPages")
+        v.div(class: "frame-handle") { _ => }
+        v.div(class: "frame-brand") { v =>
+            v.link("/") { v =>
+                v.el("img") { v => v.attr("src", s.logo); v.attr("alt", "") }
+                v.text("vPages")
+            }
+            if s.more_apps {
+                v.el("details", class: "app-switcher") { v =>
+                    v.el("summary", class: "round ghost") { v =>
+                        v.attr("aria-label", "Switch app"); v.attr("title", "Switch app")
+                        svg_icon("i-switch", "i sm", mut v)
+                    }
+                    v.div(class: "app-switcher-menu") { v =>
+                        v.attr("role", "menu"); v.attr("aria-label", "Apps")
+                        v.link("/", class: "frame-link") { v =>
+                            v.attr("role", "menuitem"); v.attr("aria-current", "true")
+                            v.span(class: "name") { v => v.text("vPages") }
+                            svg_icon("i-check", "i sm", mut v)
+                        }
+                        for a in s.apps {
+                            v.link(a.url, class: "frame-link") { v =>
+                                v.attr("role", "menuitem"); v.attr("target", "_blank"); v.attr("rel", "noopener")
+                                v.attr("title", "Opens in a new tab"); v.attr("aria-label", "${a.name} (opens in a new tab)")
+                                v.span(class: "name") { v => v.text(a.name) }
+                            }
+                        }
+                    }
+                }
+            }
+            v.el("button", class: "round ghost frame-phone-only") { v =>
+                v.attr("type", "button"); v.attr("data-browse-close", ""); v.attr("aria-label", "Close")
+                svg_icon("i-close", "i", mut v)
+            }
+        }
+        v.div(class: "frame-sidebar-scroll") { v =>
+            v.div(class: "frame-places") { v =>
+                v.link("/", class: "frame-link") { v =>
+                    v.attr("aria-current", s.at_home)
+                    svg_icon("i-globe", "i sm", mut v)
+                    v.span(class: "name") { v => v.text("Pages") }
+                }
+                v.link("/_stats", class: "frame-link") { v =>
+                    v.attr("aria-current", s.at_stats)
+                    svg_icon("i-chart", "i sm", mut v)
+                    v.span(class: "name") { v => v.text("Stats") }
+                }
+            }
+            if s.any_public {
+                v.el("details", class: "frame-section") { v =>
+                    v.attr("data-sidebar-section", "public"); v.attr("open", "")
+                    v.el("summary") { v => v.text("Public") }
+                    for p in s.publics { draw_side_row(p, mut v) }
+                }
+            }
+            if s.any_private {
+                v.el("details", class: "frame-section") { v =>
+                    v.attr("data-sidebar-section", "private"); v.attr("open", "")
+                    v.el("summary") { v => v.text("Private") }
+                    for p in s.privates { draw_side_row(p, mut v) }
+                }
+            }
+            if s.empty {
+                v.el("details", class: "frame-section") { v =>
+                    v.attr("open", "")
+                    v.el("summary") { v => v.text("Public") }
+                    v.p(class: "muted empty-tab") { v => v.text("Nothing published yet.") }
+                }
+            }
+            if s.any_shared {
+                v.el("details", class: "frame-section") { v =>
+                    v.attr("data-sidebar-section", "shared"); v.attr("open", "")
+                    v.el("summary") { v => v.text("Shared with you") }
+                    for sh in s.shared {
+                        v.link(sh.url, class: "frame-link") { v =>
+                            v.attr("target", "_blank"); v.attr("rel", "noopener")
+                            svg_icon("i-lock", "i sm copper", mut v)
+                            v.span(class: "name") { v => v.text(sh.name) }
+                            v.span(class: "frame-count") { v => v.text(sh.owner) }
+                        }
+                    }
+                }
+            }
+        }
+        v.div(class: "frame-account") { v =>
+            v.el("details", class: "frame-account-menu") { v =>
+                v.el("summary", class: "frame-account-trigger") { v =>
+                    v.attr("aria-label", "Account"); v.attr("title", "Signed in as ${s.handle}")
+                    draw_face(s.face, mut v)
+                    v.span(class: "frame-account-name") { v => v.text(s.name) }
+                    svg_icon("i-more-h", "i sm", mut v)
+                }
+                v.div(class: "frame-popover") { v =>
+                    v.attr("role", "menu"); v.attr("aria-label", "Account")
+                    v.div(class: "frame-popover-head") { v =>
+                        v.div(class: "frame-popover-name") { v => v.text(s.name) }
+                        v.div(class: "frame-popover-sub") { v => v.text("@${s.handle}") }
+                    }
+                    v.link("/_settings/", class: "frame-popover-item") { v =>
+                        v.attr("role", "menuitem"); v.attr("aria-current", s.at_settings)
+                        svg_icon("i-settings", "i sm", mut v)
+                        v.span { v => v.text("Settings") }
+                    }
+                    v.link(s.site, class: "frame-popover-item") { v =>
+                        v.attr("role", "menuitem"); v.attr("target", "_blank"); v.attr("rel", "noopener")
+                        svg_icon("i-external", "i sm", mut v)
+                        v.span { v => v.text("Public site") }
+                    }
+                    if s.admin {
+                        v.link("/_admin", class: "frame-popover-item") { v =>
+                            v.attr("role", "menuitem"); v.attr("aria-current", s.at_admin)
+                            svg_icon("i-shield", "i sm", mut v)
+                            v.span { v => v.text("Admin") }
+                        }
+                    }
+                    draw_theme_switch(false, mut v)
+                    v.div(class: "frame-popover-divider") { _ => }
+                    v.el("form", class: "frame-popover-form") { v =>
+                        v.attr("method", "post"); v.attr("action", "/logout/")
+                        v.el("button", class: "frame-popover-item frame-popover-danger") { v =>
+                            v.attr("role", "menuitem"); v.attr("type", "submit")
+                            svg_icon("i-logout", "i sm", mut v)
+                            v.span { v => v.text("Log out") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_bottom_bar(at_home: str, at_stats: str, site: str, mut v: web.View<()>) {
+    v.nav(class: "bottombar") { v =>
+        v.attr("aria-label", "vPages")
+        v.link("/") { v =>
+            v.attr("aria-current", at_home)
+            svg_icon("i-globe", "i", mut v)
+            v.span { v => v.text("Pages") }
+        }
+        v.link("/_stats") { v =>
+            v.attr("aria-current", at_stats)
+            svg_icon("i-chart", "i", mut v)
+            v.span { v => v.text("Stats") }
+        }
+        v.link(site) { v =>
+            v.attr("target", "_blank"); v.attr("rel", "noopener")
+            svg_icon("i-external", "i", mut v)
+            v.span { v => v.text("Site") }
+        }
+        v.el("button") { v =>
+            v.attr("type", "button"); v.attr("data-browse-open", ""); v.attr("aria-controls", "sidebar")
+            svg_icon("i-grid", "i", mut v)
+            v.span { v => v.text("Browse") }
+        }
+    }
+}
+
+pub fn draw_open_header(home: str, logo: str, door: bool, mut v: web.View<()>) {
+    v.header(class: "top") { v =>
+        v.div(class: "bar") { v =>
+            v.link(home, class: "mark") { v =>
+                v.el("img") { v => v.attr("src", logo); v.attr("alt", "") }
+                v.span { v => v.text("vPages") }
+            }
+            v.div(class: "bar-actions") { v =>
+                if door {
+                    v.link("/accounts/login/", class: "nav-login") { v => v.text("Log in") }
+                    v.link("#waitlist", class: "nav-pill") { v => v.text("Hold your name") }
+                }
+                v.div(class: "theme-switch compact js-only") { v =>
+                    v.attr("role", "group"); v.attr("aria-label", "Theme")
+                    v.el("button") { v => v.attr("type", "button"); v.attr("data-theme-choice", "system"); v.attr("aria-pressed", "true"); v.text("Auto") }
+                    v.el("button") { v => v.attr("type", "button"); v.attr("data-theme-choice", "light"); v.attr("aria-pressed", "false"); v.text("Light") }
+                    v.el("button") { v => v.attr("type", "button"); v.attr("data-theme-choice", "dark"); v.attr("aria-pressed", "false"); v.text("Dark") }
+                }
+                v.el("button", class: "theme-cycle js-only") { v =>
+                    v.attr("type", "button"); v.attr("data-theme-cycle", ""); v.attr("aria-label", "Theme: Auto"); v.attr("title", "Switch theme")
+                    v.el("svg", class: "i sm") { v => v.attr("data-theme-icon", "system"); v.attr("aria-hidden", "true"); v.el("use") { v => v.attr("href", "#i-monitor") } }
+                    v.el("svg", class: "i sm") { v => v.attr("data-theme-icon", "light"); v.attr("aria-hidden", "true"); v.attr("hidden", ""); v.el("use") { v => v.attr("href", "#i-sun") } }
+                    v.el("svg", class: "i sm") { v => v.attr("data-theme-icon", "dark"); v.attr("aria-hidden", "true"); v.attr("hidden", ""); v.el("use") { v => v.attr("href", "#i-moon") } }
+                }
+            }
+        }
+    }
+}
+
+pub struct Thumb { pub pictured: bool, pub url: str, pub name: str, pub visibility: str, pub letters: str, pub path: str }
+
+pub fn draw_thumb(t: Thumb, mut v: web.View<()>) {
+    if t.pictured {
+        v.el("img", class: "preview-img") { v =>
+            v.attr("src", t.url); v.attr("alt", "Preview of ${t.name}")
+            v.attr("loading", "lazy"); v.attr("decoding", "async")
+        }
+    } else {
+        let cls = "preview-fallback ${t.visibility}"
+        v.div(class: cls) { v =>
+            v.attr("aria-hidden", "true")
+            v.span(class: "preview-fallback-fold") { _ => }
+            v.span(class: "preview-fallback-monogram") { v => v.text(t.letters) }
+            v.span(class: "preview-fallback-slug") { v => v.text("/${t.path}") }
+        }
+    }
+}

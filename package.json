@@ -1,0 +1,18 @@
+{
+	"name": "vpages",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "node tools/build.mjs dev",
+		"build": "node tools/build.mjs",
+		"test": "node tools/blood.mjs test app cf",
+		"check": "python3 dev/check.py",
+		"check:pictures": "python3 dev/check_pictures.py",
+		"admin": "node tools/admin.mjs"
+	},
+	"devDependencies": {
+		"cf": "^1.4.0",
+		"wrangler": "^4.177.0"
+	}
+}

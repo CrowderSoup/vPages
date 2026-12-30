@@ -1,0 +1,63 @@
+/// Counting views. A view is one page served to a browser; a visit is one browser on one day in UTC. No cookies, and
+/// nothing that says who it was: only an HMAC of their address and browser with a salt that goes when the day is over.
+namespace vpages
+
+/// Parts of a User-Agent that mean a machine, not a reader.
+const BOTS: [str; 22] = ["bot", "crawl", "spider", "slurp", "preview", "fetch", "monitor", "curl", "wget", "httpie", "python-", "go-http", "java/", "okhttp", "axios", "node-fetch", "headless", "lighthouse", "facebookexternalhit", "embedly", "whatsapp", "telegram"]
+/// Days that numbers are kept.
+const KEEP_DAYS: i64 = 400
+
+pub fn is_bot(agent: str) -> bool {
+    let a = lower(agent)
+    if a.trim().len() == 0 { return true }
+    for b in BOTS { if a.contains(b) { return true } }
+    false
+}
+
+/// Whether an answer of this type to `req` is a view, a 304 too. A page loaded ahead of time isn't one.
+pub fn is_view(req: cf.Request, kind: str) -> bool {
+    if req.method != "GET" || !kind.starts_with("text/html") { return false }
+    let purpose = lower("${req.header("sec-purpose") ?? ""} ${req.header("purpose") ?? ""} ${req.header("x-moz") ?? ""}")
+    if purpose.contains("prefetch") || purpose.contains("prerender") { return false }
+    !is_bot(req.header("user-agent") ?? "")
+}
+
+/// Where a reader came from: a host, "" for nowhere, or nothing when it is a link on the same site.
+pub fn referrer_of(from: str, own: str, dashboard: str) -> Option<str> {
+    let host = host_in(from)
+    // Signing in to see a private page. Where they came from before that is lost.
+    if host == own { return .None }
+    if host == dashboard { return .Some("") }
+    if host.starts_with("www.") { host = host[4..].clone() }
+    .Some(host[0..host.floor_char_boundary(if host.len() > 253 { 253 } else { host.len() })].clone())
+}
+
+priv fn salt_of(day: str) -> str needs { Db, cf.Crypto } fails { cf.BindingError } {
+    let rows = Db.query("SELECT secret FROM salts WHERE day = ?", [text(day)])?
+    if rows.len() == 1 { return rows[0].text("secret") }
+    let _ = Db.run("INSERT OR IGNORE INTO salts (day, secret) VALUES (?, ?)", [text(day), text(new_secret()?)])?
+    Db.query("SELECT secret FROM salts WHERE day = ?", [text(day)])?[0].text("secret")
+}
+
+/// The Worker sends what `x-vpages-view` said, once the reader has their page.
+pub fn count_view(c: Ctx) -> cf.Response needs { Db, cf.Crypto } fails { cf.BindingError } {
+    let said = (c.req.header("x-vpages-seen") ?? "").split("&")
+    if said.len() != 3 { return cf.Response.text(400, "") }
+    let day = day_of(c.now)
+    let handle = c.req.header("x-vpages-at") ?? ""
+    let agent = c.req.header("user-agent") ?? ""
+    let mac = cf.hmac_of(std.bytes.of_str(salt_of(day)?), std.bytes.of_str("$handle\n${c.req.header("x-vpages-ip") ?? ""}\n$agent"))?
+    let own = host_in(c.root(handle))
+    let _ = Db.run("INSERT INTO hits (person, project, day, path, visitor, referrer) SELECT person, id, ?3, ?4, ?5, ?6 FROM projects WHERE id = ?2 AND person = ?1", [int(std.num.parse_i64(said[0]) ?? 0), text(said[1]), text(day), text(cf.url_decode(said[2], false)), text(hex(mac)[0..16].clone()), maybe(referrer_of(c.req.header("referer") ?? "", own, host_in(c.origin)))])?
+    cf.Response.text(200, "")
+}
+
+/// Folds the days that are over into totals.
+pub fn fold_days(c: Ctx) needs { Db } fails { cf.BindingError } {
+    let today = day_of(c.now)
+    for r in Db.query("SELECT DISTINCT day FROM hits WHERE day < ? ORDER BY day LIMIT 3", [text(today)])? { let _ = Db.run("INSERT INTO folds (day) VALUES (?)", [text(r.text("day"))])? }
+    let _ = Db.run("DELETE FROM salts WHERE day < ? AND day NOT IN (SELECT day FROM hits)", [text(today)])?
+    // Once a day is plenty, but there's nothing to remember it by, and this is cheap.
+    let last = day_of(c.now - KEEP_DAYS * 86400)
+    for table in ["day_totals", "day_pages", "day_referrers"] { let _ = Db.run("DELETE FROM $table WHERE day < ?", [text(last)])? }
+}

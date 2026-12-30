@@ -1,0 +1,450 @@
+/// The tools of the MCP server: what Claude reads about them, and what they call. The signed-in person is the one on the
+/// token, and no tool takes a username for them.
+namespace vpages
+
+/// {root} is the address of whoever reads it, with their handle left open.
+const INSTRUCTIONS: str = """
+    vPages publishes and serves static sites for the signed-in person. Their address is {root}<project>/. You do not choose or pass the username; it comes from their login.
+
+    Do not paste a file into a tool call when it is already on disk. Call create_upload once per file, PUT the raw bytes to the returned url (curl -sS -T ./data.json "<url>"), then publish with {path, upload_id}. text and content_base64 are only for short files you are writing in the call. Each file object is one of {path, text}, {path, content_base64}, or {path, upload_id}.
+
+    publish writes a project. mode "replace" (the default) sends every file and drops the rest. mode "patch" writes only the files you send and keeps the others. To refresh one file, patch that file. The result must include index.html at the project root. Pass visibility ("public" or "private") only when creating a project. An update leaves the current visibility alone. Call set_visibility to change it. publish and list return bytes and sha256 for every file so you can compare them with sha256sum.
+
+    list returns both `projects` (yours) and `shared` (private projects other people shared with you). Use `read_file` to inspect or query a file directly (such as data.json or index.html) from any project you own or have shared access to. Use `create_view_link` when you need to open a private (or public) page in a browser without logging in: it returns a short-lived signed URL (default 120 seconds) that sets a project-scoped viewer cookie and opens the page directly. For someone else's project, pass its `id`, `owner/slug`, or `owner`.
+
+    set_visibility replaces the allowlist. The allowlist is email addresses of users who may view a private project. It does nothing for a public project until the project is private.
+
+    Every project has a stable id, a title, and a slug. The slug is the path in the URL. The id never changes, including when the slug is renamed in vPages or with set_project. Pass that id as `project` once you know it. A current or previous slug also refers to the same project and does not create a second one. list and publish return id, title, slug, and former_slugs.
+
+    set_project changes the title, the slug, or both. It does not change files. Pass slug only to change the address. The old address redirects to the new one. Pass title for the name people see. An empty title clears it. Omit a field to leave it. publish can set a title on the way by. Leave title and slug off a file update unless you mean to change them.
+
+    list_versions shows a project's history: the last five versions and the ones that are kept, with who published each and what changed. restore_version puts an older one back, live at once, and undo_restore takes that back. Use them when someone wants an earlier page again, instead of publishing the old files yourself. keep_version keeps a version for good.
+
+    stats returns views and visits for your own projects, counted on the server as pages are served (no script, no cookies). A view is one HTML page served. A visit is one browser on one UTC day. Pass a project for its daily numbers, top pages and referrers, or leave it out for every project you own.
+
+    get_profile and set_profile manage the signed-in person's public profile at {root}. You can build a custom homepage as a normal public project and assign it with set_profile(profile_project=...) so it is served directly at `/` (its `/<slug>/` URL redirects to `/`, and root asset paths like `/style.css` resolve from it unless shadowed by another project slug). Pass `profile_project=""` to revert to the default profile card. Custom profile pages can fetch `/_profile.json` at runtime for live `display_name`, `bio`, `picture_url`, and public `projects` (each flagged with `is_profile`).
+
+    delete is two steps. Call it with the project id or slug and no confirm_token. Read the summary, then call it again with the confirm_token you were given to actually delete it.
+    """
+
+/// (name, kind, default as JSON or "" when it has to be there). Kinds: text, maybe (text or null), int, bool, files, texts.
+priv struct Tool { name: str, hints: str, args: Vec<(str, str, str)>, about: str }
+
+const READ: str = "{\"readOnlyHint\":true,\"idempotentHint\":true,\"openWorldHint\":false}"
+const EDIT: str = "{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}"
+/// Doing it again does something again.
+const CHANGE: str = "{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}"
+const DESTRUCTIVE: str = "{\"readOnlyHint\":false,\"destructiveHint\":true,\"openWorldHint\":false}"
+
+priv fn tools() -> Vec<Tool> {
+    [
+        Tool { name: "create_upload", hints: EDIT, args: [], about: """
+            Reserve a one-file upload URL.
+
+            PUT the raw file bytes to `url` from disk. Do not paste the file into a
+            tool argument. Then pass `id` to publish as upload_id.
+
+            curl -sS -T ./data.json "<url>"
+            """ },
+        Tool { name: "publish", hints: EDIT, args: [("project", "text", ""), ("files", "files", ""), ("visibility", "text", "\"\""), ("mode", "text", "\"replace\""), ("title", "maybe", "null"), ("slug", "maybe", "null")], about: """
+            Create or update one of your projects.
+
+            `project` is the stable id, the current slug, or a slug this project used
+            before. On create, `project` is the address, such as training-log. Each
+            file is {path, text}, {path, content_base64}, or {path, upload_id}. For a
+            file already on disk, create_upload and curl it, then pass upload_id. Do
+            not paste large files.
+
+            mode "replace" (default) drops files you do not send. mode "patch" keeps
+            them, so a refresh can send only the file that changed. The result must
+            include index.html. Pass `visibility` (public or private) only when
+            creating the project. Leave it empty on an update: this tool does not
+            change who can see a project that already exists. Use set_visibility for that.
+
+            Pass `title` to set the name people see. An empty title clears it. Pass
+            `slug` only when an existing project's address should change. Leave both
+            off a file update. The result includes the stable id and every file with
+            bytes and sha256.
+            """ },
+        Tool { name: "list", hints: READ, args: [], about: """
+            Projects you own and private projects shared with you.
+
+            `projects` lists your own projects (with allowlists). `shared` lists
+            private projects shared with your email by other owners. Each item has a
+            stable id, owner, title, current slug, former slugs, URL, visibility,
+            size, and files (path, bytes, sha256). Use the id as `project` on later
+            calls. A former slug still refers to that project.
+            """ },
+        Tool { name: "create_view_link", hints: READ, args: [("project", "text", ""), ("path", "text", "\"\""), ("expires_in", "int", "120"), ("owner", "maybe", "null")], about: """
+            Get a browser-ready URL to open a private (or public) page without logging in.
+
+            Works for any project you own, private projects shared with you, or public
+            projects referenced by `owner/slug`. For private projects, returns a
+            short-lived signed handoff URL (default 120 seconds, 10–600s allowed) that
+            sets a viewer cookie scoped strictly to that project's path and redirects
+            to `path` (default the project root). Open the returned `url` in a browser
+            to view or interact with the rendered page.
+            """ },
+        Tool { name: "read_file", hints: READ, args: [("project", "text", ""), ("path", "text", "\"index.html\""), ("owner", "maybe", "null"), ("max_bytes", "int", "200000"), ("include_base64", "bool", "false")], about: """
+            Read a file directly from any project you own or have shared access to.
+
+            `project` is the stable id, a slug or former slug, or `owner/slug`. `path`
+            defaults to `index.html` (for example `data.json`, `reports/today.html`).
+            Text, JSON, HTML, CSS, JS, Markdown, and CSV files up to `max_bytes`
+            (default 200 KB, cap 512 KB) are returned inline in `text`. Larger or
+            binary files also include a short-lived signed `download_url` (120s TTL)
+            you can fetch directly.
+            """ },
+        Tool { name: "stats", hints: READ, args: [("project", "maybe", "null"), ("range", "text", "\"30d\""), ("from_date", "maybe", "null"), ("to_date", "maybe", "null"), ("daily", "bool", "true")], about: """
+            Views and visits for one of your projects, or for all of them.
+
+            Counted on the server as pages are served, by UTC day: a view is one HTML
+            page served (bots, link previews and prefetches left out), and a visit is
+            one browser on one day. Someone who comes back tomorrow is a second visit.
+
+            `project` is the stable id, the current slug, or a former slug. Only your
+            own projects have stats. Leave it out for every project you own, busiest
+            first. `range` is "7d", "30d" (default) or "90d", ending today, which is
+            still going (`today_partial`). Or pass `from_date` and `to_date`
+            (YYYY-MM-DD) within the last 400 days instead. `previous` and `change` compare
+            with the same number of days just before. `daily` false leaves out the
+            per-day rows.
+            """ },
+        Tool { name: "set_project", hints: EDIT, args: [("project", "text", ""), ("title", "maybe", "null"), ("slug", "maybe", "null")], about: """
+            Change a project's title, its URL slug, or both.
+
+            `project` is the stable id, the current slug, or a former slug. The id
+            does not change. Pass `slug` only to change the address. The previous
+            address redirects to the new one and still refers to this project. Pass
+            `title` for the name people see on the profile and dashboard. An empty
+            title clears it. Omit either field to leave it alone.
+            """ },
+        Tool { name: "set_visibility", hints: EDIT, args: [("project", "text", ""), ("visibility", "text", ""), ("allowlist", "texts", "")], about: """
+            Set a project public or private, and replace who else can view it.
+
+            `project` is the stable id, the current slug, or a former slug. `allowlist`
+            is a list of email addresses. Sharing applies when the project is private.
+            Pass an empty list to keep it visible only to you.
+            """ },
+        Tool { name: "list_versions", hints: READ, args: [("project", "text", "")], about: """
+            The version history of one of your projects, newest first.
+
+            Use this to see what changed and when, or to find the version to go back
+            to. The last five versions are there, and older ones that were kept. Each
+            has an `id` (pass it as `version` to the other history tools), `made_at`,
+            `by` (the app that published it, or "You" for the person themselves in the
+            dashboard), `changes` (paths added, changed and removed since the version
+            before), `files` and `bytes`, `live`, `kept` with its `name`, `recent` (one
+            of the last five), `restored_from`, and `can_undo` (a restore that
+            undo_restore can take back). `stored` is all this person has stored in
+            bytes, of `stored_most`.
+            """ },
+        Tool { name: "restore_version", hints: CHANGE, args: [("project", "text", ""), ("version", "int", "")], about: """
+            Put the files of an older version back. This goes live at once.
+
+            Use this when the person wants an earlier version of a page back. `version`
+            is an id from list_versions. The old files are published as a new version,
+            so nothing in the history is lost. Only files change: the title, address,
+            visibility and sharing stay as they are. The result has the new `version`:
+            pass that to undo_restore to take it back.
+            """ },
+        Tool { name: "undo_restore", hints: CHANGE, args: [("project", "text", ""), ("version", "int", "")], about: """
+            Take back a restore. The version before it goes live again at once.
+
+            `version` is the id that restore_version returned, or the one in
+            list_versions with `can_undo`. The restored version leaves the history. This
+            only works while the restore is still live and isn't kept. After that,
+            restore the version you want instead.
+            """ },
+        Tool { name: "keep_version", hints: EDIT, args: [("project", "text", ""), ("version", "int", ""), ("name", "text", "\"\"")], about: """
+            Keep a version for good, with a name if you like.
+
+            Only the last five versions stay by themselves. Use this when the person
+            wants to be able to go back to one later, such as before a redesign. `name`
+            is one line of up to 60 characters. Keeping it again replaces the name. A
+            kept version counts toward the person's storage. This doesn't change what is
+            live.
+            """ },
+        Tool { name: "stop_keeping_version", hints: DESTRUCTIVE, args: [("project", "text", ""), ("version", "int", "")], about: """
+            Stop keeping a version, and clear its name.
+
+            If it is one of the last five it stays in the history until newer ones push
+            it out. An older one is deleted at once, for good: check `recent` in
+            list_versions first, and ask the person if it is false. `deleted` in the
+            result says whether it is gone.
+            """ },
+        Tool { name: "get_profile", hints: READ, args: [], about: """
+            Get your public profile details, active custom profile project, and public projects.
+
+            Includes `profile_url`, `profile_json_url` (`/_profile.json`, which custom
+            profile sites can fetch for live profile data and public projects),
+            `profile_project` (or null when using the default profile card), and
+            `projects` (each with an `is_profile` flag).
+            """ },
+        Tool { name: "set_profile", hints: EDIT, args: [("display_name", "maybe", "null"), ("bio", "maybe", "null"), ("profile_project", "maybe", "null")], about: """
+            Update your public profile display name, bio, or custom root profile project.
+
+            Omit any field to leave it unchanged. Pass an empty string (`""`) to clear
+            `display_name`, `bio`, or `profile_project`. Setting `profile_project` to
+            one of your public projects (by id, current slug, or former slug) serves
+            that project at `{root}` and redirects its
+            `/<slug>/` address to `/`. Pass `profile_project=""` to revert to the
+            default profile card.
+            """ },
+        Tool { name: "delete", hints: DESTRUCTIVE, args: [("project", "text", ""), ("confirm_token", "text", "\"\"")], about: """
+            Delete one of your projects.
+
+            `project` is the stable id, the current slug, or a former slug. Call once
+            without confirm_token to get a summary and a token. Call again with that
+            confirm_token to delete the project and its files. The token stays valid
+            if the slug changes before you confirm.
+            """ },
+    ]
+}
+
+pub fn instructions(c: Ctx) -> str { INSTRUCTIONS.trim().replace("{root}", c.root("<their-handle>")) }
+
+priv fn schema_of(kind: str) -> str {
+    match kind {
+        "maybe" => "\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]",
+        "int" => "\"type\":\"integer\"",
+        "bool" => "\"type\":\"boolean\"",
+        "files" => "\"type\":\"array\",\"items\":{\"type\":\"object\",\"additionalProperties\":true}",
+        "texts" => "\"type\":\"array\",\"items\":{\"type\":\"string\"}",
+        _ => "\"type\":\"string\"",
+    }
+}
+
+pub fn tools_json(c: Ctx) -> str {
+    let out: Vec<str> = []
+    for t in tools() {
+        let props = Obj.new()
+        let needed: Vec<str> = []
+        for a in t.args {
+            props.raw(a.0, "{${schema_of(a.1)}${if a.2.len() > 0 { ",\"default\":${a.2}" } else { "" }}}")
+            if a.2.len() == 0 { needed.push(a.0.clone()) }
+        }
+        let o = Obj.new()
+        o.text("name", t.name)
+        o.text("description", t.about.trim().replace("{root}", c.root("<your-handle>")))
+        o.raw("inputSchema", "{\"type\":\"object\",\"properties\":${props.done()}${if needed.len() > 0 { ",\"required\":${json_texts(needed)}" } else { "" }}}")
+        o.raw("outputSchema", "{\"type\":\"object\",\"properties\":{\"result\":{\"type\":\"object\",\"additionalProperties\":true}},\"required\":[\"result\"]}")
+        o.raw("annotations", t.hints)
+        out.push(o.done())
+    }
+    json_list(out)
+}
+
+/// A result of tools/call without its last brace, and what belongs in the log and not in the result.
+pub struct ToolSaid { pub json: str, pub log: str }
+
+priv fn trouble_with(why: str, log: str) -> ToolSaid { ToolSaid { json: "{\"content\":[{\"type\":\"text\",\"text\":${quoted(why)}}],\"isError\":true", log: log.clone() } }
+
+/// Runs a tool as `c.person`, for the app named `client`. What can't be done is a result as well, so that the model reads why.
+pub fn call_tool(c: Ctx, client: str, name: str, args: std.json.Value) -> ToolSaid needs { Db, Files, cf.Crypto, cf.Vars } fails { cf.BindingError } {
+    let its: Option<Tool> = .None
+    for t in tools() { if t.name == name { its = .Some(t.clone()) } }
+    let .Some(t) = its else { return trouble_with("Unknown tool: ${name[0..name.floor_char_boundary(if name.len() > 100 { 100 } else { name.len() })]}", "") }
+    let said = try {
+        check_args(t, args)?
+        let data = run_tool(c, client, name, args)?
+        ToolSaid { json: "{\"content\":[{\"type\":\"text\",\"text\":${quoted(data)}}],\"structuredContent\":{\"result\":$data},\"isError\":false", log: "" }
+    } catch {
+        Refused { why } => trouble_with("Error executing tool $name: $why", ""),
+        cf.BindingError { binding, reason } => fail cf.BindingError { binding: binding.clone(), reason: reason.clone() },
+    }
+    said
+}
+
+// --- Arguments -------------------------------------------------------------------------------------------------------
+
+/// Every argument that has to be there is, once, and all are of their kind. Null is the same as leaving it out.
+priv fn check_args(t: Tool, args: std.json.Value) fails { Refused } {
+    for a in t.args {
+        let times: u64 = 0
+        if args is .Object { keys: given, .. } { for i in 0..given.len() { if given[i] == a.0 { times += 1 } } }
+        if times > 1 { fail Refused { why: "${a.0} was given twice." } }
+        let v = value_at(args, a.0) ?? std.json.Value.Null
+        if v is .Null {
+            if a.2.len() == 0 { fail Refused { why: "${a.0} is required." } }
+        } else {
+            let want: str = match a.1 {
+                "int" => if whole_number(v) is .Some(_) { "" } else { "a whole number" },
+                "bool" => if v is .Bool { .. } { "" } else { "true or false" },
+                "files" => if v is .List { .. } { "" } else { "a list of files" },
+                "texts" => if texts_in(v) is .Some(_) { "" } else { "a list of texts" },
+                _ => if v is .Str { .. } { "" } else { "a text" },
+            }
+            if want.len() > 0 { fail Refused { why: "${a.0} has to be $want." } }
+        }
+    }
+}
+
+/// A whole number, also when it came as a text.
+priv fn whole_number(v: std.json.Value) -> Option<i64> {
+    if v is .Number { value } { return (try std.num.parse_i64(value.text)).ok() }
+    if v is .Str { value } { return (try std.num.parse_i64(value)).ok() }
+    .None
+}
+
+// --- What they do ----------------------------------------------------------------------------------------------------
+
+/// What a project is now, and which of its addresses or folders can't be reached because of the profile page.
+priv fn with_warnings(c: Ctx, move o: Obj, id: str) -> str needs { Db } fails { cf.BindingError } {
+    let hidden = hidden_by(c, id)?
+    if hidden.len() > 0 { o.raw("warnings", json_texts(hidden)) }
+    o.done()
+}
+
+priv fn run_tool(c: Ctx, client: str, name: str, a: std.json.Value) -> str needs { Db, Files, cf.Crypto, cf.Vars } fails { Refused, cf.BindingError } {
+    let ref = text_at(a, "project") ?? ""
+    let version: i64 = whole_number(value_at(a, "version") ?? std.json.Value.Null) ?? 0
+    match name {
+        "create_upload" => create_upload(c)?.done(),
+        "publish" => {
+            let p = publish(c, Publish { project: ref, files: list_at(a, "files") ?? [], mode: text_at(a, "mode") ?? "replace", visibility: text_at(a, "visibility") ?? "", title: text_at(a, "title"), slug_to: text_at(a, "slug"), client: client.clone() })?
+            with_warnings(c, summary(c, p.id)?, p.id)?
+        }
+        "list" => list_projects(c)?,
+        "create_view_link" => view_link(c, ref, text_at(a, "owner") ?? "", text_at(a, "path") ?? "", whole_number(value_at(a, "expires_in") ?? std.json.Value.Null))?.done(),
+        "read_file" => read_file(c, ref, text_at(a, "owner") ?? "", text_at(a, "path") ?? "", whole_number(value_at(a, "max_bytes") ?? std.json.Value.Null) ?? 200000, is_true(a, "include_base64"))?.done(),
+        "stats" => stats_json(c, ref, range_of(c.now, text_at(a, "range") ?? "", text_at(a, "from_date") ?? "", text_at(a, "to_date") ?? "")?, is_true(a, "daily") || value_at(a, "daily") is .None | .Some(.Null))?,
+        "list_versions" => list_versions(c, ref)?,
+        "restore_version" => {
+            let r = restore_by(c, ref, version, client)?
+            let o = summary(c, r.id)?
+            o.int("version", r.version)
+            o.int("restored_from", version)
+            with_warnings(c, o, r.id)?
+        }
+        "undo_restore" => {
+            let r = undo_restore(c, ref, version)?
+            let o = summary(c, r.id)?
+            o.int("version", r.version)
+            with_warnings(c, o, r.id)?
+        }
+        "keep_version" => {
+            let called = text_at(a, "name") ?? ""
+            keep_version(c, ref, version, called)?
+            let o = Obj.new()
+            o.int("version", version)
+            o.bool("kept", true)
+            o.maybe("name", one_line(called))
+            o.int("stored", stored(c.person)?)
+            o.int("stored_most", MAX_PERSON)
+            o.done()
+        }
+        "stop_keeping_version" => {
+            let gone = stop_keeping(c, ref, version)?
+            let o = Obj.new()
+            o.int("version", version)
+            o.bool("kept", false)
+            o.bool("deleted", gone)
+            o.text("message", if gone { "This version wasn't one of the last five, so it was deleted for good. It can't be restored." } else { "This version is one of the last five, so it stays until newer ones push it out." })
+            o.int("stored", stored(c.person)?)
+            o.int("stored_most", MAX_PERSON)
+            o.done()
+        }
+        "set_project" => {
+            let o = set_project(c, ref, text_at(a, "title"), text_at(a, "slug"))?
+            with_warnings(c, o, owned(c.person, ref)?.id)?
+        }
+        "set_visibility" => set_visibility(c, ref, text_at(a, "visibility") ?? "", texts_in(value_at(a, "allowlist") ?? std.json.Value.Null) ?? [])?.done(),
+        "get_profile" => profile_of(c)?,
+        "set_profile" => {
+            let ch = ProfileChange { display_name: text_at(a, "display_name"), bio: text_at(a, "bio"), project: text_at(a, "profile_project") }
+            if ch.display_name is .None && ch.bio is .None && ch.project is .None { fail Refused { why: "Pass display_name, bio, or profile_project to update." } }
+            update_profile(c, ch)?
+            profile_of(c)?
+        }
+        "delete" => {
+            let key = text_at(a, "confirm_token") ?? ""
+            if key.len() > 0 { return delete_project(c, ref, key)?.done() }
+            let p = owned(c.person, ref)?
+            let o = summary(c, p.id)?
+            o.text("confirm_token", delete_token(c, p.id)?)
+            o.bool("deleted", false)
+            o.done()
+        }
+        _ => fail Refused { why: "There is no such tool." },
+    }
+}
+
+/// What a person sees of their own public page.
+priv fn profile_of(c: Ctx) -> str needs { Db } fails { cf.BindingError } {
+    let r = Db.query("SELECT o.handle, o.display_name, o.bio, o.picture_key, p.id, p.slug, p.title FROM people o LEFT JOIN projects p ON p.id = o.profile_project AND p.visibility = 'public' WHERE o.id = ?", [int(c.person.id)])?[0].clone()
+    let root = c.root(r.text("handle"))
+    let picture = picture_path(r.text("picture_key"))
+    let o = Obj.new()
+    o.text("handle", r.text("handle"))
+    o.text("display_name", r.text("display_name"))
+    o.text("bio", r.text("bio"))
+    o.maybe("picture_url", if picture.len() > 0 { "$root${picture[1..]}" } else { "" })
+    o.text("profile_url", root)
+    o.text("profile_json_url", "${root}_profile.json")
+    if r.is_null("id") { o.raw("profile_project", "null") } else {
+        let p = Obj.new()
+        p.text("id", r.text("id"))
+        p.text("slug", r.text("slug"))
+        p.text("title", r.text("title"))
+        o.raw("profile_project", p.done())
+    }
+    let list: Vec<str> = []
+    for p in public_projects(c, c.person.id)? { list.push(card_json(p)) }
+    o.raw("projects", json_list(list))
+    o.done()
+}
+
+priv fn numbers_json(n: Numbers) -> str { "{\"views\":${n.views},\"visits\":${n.visits}}" }
+
+priv fn day_json(d: Day) -> str { "{\"date\":\"${day_text(d.day)}\",\"views\":${d.views},\"visits\":${d.visits}}" }
+
+priv fn stats_json(c: Ctx, ref: str, r: Range, each_day: bool) -> str needs { Db } fails { Refused, cf.BindingError } {
+    let its: Option<Project> = if ref.len() > 0 { .Some(owned(c.person, ref)?) } else { .None }
+    let id: str = if its is .Some(p) { p.id.clone() } else { "" }
+    let days = daily(c.person, id, r)?
+    let now = total(days)
+    let before = total(daily(c.person, id, r.before())?)
+    let o = Obj.new()
+    if its is .Some(p) {
+        let about = Obj.new()
+        about.text("id", p.id)
+        about.text("slug", p.slug)
+        about.text("title", p.title)
+        about.text("visibility", if p.private { "private" } else { "public" })
+        o.raw("project", about.done())
+    }
+    o.raw("range", "{\"from\":\"${day_text(r.start)}\",\"to\":\"${day_text(r.end)}\",\"days\":${r.days()},\"timezone\":\"UTC\",\"today_partial\":${if r.end == r.today { "true" } else { "false" }}}")
+    o.raw("totals", numbers_json(now))
+    o.raw("previous", numbers_json(before))
+    o.raw("change", change(now.views, before.views))
+    o.raw("busiest_day", if busiest(days, r.today) is .Some(d) { day_json(d) } else { "null" })
+    let list: Vec<str> = []
+    if its is .Some(p) {
+        for g in top_pages(c.person, id, r, 10)? { list.push("{\"path\":${quoted(g.name)},\"views\":${g.views},\"visits\":${g.visits}}") }
+        o.raw("top_pages", json_list(list))
+        list = []
+        for h in top_referrers(c.person, id, r, 10)? { list.push("{\"host\":${if h.name.len() > 0 { quoted(h.name) } else { "null" }},\"visits\":${h.visits},\"views\":${h.views}}") }
+        o.raw("top_referrers", json_list(list))
+        o.text("stats_url", "${c.origin}/projects/${p.slug}/stats/")
+    } else {
+        for p in by_project(c.person, r)? {
+            let one = Obj.new()
+            one.text("id", p.id)
+            one.text("slug", p.slug)
+            one.text("title", p.title)
+            one.text("visibility", p.visibility)
+            one.int("views", p.views)
+            one.int("visits", p.visits)
+            one.raw("change", change(p.views, p.before))
+            list.push(one.done())
+        }
+        o.raw("projects", json_list(list))
+    }
+    if each_day {
+        let rows: Vec<str> = []
+        for d in days { rows.push(day_json(d)) }
+        o.raw("daily", json_list(rows))
+    }
+    o.done()
+}

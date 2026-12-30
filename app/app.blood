@@ -1,0 +1,87 @@
+/// The routes. Everything goes through one place, so nothing can be reached without a `Ctx`, which knows at which kind of
+/// address it is.
+namespace vpages
+
+/// Entry point called by `vpages_worker` (`packages/worker/worker.blood`).
+pub fn answer_request(req: cf.Request) -> cf.Response needs { Db, Files, cf.Crypto, cf.Vars, cf.Fetch } {
+    respond(req)
+}
+
+/// What fails becomes a 500 with the reason in the Worker's log, never on the page.
+priv fn respond(req: cf.Request) -> cf.Response needs { Db, Files, cf.Crypto, cf.Vars, cf.Fetch } {
+    try {
+        let c = open_request(req)?
+        if c.handle.len() > 0 { person_host(c)? } else { dashboard(c)? }
+    } catch {
+        Stop { res } => res.clone(),
+        cf.BindingError { binding, reason } => {
+            if reason.contains("app is closed") {
+                // The database's closed guard refused a write that passed the Worker's check before close.
+                let res = cf.Response.text(503, "{\"error\":{\"code\":\"unavailable\",\"message\":\"vPages is closed\"}}\n")
+                res.headers.set("content-type", "application/json")
+                res.headers.set("cache-control", "no-store")
+                res.headers.set("retry-after", "60")
+                res.log = "$binding: $reason"
+                return res
+            }
+            let res = cf.Response.text(503, "Service Unavailable\n")
+            res.headers.set("retry-after", "5")
+            res.log = "$binding: $reason"
+            res
+        },
+    }
+}
+
+priv fn dashboard(c: Ctx) -> cf.Response needs { Db, Files, cf.Crypto, cf.Vars, cf.Fetch } fails { Stop, cf.BindingError } {
+    let path = c.req.path()
+    // The Worker takes this header off everything that comes from outside.
+    if path.starts_with("/_inside/") && c.req.method == "POST" && c.req.header("x-vpages-inside") is .Some(_) {
+        match path {
+            "/_inside/view" => return count_view(c)?,
+            "/_inside/tidy" => return tidy(c)?,
+            "/_inside/mail" => return send_letters(c)?,
+            "/_inside/preview/next" => return next_preview(c)?,
+            "/_inside/preview/ended" => return preview_ended(c)?,
+            "/_inside/upload" => return begin_upload(c)?,
+            "/_inside/uploaded" => return end_upload(c)?,
+            "/_inside/export" => return backup_run(c)?,
+            _ => {}
+        }
+    }
+    if path.starts_with("/_inside/") { return missing_page(c) }
+    if path.starts_with("/_dev/") { return dev(c)? }
+    if oauth_route(c)? is .Some(res) { return res }
+    if c.req.method == "POST" { return dashboard_post(c)? }
+    match path {
+        "/" => return home(c)?,
+        "/accounts/login/" => return log_in_page(c),
+        "/login/" => return login(c)?,
+        "/login/callback" => return callback(c)?,
+        "/auth/view/" => return view_page(c)?,
+        "/robots.txt" => return cf.Response.text(200, "User-agent: *\nDisallow: /_\nDisallow: /login/\nDisallow: /accounts/\nDisallow: /waitlist/\n"),
+        _ => {}
+    }
+    if path.starts_with("/_download/") { return download(c, path[11..].clone())? }
+    if path.starts_with("/waitlist/confirm/") && path.ends_with("/") && path.len() > 19 { return waitlist_get(c, path[18..path.len() - 1].clone())? }
+    if !c.signed_in() && path == "/waitlist/" { return go("/#waitlist") }
+    let own = path == "/_admin" || path == "/_stats" || path == "/_profile" || path.starts_with("/_stats/") || path.starts_with("/_settings") || path.starts_with("/projects/")
+    if !own { return missing_page(c) }
+    need_person(c)?
+    match path {
+        "/_settings/" | "/_profile" => return profile_settings(c)?,
+        "/_settings" => return go("/_settings/"),
+        "/_settings/mcp/" => return connected_page(c)?,
+        "/_admin" => return admin_page(c)?,
+        "/_stats" => return site_stats(c)?,
+        "/_stats/pages" => return whole_list(c, desk_of(c)?, .None, false)?,
+        "/_stats/referrers" => return whole_list(c, desk_of(c)?, .None, true)?,
+        _ => {}
+    }
+    if path.starts_with("/projects/") {
+        return project_get(c) catch {
+            Refused { .. } => missing_page(c),
+            cf.BindingError { binding, reason } => fail cf.BindingError { binding: binding.clone(), reason: reason.clone() },
+        }
+    }
+    missing_page(c)
+}

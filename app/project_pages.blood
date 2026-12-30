@@ -1,0 +1,436 @@
+/// The pages about one project: Overview, Access & Sharing, Files, History and Settings, and the one to delete it.
+namespace vpages
+
+pub struct FileLine { pub path: str, pub kind: str, pub size: str, pub sha: str }
+
+priv fn files_words(n: i64) -> str { "$n ${plural(n, "file", "files")}" }
+
+/// Everything under /projects/<slug>/ that is looked at. A former slug leads to the one it has now.
+pub fn project_get(c: Ctx) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails { Refused, cf.BindingError } {
+    let parts = parts_of(cf.url_decode(c.req.path(), false))
+    if parts.len() < 2 { return missing_page(c) }
+    if !c.req.path().ends_with("/") { return go("${encoded_path(c.req.path())}/") }
+    let d = desk_of(c)?
+    let one: Option<ProjectRow> = .None
+    for p in d.shell.projects { if p.slug == parts[1] { one = .Some(p.clone()) } }
+    let .Some(p) = one else {
+        let .Some(moved) = find_project(c.person, parts[1])? else { return missing_page(c) }
+        let query = c.req.query_string()
+        let rest: str = std.text.join(parts.slice(2, parts.len()), "/")
+        return go("/projects/${moved.slug}/${encoded_path(rest)}${if rest.len() > 0 { "/" } else { "" }}${if query.len() > 0 { "?$query" } else { "" }}")
+    }
+    let rest: str = std.text.join(parts.slice(2, parts.len()), "/")
+    match rest {
+        "" => return project_page(c, d, p)?,
+        "stats" => return project_stats(c, d, p)?,
+        "stats/pages" => return whole_list(c, d, .Some(p), false)?,
+        "stats/referrers" => return whole_list(c, d, .Some(p), true)?,
+        "preview" => return preview_picture(c, p)?,
+        "delete" => {
+            let name = p.name()
+            let slug = p.slug.clone()
+            let token = delete_token(c, p.id)?
+            return framed(c, d, PageLook { title: "Delete $slug · vPages" }) { v =>
+                v.section(class: "card panel narrow") { v =>
+                    v.h1 { v => v.text("Delete $name?") }
+                    v.p(class: "muted") { v => v.text("This removes the files and the URL. Publishing it again creates a new project.") }
+                    v.el("form", class: "actions") { v =>
+                        v.attr("method", "post"); v.attr("action", "/projects/$slug/delete/")
+                        v.el("input") { v => v.attr("type", "hidden"); v.attr("name", "confirm_token"); v.attr("value", token) }
+                        v.el("button", class: "btn solid-danger") { v => v.attr("type", "submit"); v.text("Delete $name") }
+                        v.link("/", class: "btn quiet") { v => v.text("Cancel") }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if parts.len() >= 4 && parts.len() <= 5 && parts[2] == "history" { return history_get(c, d, p, std.num.parse_i64(parts[3]) ?? 0, if parts.len() == 5 { parts[4].clone() } else { "" })? }
+    missing_page(c)
+}
+
+priv struct OverviewData { pub views: str, pub seen: bool, pub change: Change, pub visits: str, pub size: str, pub files: str, pub bare: str, pub refresh: str, pub note: str, pub thumb: Thumb, pub slug: str, pub spark: Spark, pub private: bool, pub who: str, pub is_root: bool, pub listed: bool, pub url: str }
+
+priv fn draw_overview(o: OverviewData, mut v: web.View<()>) {
+    v.section(class: "detail-metrics") { v =>
+        v.attr("aria-label", "Page metrics")
+        v.div(class: "detail-metric") { v =>
+            v.div(class: "detail-metric-label") { v => v.text("30-day views") }
+            v.div(class: "detail-metric-val") { v =>
+                v.text(o.views)
+                if o.seen { v.text(" "); draw_change(o.change, mut v) }
+            }
+        }
+        v.div(class: "detail-metric") { v =>
+            v.div(class: "detail-metric-label") { v => v.text("30-day visits") }
+            v.div(class: "detail-metric-val") { v => v.text(o.visits) }
+            v.div(class: "detail-metric-sub") { v => v.text("unique browsers / day") }
+        }
+        v.div(class: "detail-metric") { v =>
+            v.div(class: "detail-metric-label") { v => v.text("Published bundle") }
+            v.div(class: "detail-metric-val") { v => v.text(o.size) }
+            v.div(class: "detail-metric-sub") { v => v.text(o.files) }
+        }
+    }
+    v.div(class: "detail-overview-grid") { v =>
+        v.div(class: "browser-frame") { v =>
+            v.div(class: "browser-chrome") { v =>
+                v.div(class: "browser-dots") { v =>
+                    v.attr("aria-hidden", "true")
+                    v.span { _ => }; v.span { _ => }; v.span { _ => }
+                }
+                v.code(class: "browser-url") { v => v.text(o.bare) }
+                v.el("form", class: "inline-form") { v =>
+                    v.attr("method", "post"); v.attr("action", "/projects/${o.slug}/preview/refresh/")
+                    v.el("button", class: "btn-sm quiet") { v =>
+                        v.attr("type", "submit"); v.attr("title", "Queue a fresh screenshot")
+                        svg_icon("i-refresh", "i xs", mut v)
+                        v.text(" ${o.refresh}")
+                    }
+                }
+            }
+            v.div(class: "browser-stage") { v => draw_thumb(o.thumb, mut v) }
+            if o.note.len() > 0 { v.div(class: "browser-foot") { v => v.text(o.note) } }
+        }
+        v.div(class: "detail-side") { v =>
+            v.section(class: "card panel") { v =>
+                v.div(class: "panel-head") { v =>
+                    v.h2 { v => v.text("30-day trend") }
+                    v.link("/projects/${o.slug}/stats/", class: "btn-sm quiet") { v => v.text("Full stats") }
+                }
+                if o.seen {
+                    v.div(class: "detail-spark") { v => draw_spark(o.spark, mut v) }
+                } else {
+                    v.p(class: "muted") { v => v.text("No visits in the last 30 days. Views show up here as soon as someone opens it.") }
+                }
+                v.div(class: "detail-access-note") { v =>
+                    if o.private {
+                        v.el("strong") { v => v.text("Private:") }
+                        v.text(" ${o.who}")
+                    }
+                    if o.is_root {
+                        v.el("strong") { v => v.text("Profile page:") }
+                        v.text(" Opens at your root address. ")
+                        v.code { v => v.text("/${o.slug}/") }
+                        v.text(" redirects there. ")
+                        v.link("/_settings/") { v => v.text("Change") }
+                    }
+                    if o.listed {
+                        v.el("strong") { v => v.text("Public:") }
+                        v.text(" Listed on your public profile and open to anyone with the link.")
+                    }
+                    v.text(" ")
+                    v.link("/projects/${o.slug}/?tab=access") { v => v.text("Manage access") }
+                }
+                v.div(class: "linkrow") { v =>
+                    v.code { v => v.attr("data-project-url", ""); v.text(o.url) }
+                    v.el("button", class: "btn-sm quiet") { v => v.attr("type", "button"); v.attr("data-copy", o.url); v.attr("data-project-url", ""); v.text("Copy") }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_access(slug: str, is_root: bool, private: bool, emails: Vec<str>, link: str, mut v: web.View<()>) {
+    v.div(class: "detail-narrow stack") { v =>
+        v.section(class: "card panel") { v =>
+            v.h2 { v => v.text("Visibility") }
+            v.p(class: "muted") { v => v.text("Control who can open this page. Switching to public keeps your saved allowlist intact if you make it private again.") }
+            if is_root {
+                v.div(class: "notice") { v =>
+                    svg_icon("i-user", "i sm", mut v)
+                    v.p { v =>
+                        v.el("b") { v => v.text("This is your profile page.") }
+                        v.text(" Making it private switches your address back to the default profile card. Making it public again won't bring it back; pick it again in ")
+                        v.link("/_settings/") { v => v.text("Settings") }
+                        v.text(".")
+                    }
+                }
+            }
+            v.el("form", class: "vis-form") { v =>
+                v.attr("method", "post"); v.attr("action", "/projects/$slug/visibility/")
+                if private {
+                    v.el("input") { v => v.attr("type", "hidden"); v.attr("name", "visibility"); v.attr("value", "public") }
+                    v.el("button", class: "switch private") { v =>
+                        v.attr("type", "submit"); v.attr("aria-pressed", "false"); v.attr("aria-label", "Make public")
+                        v.span(class: "knob") { v => v.attr("aria-hidden", "true") }
+                        v.text(" Private")
+                    }
+                    v.span(class: "hint") { v => v.text("Click to switch to Public.") }
+                } else {
+                    v.el("input") { v => v.attr("type", "hidden"); v.attr("name", "visibility"); v.attr("value", "private") }
+                    v.el("button", class: "switch public") { v =>
+                        v.attr("type", "submit"); v.attr("aria-pressed", "true"); v.attr("aria-label", "Make private")
+                        v.span(class: "knob") { v => v.attr("aria-hidden", "true") }
+                        v.text(" Public")
+                    }
+                    v.span(class: "hint") { v => v.text("Click to switch to Private.") }
+                }
+            }
+        }
+        if private {
+            v.section(class: "card panel") { v =>
+                v.h2 { v => v.text("Shared with") }
+                if emails.len() > 0 {
+                    v.ul(class: "chips") { v =>
+                        for email in emails {
+                            v.li { v =>
+                                v.span(class: "chip plain") { v => v.text(email) }
+                                v.el("form") { v =>
+                                    v.attr("method", "post"); v.attr("action", "/projects/$slug/unshare/")
+                                    v.el("input") { v => v.attr("type", "hidden"); v.attr("name", "email"); v.attr("value", email) }
+                                    v.el("button", class: "btn-inline danger") { v => v.attr("type", "submit"); v.attr("aria-label", "Remove $email"); v.text("Remove") }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    v.p(class: "muted share-only-you") { v => v.text("Only you (and your MCP agents) can open this page.") }
+                }
+                v.el("form", class: "inline") { v =>
+                    v.attr("method", "post"); v.attr("action", "/projects/$slug/share/")
+                    v.label { v =>
+                        v.text("Email ")
+                        v.el("input") { v => v.attr("name", "email"); v.attr("type", "email"); v.attr("placeholder", "person@example.com"); v.attr("required", "") }
+                    }
+                    v.el("button", class: "btn-sm") { v => v.attr("type", "submit"); v.text("Share") }
+                }
+            }
+            v.section(class: "card panel") { v =>
+                v.h2 { v => v.text("Temporary view link") }
+                v.p(class: "muted") { v => v.text("Mint a 2-minute signed link to open this private page in another browser without signing in.") }
+                if link.len() > 0 {
+                    v.div(class: "linkrow") { v =>
+                        v.code { v => v.text(link) }
+                        v.el("button", class: "btn-sm quiet") { v => v.attr("type", "button"); v.attr("data-copy", link); v.text("Copy") }
+                        v.link(link, class: "btn-sm quiet") { v => v.attr("target", "_blank"); v.attr("rel", "noopener"); v.text("Open") }
+                    }
+                }
+                v.el("form") { v =>
+                    v.attr("method", "post"); v.attr("action", "/projects/$slug/view-link/")
+                    v.el("button", class: "btn-sm quiet") { v =>
+                        v.attr("type", "submit")
+                        svg_icon("i-link", "i xs", mut v)
+                        v.text(" Create temporary link")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_file_list(about: str, files: Vec<FileLine>, mut v: web.View<()>) {
+    v.section(class: "card panel detail-wide") { v =>
+        v.div(class: "panel-head") { v =>
+            v.h2 { v => v.text("Published files") }
+            v.span(class: "chip plain") { v => v.text(about) }
+        }
+        v.ul(class: "file-manifest") { v =>
+            for f in files {
+                v.li { v =>
+                    v.span(class: "file-path") { v =>
+                        svg_icon("i-file", "i xs", mut v)
+                        v.code { v => v.text(f.path) }
+                    }
+                    v.span(class: "file-meta") { v =>
+                        v.span { v => v.text(f.kind) }
+                        v.text(" ")
+                        v.span { v => v.attr("aria-hidden", "true"); v.text("·") }
+                        v.text(" ")
+                        v.span { v => v.text(f.size) }
+                        v.text(" ")
+                        v.span { v => v.attr("aria-hidden", "true"); v.text("·") }
+                        v.text(" ")
+                        v.code(class: "file-sha") { v => v.text(f.sha) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_project_settings(slug: str, title: str, former: str, files: str, mut v: web.View<()>) {
+    v.div(class: "detail-narrow stack") { v =>
+        v.section(class: "card panel") { v =>
+            v.h2 { v => v.text("Title & Address") }
+            v.p(class: "muted") { v => v.text("Changing the slug keeps this project and redirects the old address automatically.") }
+            v.el("form", class: "names settings-names") { v =>
+                v.attr("method", "post"); v.attr("action", "/projects/$slug/details/")
+                v.label(class: "field") { v =>
+                    v.span { v => v.text("Title") }
+                    v.el("input", class: "title") { v => v.attr("name", "title"); v.attr("maxlength", "80"); v.attr("autocomplete", "off"); v.attr("aria-label", "Title"); v.attr("placeholder", slug); v.attr("value", title) }
+                }
+                v.label(class: "field") { v =>
+                    v.span { v => v.text("Slug") }
+                    v.el("input", class: "slug") { v => v.attr("name", "slug"); v.attr("maxlength", "63"); v.attr("required", ""); v.attr("autocapitalize", "none"); v.attr("spellcheck", "false"); v.attr("autocomplete", "off"); v.attr("aria-label", "Slug"); v.attr("title", "The address. Changing it keeps this project, and the old address redirects."); v.attr("value", slug) }
+                }
+                if former.len() > 0 {
+                    v.p(class: "hint") { v => v.attr("data-former", ""); v.text("Old addresses: $former.") }
+                } else {
+                    v.p(class: "hint") { v => v.attr("data-former", ""); v.attr("hidden", "") }
+                }
+                v.div(class: "actions") { v =>
+                    v.el("button", class: "btn-sm") { v => v.attr("type", "submit"); v.text("Save changes") }
+                    v.p(class: "save-note") { v => v.attr("role", "status") }
+                }
+            }
+        }
+        v.section(class: "frame-settings-card-danger") { v =>
+            v.div(class: "frame-settings-row") { v =>
+                v.div(class: "frame-settings-row-copy") { v =>
+                    v.div(class: "frame-settings-row-label danger-label") { v => v.text("Delete this page") }
+                    v.p(class: "frame-settings-row-desc") { v =>
+                        v.text("Permanently removes ")
+                        v.code { v => v.text("/$slug") }
+                        v.text(", its $files, and all stats.")
+                    }
+                }
+                v.div(class: "frame-settings-row-control") { v =>
+                    v.link("/projects/$slug/delete/", class: "btn-sm danger") { v =>
+                        v.attr("aria-label", "Delete $slug")
+                        svg_icon("i-trash", "i xs", mut v)
+                        v.text(" Delete $slug")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn project_page(c: Ctx, d: Desk, p: ProjectRow) -> cf.Response needs { Db, cf.Vars } fails { cf.BindingError } {
+    let tab: str = c.req.query("tab") ?? ""
+    if !["access", "files", "history", "settings"].to_vec().contains(tab) { tab = "overview" }
+    let emails: Vec<str> = []
+    for r in Db.query("SELECT email FROM grants WHERE project = ? ORDER BY email", [text(p.id)])? { emails.push(r.text("email")) }
+    let more = Db.query("SELECT v.files, (SELECT COUNT(*) FROM versions w WHERE w.project = p.id AND w.number > 0 AND w.dropped_at = 0) AS versions, (SELECT group_concat(slug, ', ') FROM (SELECT slug FROM aliases WHERE project = p.id ORDER BY slug)) AS former FROM projects p JOIN versions v ON v.id = p.current WHERE p.id = ?", [text(p.id)])?
+    if more.len() != 1 { return missing_page(c) }
+    let files = more[0].int("files")
+    let versions = more[0].int("versions")
+    let former = more[0].text("former")
+    let people = emails.len().to_i64()
+
+    let ov: Option<OverviewData> = .None
+    let file_lines: Vec<FileLine> = []
+    let hist: Option<HistoryData> = .None
+
+    if tab == "overview" {
+        let s = span_of(c, 30)
+        let n = count_views(c, p.id, s)?
+        let state = preview_state(c, p.id)?
+        let waits = state.0 && state.1
+        let note: str = if waits { "This page is published often, so it gets a new screenshot every few hours. Refresh takes one now." } else if state.0 { "Preview capture queued. It shows up here once recent edits settle." } else if p.preview_key.len() == 0 { "No screenshot captured yet. Refresh takes one." } else { "" }
+        ov = .Some(OverviewData { views: grouped(n.views), seen: n.views > 0, change: change_words(n.views, n.views_before), visits: grouped(n.visits), size: file_size(p.bytes), files: files_words(files), bare: bare(p.url), refresh: if state.0 && !waits { "Queued" } else { "Refresh" }, note, thumb: thumb_of(p), slug: p.slug.clone(), spark: spark(n.days), private: p.private, who: if people > 0 { "Shared with $people ${plural(people, "person", "people")}." } else { "Only you (and your MCP agents)." }, is_root: p.is_root, listed: !p.private && !p.is_root, url: p.url.clone() })
+    } else if tab == "files" {
+        for r in Db.query("SELECT f.path, f.type, f.size, f.sha256 FROM projects p JOIN version_files f ON f.version = p.current WHERE p.id = ? ORDER BY f.path", [text(p.id)])? {
+            file_lines.push(FileLine { path: r.text("path"), kind: r.text("type"), size: file_size(r.int("size")), sha: r.text("sha256")[0..8].clone() })
+        }
+    } else if tab == "history" {
+        hist = .Some(history_data(c, p)?)
+    }
+
+    let slug = p.slug.clone()
+    let name = p.name()
+    let url = p.url.clone()
+    let bare_url = bare(p.url)
+    let thumb = thumb_of(p)
+    let updated_iso = iso(p.updated_at)
+    let updated_date = long_date(p.updated_at)
+    let link = d.said.link.clone()
+    framed(c, d, PageLook { title: "$name · vPages", class: "dash detail-page", history: tab == "history" }) { v =>
+        v.link("/", class: "crumb") { v =>
+            svg_icon("i-chevron", "i sm", mut v)
+            v.text("Your pages")
+        }
+        v.div(class: "detail-shell") { v =>
+            v.attr("data-slug", slug)
+            v.header(class: "detail-head") { v =>
+                v.div(class: "detail-thumb") { v => draw_thumb(thumb, mut v) }
+                v.div(class: "detail-head-copy") { v =>
+                    v.div(class: "detail-title-row") { v =>
+                        v.h1(class: "frame-title") { v => v.attr("data-project-title", ""); v.text(name) }
+                        if p.private {
+                            v.span(class: "chip copper") { v =>
+                                v.span(class: "vis-dot private") { v => v.attr("aria-hidden", "true") }
+                                v.text(" Private")
+                            }
+                        } else {
+                            v.span(class: "chip") { v =>
+                                v.span(class: "vis-dot public") { v => v.attr("aria-hidden", "true") }
+                                v.text(" Public")
+                            }
+                        }
+                        if p.is_root {
+                            v.link("/_settings/", class: "chip") { v =>
+                                v.attr("title", "Served at your root address. Change it in Settings.")
+                                svg_icon("i-user", "i xs", mut v)
+                                v.text(" Profile page")
+                            }
+                        }
+                    }
+                    v.p(class: "detail-sub") { v =>
+                        v.code { v => v.attr("data-project-url", ""); v.text(bare_url) }
+                        v.text(" ")
+                        v.span { v => v.attr("aria-hidden", "true"); v.text("·") }
+                        v.text(" ")
+                        v.el("time", class: "updated") { v => v.attr("datetime", updated_iso); v.text("Updated $updated_date") }
+                    }
+                }
+                v.div(class: "frame-actions") { v =>
+                    v.el("button", class: "btn quiet") { v =>
+                        v.attr("type", "button"); v.attr("data-copy", url); v.attr("data-project-url", "")
+                        svg_icon("i-copy", "i sm", mut v)
+                        v.text(" Copy")
+                    }
+                    v.text(" ")
+                    v.link(url, class: "btn") { v =>
+                        v.attr("data-project-url", ""); v.attr("target", "_blank"); v.attr("rel", "noopener")
+                        svg_icon("i-external", "i sm", mut v)
+                        v.text(" Open live")
+                    }
+                }
+            }
+            v.nav(class: "detail-tabs") { v =>
+                v.attr("aria-label", "Page sections")
+                v.link("/projects/$slug/", class: "detail-tab") { v =>
+                    v.attr("aria-current", yes_no(tab == "overview"))
+                    svg_icon("i-globe", "i xs", mut v)
+                    v.span { v => v.text("Overview") }
+                }
+                v.link("/projects/$slug/?tab=access", class: "detail-tab") { v =>
+                    v.attr("aria-current", yes_no(tab == "access"))
+                    svg_icon("i-people", "i xs", mut v)
+                    v.span { v => v.text("Access & Sharing") }
+                    if p.private && people > 0 { v.span(class: "detail-tab-count") { v => v.text("$people") } }
+                }
+                v.link("/projects/$slug/?tab=files", class: "detail-tab") { v =>
+                    v.attr("aria-current", yes_no(tab == "files"))
+                    svg_icon("i-file", "i xs", mut v)
+                    v.span { v => v.text("Files") }
+                    v.span(class: "detail-tab-count") { v => v.text("$files") }
+                }
+                v.link("/projects/$slug/?tab=history", class: "detail-tab") { v =>
+                    v.attr("aria-current", yes_no(tab == "history"))
+                    svg_icon("i-clock", "i xs", mut v)
+                    v.span { v => v.text("History") }
+                    v.span(class: "detail-tab-count") { v => v.text("$versions") }
+                }
+                v.link("/projects/$slug/?tab=settings", class: "detail-tab") { v =>
+                    v.attr("aria-current", yes_no(tab == "settings"))
+                    svg_icon("i-settings", "i xs", mut v)
+                    v.span { v => v.text("Settings") }
+                }
+            }
+            if ov is .Some(o) { draw_overview(o, mut v) }
+            else if tab == "access" { draw_access(slug, p.is_root, p.private, emails, link, mut v) }
+            else if tab == "files" { draw_file_list("${files_words(files)} · ${file_size(p.bytes)}", file_lines, mut v) }
+            else if hist is .Some(h) { draw_history_tab(h, mut v) }
+            else { draw_project_settings(slug, p.title, former, files_words(files), mut v) }
+        }
+    }
+}
+
+priv fn preview_picture(c: Ctx, p: ProjectRow) -> cf.Response needs { Db } fails { cf.BindingError } {
+    if p.preview_key.len() == 0 { return missing_page(c) }
+    let kind = Db.query("SELECT preview_type FROM projects WHERE id = ?", [text(p.id)])?
+    picture_file(c, p.preview_key, if kind.len() == 1 { kind[0].text("preview_type") } else { "" })
+}

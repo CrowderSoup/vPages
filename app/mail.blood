@@ -1,0 +1,44 @@
+/// Email. It is written into the outbox first and sent after the page has gone out, so nobody waits for it. The timer tries
+/// again what couldn't be sent. Where MAIL_KEPT is on, in development, nothing is ever sent.
+namespace vpages
+
+pub struct Letter { pub to: str, pub subject: str, pub body: str }
+
+const MAIL_TRIES: i64 = 5
+
+priv fn mail_kept() -> bool needs { cf.Vars } { (cf.Vars.get("MAIL_KEPT") ?? "") == "1" }
+
+/// The answer to the browser should go through `with_mail`, so that it leaves at once.
+pub fn post_letter(c: Ctx, l: Letter) needs { Db, cf.Crypto, cf.Vars } fails { cf.BindingError } {
+    let body = if mail_kept() { l.body.clone() } else { sealed("mail", l.body)? }
+    let _ = Db.run("INSERT INTO outbox (to_email, subject, body, made_at) VALUES (?, ?, ?, ?)", [text(l.to), text(l.subject), text(body), int(c.now)])?
+}
+
+pub fn with_mail(mut res: cf.Response) { res.headers.set("x-vpages-mail", "1") }
+
+pub fn send_letters(c: Ctx) -> cf.Response needs { Db, cf.Fetch, cf.Crypto, cf.Vars } fails { cf.BindingError } {
+    let res = cf.Response.text(200, "")
+    if mail_kept() { return res }
+    // Counting the try first claims it, so that two runs at once don't send it twice.
+    for r in Db.query("UPDATE outbox SET tries = tries + 1, tried_at = ?1 WHERE id IN (SELECT id FROM outbox WHERE tries < $MAIL_TRIES AND tried_at < ?1 - 55 ORDER BY id LIMIT 20) RETURNING id, to_email, subject, body", [int(c.now)])? {
+        // One that can't be sent mustn't hold up the others. The log doesn't say who it was for.
+        try { send_letter(r)? } catch { cf.BindingError { binding, reason } => res.log = "mail: letter ${r.int("id")} wasn't sent. $binding: $reason" }
+    }
+    res
+}
+
+priv fn send_letter(r: cf.Row) needs { Db, cf.Fetch, cf.Crypto, cf.Vars } fails { cf.BindingError } {
+    let o = Obj.new()
+    o.text("from", cf.Vars.get("MAIL_FROM") ?? "")
+    o.raw("to", json_texts([r.text("to_email")]))
+    o.text("subject", r.text("subject"))
+    let .Some(body) = unsealed("mail", r.text("body"))? else { fail cf.BindingError { binding: "SIGNING_KEY", reason: "it isn't the one this letter was sealed with" } }
+    o.text("text", body)
+    let ask = cf.Request { method: "POST", url: "https://api.resend.com/emails", body: std.bytes.of_str(o.done()) }
+    ask.headers.set("content-type", "application/json")
+    ask.headers.set("authorization", "Bearer ${cf.Vars.get("RESEND_KEY") ?? ""}")
+    ask.headers.set("idempotency-key", "vpages-${hash("${r.text("to_email")} ${r.text("body")}")?}")
+    let res = cf.Fetch.send(ask)?
+    if res.status < 200 || res.status > 299 { fail cf.BindingError { binding: "Resend", reason: "it answered ${res.status}" } }
+    let _ = Db.run("DELETE FROM outbox WHERE id = ?", [int(r.int("id"))])?
+}

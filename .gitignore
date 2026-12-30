@@ -1,10 +1,9 @@
+node_modules/
+build/
+.blood/
+.cloudflare/
+.wrangler/
 __pycache__/
 *.pyc
-.venv/
-.env
-db.sqlite3
-/var/
-/staticfiles/
-.pytest_cache/
-.kamal/secrets
-.wrangler/
+deploy.env
+secrets.json

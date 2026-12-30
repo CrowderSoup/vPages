@@ -1,0 +1,129 @@
+/// The stats pages' charts as SVG, drawn here as blood-web views. Styles written on an element aren't allowed by the
+/// dashboard's policy, so sizes are SVG geometry in a box of 1000 by 200 that stretches. app.js adds the tooltip from `data-days`.
+namespace vpages
+
+/// What one day had. `at` is a day's number since 1970.
+pub struct DayCount { pub at: i64, pub views: i64, pub visits: i64 }
+
+/// A round number at or above `peak` for the top of the axis, at least 4 and even, so that the middle is a whole number.
+pub fn nice_top(peak: i64) -> i64 {
+    if peak <= 4 { return 4 }
+    let step: i64 = 1
+    while step * 10 <= peak { step *= 10 }
+    for tenths in [10i64, 20, 25, 40, 50, 60, 80, 100] {
+        let top: i64 = tenths * step / 10
+        if top >= peak && top % 2 == 0 { return top }
+    }
+    10 * step
+}
+
+pub struct Spark { pub line: str }
+
+/// The views of each day as a line with a soft fill under it.
+pub fn spark(days: Vec<DayCount>) -> Spark {
+    let peak: i64 = 1
+    for d in days { if d.views > peak { peak = d.views } }
+    let last: i64 = if days.len() > 1 { days.len().to_i64() - 1 } else { 1 }
+    let parts: Vec<str> = []
+    for i in 0..days.len() { parts.push("${if i == 0 { "M" } else { "L" }}${fixed(i.to_i64() * 1000, last, 1)} ${fixed(188 * peak - 176 * days[i].views, peak, 1)}") }
+    Spark { line: std.text.join(parts, " ") }
+}
+
+pub fn draw_spark(s: Spark, mut v: web.View<()>) {
+    v.el("svg", class: "spark") { v =>
+        v.attr("viewBox", "0 0 1000 200"); v.attr("preserveAspectRatio", "none"); v.attr("aria-hidden", "true")
+        v.el("path", class: "area") { v => v.attr("d", "${s.line} L1000 200 L0 200 Z") }
+        v.el("path", class: "line") { v => v.attr("d", s.line); v.attr("vector-effect", "non-scaling-stroke") }
+    }
+}
+
+pub struct Bar { pub kind: str, pub i: u64, pub x: str, pub y: str, pub width: str, pub height: str }
+
+pub struct DailyChart { pub label: str, pub data: str, pub today: str, pub bars: Vec<Bar>, pub visits: str }
+
+/// Bars for views and a line for visits, one place per day; today's is paler.
+pub fn daily_chart(days: Vec<DayCount>, today: i64, label: str) -> DailyChart {
+    let n = days.len().to_i64()
+    let peak: i64 = 0
+    for d in days { if d.views > peak { peak = d.views } }
+    let top = nice_top(peak)
+    let gap: i64 = if 8 * n < 250 { 8 * n } else { 250 }
+    if 1000 - 56 * n > gap { gap = 1000 - 56 * n }
+    let bars: Vec<Bar> = []
+    let line: Vec<str> = []
+    let data: Vec<str> = []
+    for i in 0..days.len() {
+        let d = days[i].clone()
+        let at = i.to_i64()
+        data.push("${day_of(d.at * 86400)},${d.views},${d.visits}")
+        line.push("${if i == 0 { "M" } else { "L" }}${fixed((2 * at + 1) * 1000, 2 * n, 1)} ${fixed(200 * (top - d.visits), top, 1)}")
+        if d.views == 0 { continue }
+        let low = 400 * d.views < 3 * top
+        bars.push(Bar { kind: if d.at == today { "col today" } else { "col" }, i, x: fixed(2000 * at + gap, 2 * n, 2), y: if low { "198.50" } else { fixed(200 * (top - d.views), top, 2) }, width: fixed(1000 - gap, n, 2), height: if low { "1.50" } else { fixed(200 * d.views, top, 2) } })
+    }
+    DailyChart { label: label.clone(), data: std.text.join(data, ";"), today: day_of(today * 86400), bars, visits: std.text.join(line, " ") }
+}
+
+pub fn draw_daily_chart(ch: DailyChart, mut v: web.View<()>) {
+    v.el("svg", class: "chart") { v =>
+        v.attr("viewBox", "0 0 1000 200"); v.attr("preserveAspectRatio", "none")
+        v.attr("role", "img"); v.attr("aria-label", ch.label)
+        v.attr("data-days", ch.data); v.attr("data-today", ch.today)
+        v.el("g", class: "grid") { v =>
+            v.el("line") { v => v.attr("x1", "0"); v.attr("x2", "1000"); v.attr("y1", "0.0"); v.attr("y2", "0.0"); v.attr("vector-effect", "non-scaling-stroke") }
+            v.el("line") { v => v.attr("x1", "0"); v.attr("x2", "1000"); v.attr("y1", "100.0"); v.attr("y2", "100.0"); v.attr("vector-effect", "non-scaling-stroke") }
+            v.el("line", class: "base") { v => v.attr("x1", "0"); v.attr("x2", "1000"); v.attr("y1", "200"); v.attr("y2", "200"); v.attr("vector-effect", "non-scaling-stroke") }
+        }
+        for b in ch.bars {
+            v.el("rect", class: b.kind) { v =>
+                v.attr("data-i", "${b.i}"); v.attr("x", b.x); v.attr("y", b.y); v.attr("width", b.width); v.attr("height", b.height)
+            }
+        }
+        v.el("path", class: "visits") { v => v.attr("d", ch.visits); v.attr("vector-effect", "non-scaling-stroke") }
+    }
+}
+
+/// Five evenly spaced dates under the chart, seven for a week.
+pub fn day_labels(days: Vec<DayCount>, today: i64) -> Vec<str> {
+    let n = days.len().to_i64()
+    let count: i64 = if n <= 7 { n } else { 5 }
+    let out: Vec<str> = []
+    for i in 0..count {
+        let d = days[rounded(i * (n - 1), count - 1).to_u64()].clone()
+        out.push(if d.at == today { "Today" } else { short_day(d.at * 86400) })
+    }
+    out
+}
+
+pub struct RankBar { pub pct: str }
+
+/// A bar behind a row, as wide as its share of the first row.
+pub fn rank_bar(value: i64, peak: i64) -> RankBar { RankBar { pct: if peak == 0 { "0.0" } else if value * 1000 < peak * 15 { "1.5" } else { fixed(value * 100, peak, 1) } } }
+
+pub fn draw_rank_bar(b: RankBar, mut v: web.View<()>) {
+    v.el("svg", class: "rank-bar") { v =>
+        v.attr("aria-hidden", "true")
+        v.el("rect") { v => v.attr("width", "${b.pct}%"); v.attr("height", "100%"); v.attr("rx", "8") }
+    }
+}
+
+pub struct Change { pub cls: str, pub text: str }
+
+/// Up or down on the time before.
+pub fn change_words(now: i64, before: i64) -> Change {
+    if before == 0 { return Change { cls: "flat", text: if now > 0 { "new" } else { "\u{2013}" } } }
+    let pct = rounded(rounded((now - before) * 1000, before), 10)
+    if pct == 0 { return Change { cls: "flat", text: "\u{b1}0%" } }
+    if pct > 0 { Change { cls: "up", text: "\u{2191} ${grouped(pct)}%" } } else { Change { cls: "down", text: "\u{2193} ${grouped(0 - pct)}%" } }
+}
+
+pub fn draw_change(ch: Change, mut v: web.View<()>) {
+    let cls = "delta ${ch.cls}"
+    v.span(class: cls) { v => v.text(ch.text) }
+}
+
+/// A share as a short percent: 21%, 0.4%.
+pub fn share_words(value: i64, total: i64) -> str {
+    if total == 0 { return "0%" }
+    if value * 10000 < total * 95 { "${fixed(value * 100, total, 1)}%" } else { "${rounded(value * 100, total)}%" }
+}

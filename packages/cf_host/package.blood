@@ -1,0 +1,6 @@
+/// cf_host: the imports and Cloudflare glue behind `cf` (D1, R2, Crypto, variables, fetch).
+Package {
+    name: "cf_host"
+    deps: [Dep { name: "cf" }, Dep { name: "web", source: .Git { url: "https://github.com/CrowderSoup/blood-web.git", rev: "584d1574b8a5e4d0a69521d3856f561f5d91e4f0", path: "pkg/web" } }]
+    ffi: .Some { value: Ffi { symbols: ["cf_take", "cf_pending", "cf_var", "cf_log", "cf_d1", "cf_d1_batch", "cf_fetch", "cf_crypto", "cf_r2_get", "cf_r2_head", "cf_r2_put", "cf_r2_put_all", "cf_r2_delete", "cf_r2_list"] } }
+}

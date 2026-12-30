@@ -1,0 +1,177 @@
+/// D1, a Worker's SQLite, by the name of its binding.
+// Adapted from Artery (https://github.com/matthewp/artery), MIT.
+namespace cf
+
+/// A binding that the Worker doesn't have, or a call that it refused.
+pub struct BindingError {
+    pub binding: str
+    pub reason: str
+}
+
+/// A value bound to a statement, or read from a row.
+@derive(Eq)
+pub enum Value {
+    Null,
+    Int { value: i64 },
+    Real { value: f64 },
+    Text { value: str },
+    Blob { value: Vec<u8> },
+}
+
+/// One result row: its values in column order.
+pub struct Row {
+    pub columns: Vec<str>
+    pub values: Vec<Value>
+}
+
+pub fn Row.of(columns: Vec<str>, values: Vec<Value>) -> Row { Row { columns: columns.clone(), values: values.clone() } }
+
+/// What `run` reports: rows changed, and the last inserted rowid.
+pub struct D1Run {
+    pub changes: u64 = 0
+    pub last_row_id: i64 = 0
+}
+
+pub struct Statement {
+    pub sql: str
+    pub params: Vec<Value> = []
+}
+
+pub service D1 {
+    /// The rows that `sql` gives, with `params` for its `?`.
+    fn query(binding: str, sql: str, params: Vec<Value>) -> Vec<Row> fails { BindingError };
+    /// Runs a statement that gives no rows.
+    fn run(binding: str, sql: str, params: Vec<Value>) -> D1Run fails { BindingError };
+    /// Runs all of them in one transaction: if one fails, none of them happened.
+    fn batch(binding: str, all: Vec<Statement>) fails { BindingError };
+}
+
+/// The value in column `name` (`Null` when there is no such column).
+pub fn Row.get(r: Row, name: str) -> Value {
+    for i in 0..r.columns.len() {
+        if r.columns[i] == name && i < r.values.len() { return r.values[i].clone() }
+    }
+    Value.Null
+}
+
+/// Column `name` as text: text as is, numbers in decimal, `""` for null or a blob.
+pub fn Row.text(r: Row, name: str) -> str {
+    match r.get(name) {
+        Value.Text { value } => value,
+        Value.Int { value } => "$value",
+        _ => "",
+    }
+}
+
+/// Column `name` as an integer (0 for null or a non-integer).
+pub fn Row.int(r: Row, name: str) -> i64 {
+    match r.get(name) {
+        Value.Int { value } => value,
+        _ => 0,
+    }
+}
+
+/// Whether column `name` is null (or missing).
+pub fn Row.is_null(r: Row, name: str) -> bool {
+    r.get(name) is Value.Null
+}
+
+priv fn put_u64(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u64_le(v)
+}
+
+pub fn encode_values(values: Vec<Value>) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(values.len().to_u32())
+    for v in values {
+        match v {
+            Value.Null => out.push_byte(0),
+            Value.Int { value } => { out.push_byte(1); put_u64(mut out, value.to_u64()) },
+            Value.Real { value } => { out.push_byte(2); put_u64(mut out, value.to_bits()) },
+            Value.Text { value } => { out.push_byte(3); out.push_u32_le(value.len().to_u32()); out.push_str(value) },
+            Value.Blob { value } => { out.push_byte(4); out.push_u32_le(value.len().to_u32()); out.push_bytes(value) },
+        }
+    }
+    out
+}
+
+pub fn encode_statements(all: Vec<Statement>) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(all.len().to_u32())
+    for x in all {
+        out.push_u32_le(x.sql.len().to_u32())
+        out.push_str(x.sql)
+        out.push_bytes(encode_values(x.params).view_of())
+    }
+    out
+}
+
+priv fn rd_u8(b: [u8], mut at: u64) -> u8 fails { std.Malformed } {
+    if at + 1 > b.len() { fail std.Malformed { at } }
+    let v: u8 = b[at]
+    at += 1
+    v
+}
+
+pub fn wire_u32(b: [u8], mut at: u64) -> u64 fails { std.Malformed } {
+    if at + 4 > b.len() { fail std.Malformed { at } }
+    let v: u64 = b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24)
+    at += 4
+    v
+}
+
+pub fn wire_u64(b: [u8], mut at: u64) -> u64 fails { std.Malformed } {
+    let lo: u64 = wire_u32(b, mut at)?
+    let hi: u64 = wire_u32(b, mut at)?
+    lo | (hi << 32)
+}
+
+pub fn wire_bytes(b: [u8], mut at: u64) -> Vec<u8> fails { std.Malformed } {
+    let n: u64 = wire_u32(b, mut at)?
+    if at + n > b.len() { fail std.Malformed { at } }
+    let v: Vec<u8> = b[at..at + n].to_vec()
+    at += n
+    v
+}
+
+pub fn wire_str(b: [u8], mut at: u64) -> str fails { std.Malformed } {
+    let n: u64 = wire_u32(b, mut at)?
+    if at + n > b.len() { fail std.Malformed { at } }
+    let s: str = std.text.from_utf8_lossy(b[at..at + n])
+    at += n
+    s
+}
+
+priv fn rd_value(b: [u8], mut at: u64) -> Value fails { std.Malformed } {
+    let start: u64 = at
+    match rd_u8(b, mut at)? {
+        0 => Value.Null,
+        1 => Value.Int { value: wire_u64(b, mut at)?.to_i64() },
+        2 => Value.Real { value: std.f64.from_bits(wire_u64(b, mut at)?) },
+        3 => Value.Text { value: wire_str(b, mut at)? },
+        4 => Value.Blob { value: wire_bytes(b, mut at)? },
+        _ => fail std.Malformed { at: start },
+    }
+}
+
+pub fn decode_rows(b: [u8]) -> Vec<Row> fails { std.Malformed } {
+    let at: u64 = 0
+    let ncols: u64 = wire_u32(b, mut at)?
+    let columns: Vec<str> = []
+    for _ in 0..ncols { columns.push(wire_str(b, mut at)?) }
+    let nrows: u64 = wire_u32(b, mut at)?
+    let rows: Vec<Row> = []
+    for _ in 0..nrows {
+        let values: Vec<Value> = []
+        for _ in 0..ncols { values.push(rd_value(b, mut at)?) }
+        rows.push(Row { columns: columns.clone(), values })
+    }
+    rows
+}
+
+pub fn decode_run(b: [u8]) -> D1Run fails { std.Malformed } {
+    let at: u64 = 0
+    let changes: u64 = wire_u64(b, mut at)?
+    let last: u64 = wire_u64(b, mut at)?
+    D1Run { changes, last_row_id: last.to_i64() }
+}

@@ -1,0 +1,5 @@
+/// vpages: publishes and serves people's static sites, with versions.
+Package {
+    name: "vpages"
+    deps: [Dep { name: "vsuite" }, Dep { name: "cf" }, Dep { name: "web", source: .Git { url: "https://github.com/CrowderSoup/blood-web.git", rev: "584d1574b8a5e4d0a69521d3856f561f5d91e4f0", path: "pkg/web" } }]
+}

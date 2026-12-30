@@ -1,0 +1,475 @@
+/// The dashboard's pages, except those about one project, stats and the waitlist.
+namespace vpages
+
+// --- Signing in ------------------------------------------------------------------------------------------------------
+
+pub fn log_in_page(c: Ctx) -> cf.Response needs { cf.Vars } {
+    let next = safe_back(c.req.query("next") ?? "/")
+    if c.signed_in() { return go(next) }
+    let name = cf.Vars.get("SIGN_IN_NAME") ?? ""
+    solo_page(c, 200, "Sign in · vPages", { v =>
+        v.h1 { v => v.text("Log in") }
+        v.p(class: "muted") { v => v.text("There's no password to remember here. The next page signs you in.") }
+        v.link("/login/?next=$next", class: "btn wide") { v => v.text("Continue with $name") }
+    }, { v =>
+        v.p(class: "solo-foot") { v =>
+            v.text("Not invited yet? ")
+            v.link("/#waitlist") { v => v.text("Hold your name on the waitlist") }
+        }
+    })
+}
+
+// --- Your pages ------------------------------------------------------------------------------------------------------
+
+pub struct ShelfCard { pub slug: str, pub sorted: str, pub visibility: str, pub label: str, pub views: i64, pub updated: i64, pub thumb: Thumb, pub name: str, pub is_root: bool, pub iso: str, pub date: str, pub size: str, pub seen: bool, pub spark: Spark, pub views_words: str, pub url: str }
+
+pub struct SharedCard { pub url: str, pub name: str, pub owner: str, pub slug: str, pub size: str }
+
+priv fn draw_shelf_card(card: ShelfCard, mut v: web.View<()>) {
+    v.el("article", class: "shelf-card") { v =>
+        v.attr("data-slug", card.slug); v.attr("data-title", card.sorted)
+        v.attr("data-visibility", card.visibility); v.attr("data-views", "${card.views}"); v.attr("data-updated", "${card.updated}")
+        v.link("/projects/${card.slug}/", class: "shelf-card-main") { v =>
+            v.div(class: "shelf-thumb") { v => draw_thumb(card.thumb, mut v) }
+            v.div(class: "shelf-info") { v =>
+                v.div(class: "shelf-title-row") { v =>
+                    let dot_cls = "vis-dot ${card.visibility}"
+                    v.span(class: dot_cls) { v => v.attr("title", card.label); v.attr("aria-hidden", "true") }
+                    v.span(class: "shelf-title") { v => v.text(card.name) }
+                    if card.is_root { v.span(class: "chip teal") { v => v.text("Profile") } }
+                }
+                v.div(class: "shelf-meta") { v =>
+                    if card.is_root {
+                        v.code { v => v.attr("title", "Served at your root address"); v.text("/") }
+                        v.span(class: "shelf-from") { v => v.text("from "); v.code { v => v.text("/${card.slug}") } }
+                    } else {
+                        v.code { v => v.text("/${card.slug}") }
+                    }
+                    v.text(" ")
+                    v.span { v => v.attr("aria-hidden", "true"); v.text("·") }
+                    v.text(" ")
+                    v.el("time", class: "updated") { v => v.attr("data-compact", ""); v.attr("datetime", card.iso); v.text("Updated ${card.date}") }
+                    v.text(" ")
+                    v.span { v => v.attr("aria-hidden", "true"); v.text("·") }
+                    v.text(" ")
+                    v.span { v => v.text(card.size) }
+                }
+            }
+        }
+        v.div(class: "shelf-end") { v =>
+            v.link("/projects/${card.slug}/stats/", class: "shelf-views") { v =>
+                v.attr("title", "30-day stats for ${card.name}")
+                if card.seen { draw_spark(card.spark, mut v) }
+                v.span { v => v.text(card.views_words) }
+            }
+            v.div(class: "shelf-actions") { v =>
+                v.el("button", class: "btn-icon") { v =>
+                    v.attr("type", "button"); v.attr("data-copy", card.url)
+                    v.attr("title", "Copy ${card.url}"); v.attr("aria-label", "Copy link for ${card.name}")
+                    svg_icon("i-copy", "i xs", mut v)
+                }
+                v.link(card.url, class: "btn-icon") { v =>
+                    v.attr("target", "_blank"); v.attr("rel", "noopener")
+                    v.attr("title", "Open ${card.url}"); v.attr("aria-label", "Open ${card.name}")
+                    svg_icon("i-external", "i xs", mut v)
+                }
+            }
+        }
+    }
+}
+
+pub fn home(c: Ctx) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails { cf.BindingError } {
+    if !c.signed_in() { return landing(c, "", "", "") }
+    let d = desk_of(c)?
+    let numbers = counts_by_project(c, span_of(c, 30))?
+    let cards: Vec<ShelfCard> = []
+    let views: i64 = 0
+    let visits: i64 = 0
+    let private: u64 = 0
+    for p in d.shell.projects {
+        let n = project_count(numbers, p.id, span_of(c, 30))
+        views += n.views
+        visits += n.visits
+        if p.private { private += 1 }
+        cards.push(ShelfCard { slug: p.slug.clone(), sorted: lower(p.name()), visibility: p.visibility(), label: if p.private { "Private" } else { "Public" }, views: n.views, updated: p.updated_at, thumb: thumb_of(p), name: p.name(), is_root: p.is_root, iso: iso(p.updated_at), date: long_date(p.updated_at), size: file_size(p.bytes), seen: n.views > 0, spark: spark(n.days), views_words: if n.views > 0 { grouped(n.views) } else { "0 views" }, url: p.url.clone() })
+    }
+    let shared: Vec<SharedCard> = []
+    for s in d.shell.shared { shared.push(SharedCard { url: s.url.clone(), name: s.name(), owner: s.owner.clone(), slug: s.slug.clone(), size: file_size(s.bytes) }) }
+    let total = cards.len()
+    let public = total - private
+    let shared_count = shared.len()
+    let site = c.root(c.person.handle)
+    let views_str = grouped(views)
+    let visits_str = "${grouped(visits)} ${plural(visits, "visit", "visits")}"
+    let shared_words = plural(shared_count.to_i64(), "private page", "private pages")
+    framed(c, d, PageLook { title: "Your pages · vPages" }) { v =>
+        v.header(class: "frame-head page-header") { v =>
+            v.div { v =>
+                v.h1(class: "frame-title") { v => v.text("Your pages") }
+                v.p(class: "frame-kicker") { v => v.text("Manage links, visibility, files, and stats across your published pages.") }
+            }
+            v.div(class: "frame-actions") { v =>
+                v.link(site, class: "btn quiet") { v =>
+                    v.attr("target", "_blank"); v.attr("rel", "noopener")
+                    svg_icon("i-external", "i sm", mut v)
+                    v.text(" Public site")
+                }
+            }
+        }
+        if total > 0 {
+            v.section(class: "shelf-ribbon") { v =>
+                v.attr("aria-label", "Overview")
+                v.div(class: "ribbon-stat") { v =>
+                    v.div(class: "ribbon-label") { v => v.text("Published") }
+                    v.div(class: "ribbon-val") { v =>
+                        v.text("$total ")
+                        v.el("small") { v => v.text("$public public · $private private") }
+                    }
+                }
+                v.div(class: "ribbon-stat") { v =>
+                    v.div(class: "ribbon-label") { v => v.text("30-day views") }
+                    v.div(class: "ribbon-val") { v =>
+                        v.text("$views_str ")
+                        v.el("small") { v => v.text(visits_str) }
+                    }
+                }
+                v.div(class: "ribbon-stat") { v =>
+                    v.div(class: "ribbon-label") { v => v.text("Shared with you") }
+                    v.div(class: "ribbon-val") { v =>
+                        v.text("$shared_count ")
+                        v.el("small") { v => v.text(shared_words) }
+                    }
+                }
+            }
+            v.div(class: "shelf-toolbar js-only") { v =>
+                v.attr("data-shelf-toolbar", "")
+                v.div(class: "shelf-filters") { v =>
+                    v.attr("role", "group"); v.attr("aria-label", "Filter pages")
+                    v.el("button", class: "filter-pill") { v => v.attr("type", "button"); v.attr("data-filter", "all"); v.attr("aria-pressed", "true"); v.text("All "); v.span(class: "cnt") { v => v.text("$total") } }
+                    v.el("button", class: "filter-pill") { v => v.attr("type", "button"); v.attr("data-filter", "public"); v.attr("aria-pressed", "false"); v.text("Public "); v.span(class: "cnt") { v => v.text("$public") } }
+                    v.el("button", class: "filter-pill") { v => v.attr("type", "button"); v.attr("data-filter", "private"); v.attr("aria-pressed", "false"); v.text("Private "); v.span(class: "cnt") { v => v.text("$private") } }
+                }
+                v.div(class: "shelf-controls") { v =>
+                    v.label(class: "shelf-search") { v =>
+                        svg_icon("i-search", "i xs", mut v)
+                        v.el("input") { v => v.attr("type", "search"); v.attr("placeholder", "Filter pages…"); v.attr("aria-label", "Filter pages"); v.attr("data-shelf-search", "") }
+                    }
+                    v.el("select", class: "shelf-sort") { v =>
+                        v.attr("aria-label", "Sort pages"); v.attr("data-shelf-sort", "")
+                        v.el("option") { v => v.attr("value", "updated"); v.text("Recently updated") }
+                        v.el("option") { v => v.attr("value", "views"); v.text("Most viewed") }
+                        v.el("option") { v => v.attr("value", "name"); v.text("Name A–Z") }
+                    }
+                }
+            }
+            v.div(class: "shelf-grid") { v =>
+                v.attr("data-shelf-grid", "")
+                for card in cards { draw_shelf_card(card, mut v) }
+            }
+            v.p(class: "empty") { v => v.attr("data-shelf-empty", ""); v.attr("hidden", ""); v.text("No pages match that filter.") }
+        } else {
+            v.section(class: "dash-section") { v =>
+                v.p(class: "empty") { v =>
+                    v.text("Nothing published yet. Connect an agent in ")
+                    v.link("/_settings/mcp/") { v => v.text("Settings → MCP & Agents") }
+                    v.text(", then ask it to publish a project.")
+                }
+            }
+        }
+        if shared_count > 0 {
+            v.section(class: "dash-section") { v =>
+                v.div(class: "section-head") { v =>
+                    v.h2(class: "label") { v => v.text("Shared with you") }
+                    v.span(class: "chip copper") { v => v.text("$shared_count") }
+                }
+                v.div(class: "shared-shelf-grid") { v =>
+                    for s in shared {
+                        v.link(s.url, class: "shared-shelf-card") { v =>
+                            v.attr("target", "_blank"); v.attr("rel", "noopener")
+                            v.span(class: "badge folder") { v => svg_icon("i-lock", "i sm", mut v) }
+                            v.span(class: "text") { v =>
+                                v.span(class: "title") { v => v.text(s.name) }
+                                v.span(class: "meta") { v => v.text("${s.owner}/${s.slug} · ${s.size}") }
+                            }
+                            svg_icon("i-external", "i xs end-icon", mut v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- Settings --------------------------------------------------------------------------------------------------------
+
+/// `tab` is "profile", "mcp" or "admin".
+pub fn settings_page(c: Ctx, d: Desk, tab: str, title: str, body: (mut web.View<()>) -> ()) -> cf.Response needs { cf.Vars } {
+    let at_admin = tab == "admin"
+    let site = c.root(c.person.handle)
+    let admin = d.shell.admin
+    framed(c, d, PageLook { title: "$title · vPages", class: "dash settings-page" }) { v =>
+        v.div(class: "frame-settings") { v =>
+            v.header(class: "frame-settings-head") { v =>
+                v.div { v =>
+                    v.h1(class: "frame-settings-title") { v => v.text(if at_admin { "Admin" } else { "Settings" }) }
+                    v.p(class: "frame-settings-kicker") { v => v.text(if at_admin { "Search the waitlist, invite people you trust, or revoke access." } else { "Manage your public profile, appearance, and MCP agents." }) }
+                }
+                if tab == "profile" {
+                    v.link(site, class: "btn quiet settings-btn") { v =>
+                        v.attr("target", "_blank"); v.attr("rel", "noopener")
+                        svg_icon("i-external", "i sm", mut v)
+                        v.text(" Open profile")
+                    }
+                }
+            }
+            v.div(class: "frame-settings-layout") { v =>
+                v.nav(class: "frame-settings-rail") { v =>
+                    v.attr("aria-label", "Settings sections")
+                    v.link("/_settings/", class: "frame-settings-rail-link") { v =>
+                        v.attr("aria-current", yes_no(tab == "profile"))
+                        svg_icon("i-user", "i sm", mut v)
+                        v.span { v => v.text("Profile") }
+                    }
+                    v.link("/_settings/mcp/", class: "frame-settings-rail-link") { v =>
+                        v.attr("aria-current", yes_no(tab == "mcp"))
+                        svg_icon("i-code", "i sm", mut v)
+                        v.span { v => v.text("MCP & Agents") }
+                    }
+                    if admin {
+                        v.div(class: "frame-settings-rail-divider") { v => v.attr("aria-hidden", "true") }
+                        v.link("/_admin", class: "frame-settings-rail-link") { v =>
+                            v.attr("aria-current", yes_no(at_admin))
+                            svg_icon("i-shield", "i sm", mut v)
+                            v.span { v => v.text("Admin") }
+                        }
+                    }
+                }
+                v.div(class: "frame-settings-body") { v => body(mut v) }
+            }
+        }
+    }
+}
+
+pub struct PageChoice { pub slug: str, pub name: str, pub chosen: bool }
+
+pub fn profile_settings(c: Ctx) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails { cf.BindingError } {
+    let d = desk_of(c)?
+    let custom_slug: str = ""
+    let custom_name: str = ""
+    let choices: Vec<PageChoice> = []
+    for p in d.shell.projects {
+        if !p.private {
+            if p.is_root { custom_slug = p.slug.clone(); custom_name = p.name() }
+            choices.push(PageChoice { slug: p.slug.clone(), name: p.name(), chosen: p.is_root })
+        }
+    }
+    choices.sort_by { a, b => text_order(a.slug.clone(), b.slug.clone()) }
+    let picture = d.shell.picture(c)
+    let pictured = picture.len() > 0
+    let custom = custom_slug.len() > 0
+    let letter = initials(c.person.handle, 1)
+    let name = d.shell.name(c)
+    let site = c.root(c.person.handle)
+    let display_name = d.shell.display_name.clone()
+    let bio = d.shell.bio.clone()
+    let handle = c.person.handle.clone()
+    settings_page(c, d, "profile", "Profile") { v =>
+        v.section(class: "frame-settings-section") { v =>
+            v.div(class: "frame-settings-section-head") { v =>
+                v.h2 { v => v.text("Public profile") }
+                if custom {
+                    v.p { v =>
+                        v.text("Your address is serving ")
+                        v.link("/projects/$custom_slug/") { v => v.text(custom_name) }
+                        v.text(". Name, bio, and picture show up there only if the page reads ")
+                        v.code { v => v.text("/_profile.json") }
+                        v.text(".")
+                    }
+                } else {
+                    v.p { v => v.text("This is what people see at your public address. Private projects stay off it.") }
+                }
+            }
+            v.el("form", class: "frame-settings-card") { v =>
+                v.attr("method", "post"); v.attr("action", "/_settings/"); v.attr("enctype", "multipart/form-data")
+                v.div(class: "frame-settings-row") { v =>
+                    v.div(class: "frame-settings-row-copy profile-preview-copy") { v =>
+                        if pictured {
+                            v.el("img", class: "avatar") { v => v.attr("src", picture); v.attr("alt", "") }
+                        } else {
+                            v.div(class: "avatar letter") { v => v.attr("aria-hidden", "true"); v.text(letter) }
+                        }
+                        v.div { v =>
+                            v.div(class: "frame-settings-row-label") { v => v.text(name) }
+                            v.p(class: "frame-settings-row-desc") { v => v.code(class: "profile-url-inline") { v => v.text(site) } }
+                        }
+                    }
+                    v.div(class: "frame-settings-row-control") { v =>
+                        v.el("button", class: "btn-sm quiet") { v => v.attr("type", "button"); v.attr("data-copy", site); v.text("Copy") }
+                        v.text(" ")
+                        v.link(site, class: "btn-sm quiet") { v => v.attr("target", "_blank"); v.attr("rel", "noopener"); v.text("Open") }
+                    }
+                }
+                v.div(class: "frame-settings-row") { v =>
+                    v.div(class: "frame-settings-row-copy") { v =>
+                        v.label(class: "frame-settings-row-label") { v => v.attr("for", "id_profile_project"); v.text("Profile page") }
+                        v.p(class: "frame-settings-row-desc") { v =>
+                            v.text("What opens at your address: the default card below, or one of your public projects. A custom page can fetch ")
+                            v.code { v => v.text("/_profile.json") }
+                            v.text(" for your name, bio, picture, and public projects.")
+                        }
+                    }
+                    v.div(class: "frame-settings-row-control") { v =>
+                        v.el("input") { v => v.attr("type", "hidden"); v.attr("name", "profile_project_initial"); v.attr("value", custom_slug) }
+                        v.el("select", class: "settings-control-input", id: "id_profile_project") { v =>
+                            v.attr("name", "profile_project")
+                            v.el("option") { v => v.attr("value", ""); v.text("Default profile card") }
+                            for ch in choices {
+                                v.el("option") { v =>
+                                    v.attr("value", ch.slug)
+                                    if ch.chosen { v.attr("selected", "") }
+                                    v.text("${ch.name} (/${ch.slug}/)")
+                                }
+                            }
+                        }
+                    }
+                }
+                v.div(class: "frame-settings-row") { v =>
+                    v.div(class: "frame-settings-row-copy") { v =>
+                        v.label(class: "frame-settings-row-label") { v => v.attr("for", "id_display_name"); v.text("Name") }
+                        v.p(class: "frame-settings-row-desc") { v =>
+                            if custom { v.text("Sent to your page in "); v.code { v => v.text("/_profile.json") }; v.text(". Leave blank to use your handle.") }
+                            else { v.text("Shown on your public page. Leave blank to show your handle.") }
+                        }
+                    }
+                    v.div(class: "frame-settings-row-control") { v =>
+                        v.el("input", class: "settings-control-input", id: "id_display_name") { v => v.attr("name", "display_name"); v.attr("maxlength", "80"); v.attr("value", display_name) }
+                    }
+                }
+                v.div(class: "frame-settings-row") { v =>
+                    v.div(class: "frame-settings-row-copy") { v =>
+                        v.label(class: "frame-settings-row-label") { v => v.attr("for", "id_bio"); v.text("Bio") }
+                        v.p(class: "frame-settings-row-desc") { v =>
+                            if custom { v.text("Sent to your page in "); v.code { v => v.text("/_profile.json") }; v.text(".") }
+                            else { v.text("Short intro rendered on your public profile.") }
+                        }
+                    }
+                    v.div(class: "frame-settings-row-control") { v =>
+                        v.el("textarea", class: "settings-control-input", id: "id_bio") { v => v.attr("name", "bio"); v.attr("maxlength", "500"); v.attr("rows", "3"); v.text(bio) }
+                    }
+                }
+                v.div(class: "frame-settings-row") { v =>
+                    v.div(class: "frame-settings-row-copy") { v =>
+                        v.label(class: "frame-settings-row-label") { v => v.attr("for", "id_picture"); v.text("Picture") }
+                        v.p(class: "frame-settings-row-desc") { v => v.text("PNG, JPEG, GIF, or WebP. Up to 2 MB.") }
+                        if pictured {
+                            v.label(class: "check settings-check-inline") { v =>
+                                v.el("input") { v => v.attr("type", "checkbox"); v.attr("name", "remove_picture") }
+                                v.text(" Remove picture")
+                            }
+                        }
+                    }
+                    v.div(class: "frame-settings-row-control") { v =>
+                        v.el("input", class: "settings-file-input", id: "id_picture") { v => v.attr("name", "picture"); v.attr("type", "file"); v.attr("accept", "image/png,image/jpeg,image/gif,image/webp") }
+                    }
+                }
+                v.div(class: "frame-settings-card-foot") { v =>
+                    v.el("button", class: "btn settings-btn") { v => v.attr("type", "submit"); v.text("Save profile") }
+                }
+            }
+        }
+        v.section(class: "frame-settings-section") { v =>
+            v.div(class: "frame-settings-section-head") { v =>
+                v.h2 { v => v.text("Appearance & account") }
+                v.p { v => v.text("Local theme preference and sign-in identity.") }
+            }
+            v.div(class: "frame-settings-card") { v =>
+                v.div(class: "frame-settings-row js-only") { v =>
+                    v.div(class: "frame-settings-row-copy") { v =>
+                        v.div(class: "frame-settings-row-label") { v => v.text("Theme") }
+                        v.p(class: "frame-settings-row-desc") { v => v.text("Synced with the quick toggle in your sidebar account menu.") }
+                    }
+                    v.div(class: "frame-settings-row-control") { v => draw_theme_switch(true, mut v) }
+                }
+                v.div(class: "frame-settings-row") { v =>
+                    v.div(class: "frame-settings-row-copy") { v =>
+                        v.div(class: "frame-settings-row-label") { v => v.text("Signed in as") }
+                        v.p(class: "frame-settings-row-desc") { v => v.text("Handle "); v.code { v => v.text(handle) }; v.text(" is permanent.") }
+                    }
+                    v.div(class: "frame-settings-row-control") { v =>
+                        v.span(class: "frame-settings-pill frame-settings-pill-teal") { v => v.text("@$handle") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- People's cards --------------------------------------------------------------------------------------------------
+
+pub struct Work { pub path: str, pub name: str, pub slug: str }
+
+pub fn profile_card(c: Ctx, r: cf.Row, cards: Vec<Card>) -> cf.Response {
+    let handle = r.text("handle")
+    let name: str = if r.text("display_name").len() > 0 { r.text("display_name") } else { handle.clone() }
+    let url = c.root(handle)
+    let about = one_line(r.text("bio"))
+    about = if about.len() > 0 { about[0..about.floor_char_boundary(if about.len() > 200 { 200 } else { about.len() })].clone() } else { "Public pages by $name." }
+    let works: Vec<Work> = []
+    for p in cards { works.push(Work { path: p.path.clone(), name: if p.title.len() > 0 { p.title.clone() } else { p.slug.clone() }, slug: p.slug.clone() }) }
+    let picture = picture_path(r.text("picture_key"))
+    let pictured = picture.len() > 0
+    let head: Vec<web.Head.Tag> = [
+        web.Head.Tag.meta("description", about),
+        web.Head.Tag.meta("og:title", name),
+        web.Head.Tag.meta("og:description", about),
+        web.Head.Tag.meta("og:url", url),
+        web.Head.Tag.meta("og:type", "profile"),
+    ]
+    if pictured {
+        head.push(web.Head.Tag.meta("og:image", "$url${picture[1..]}"))
+        head.push(web.Head.Tag.meta("twitter:card", "summary_large_image"))
+    } else {
+        head.push(web.Head.Tag.meta("twitter:card", "summary"))
+    }
+    let bio = r.text("bio")
+    let host = "$handle.${c.pages}"
+    let letter = initials(handle, 1)
+    card_page(c, "$name · vPages", move head) { v =>
+        draw_hills(mut v)
+        v.el("article", class: "card panel who") { v =>
+            v.div(class: "who-top") { v =>
+                if pictured { v.el("img", class: "avatar lg") { v => v.attr("src", picture); v.attr("alt", "") } }
+                else { v.div(class: "avatar lg letter") { v => v.attr("aria-hidden", "true"); v.text(letter) } }
+                v.div(class: "who-info") { v =>
+                    v.h1 { v => v.text(name) }
+                    v.p(class: "host") { v => v.text(host) }
+                }
+            }
+            if bio.len() > 0 { v.p(class: "bio") { v => v.text(bio) } }
+            v.div(class: "who-actions") { v =>
+                v.el("button", class: "btn quiet") { v => v.attr("type", "button"); v.attr("data-copy", url); v.text("Copy link") }
+            }
+        }
+        v.section(class: "dash-section") { v =>
+            v.h2(class: "label") { v => v.text("Public projects") }
+            if works.len() > 0 {
+                v.ul(class: "card plain works") { v =>
+                    for w in works {
+                        v.li { v =>
+                            v.link(w.path, class: "row-link") { v =>
+                                v.span(class: "badge list") { v => svg_icon("i-globe", "i sm", mut v) }
+                                v.span(class: "text") { v =>
+                                    v.span(class: "title") { v => v.text(w.name) }
+                                    v.span(class: "meta") { v => v.text("/${w.slug}/") }
+                                }
+                                v.span(class: "end") { v => v.text("Open") }
+                            }
+                        }
+                    }
+                }
+            } else {
+                v.p(class: "empty") { v => v.text("Nothing public yet.") }
+            }
+        }
+    }
+}

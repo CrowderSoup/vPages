@@ -1,0 +1,6 @@
+/// cf: what a Cloudflare Worker reaches (D1, R2, Crypto, variables, fetch), as services, for a handler that blood-web runs.
+/// Pure Blood: cf_host has the side that talks to the Worker.
+Package {
+    name: "cf"
+    deps: [Dep { name: "web", source: .Git { url: "https://github.com/CrowderSoup/blood-web.git", rev: "584d1574b8a5e4d0a69521d3856f561f5d91e4f0", path: "pkg/web" } }]
+}
