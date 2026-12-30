@@ -1,0 +1,52 @@
+/// The names in addresses: people's subdomains and projects' slugs. Both are one DNS label.
+namespace vpages
+
+/// Would collide with our own addresses, with mail, or with what people expect a site's own names to be.
+const RESERVED: [str; 43] = ["www", "api", "mail", "ftp", "localhost", "ns", "ns1", "ns2", "dns", "cdn", "static", "assets", "app", "dashboard", "login", "logout", "auth", "oauth", "mcp", "admin", "status", "health", "healthz", "vpages", "root", "null", "test", "staging", "dev", "prod", "smtp", "imap", "pop", "autoconfig", "autodiscover", "webmail", "email", "noreply", "bounce", "waitlist", "accounts", "o", "projects"]
+
+pub fn is_reserved(s: str) -> bool {
+    for r in RESERVED { if r == s { return true } }
+    false
+}
+
+pub fn is_label(s: str) -> bool {
+    if s.len() == 0 || s.len() > 63 || s.starts_with("-") || s.ends_with("-") { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false }
+    }
+    true
+}
+
+pub fn to_label(raw: str) -> str { lower(raw.trim()) }
+
+pub fn check_slug(raw: str) -> str fails { Refused } {
+    let s = to_label(raw)
+    if as_id(s) is .Some(_) || !is_label(s) || is_reserved(s) { fail Refused { why: "Project names are one DNS label: lowercase letters, digits, and hyphens, not a reserved name or a project id." } }
+    s
+}
+
+/// `s` cut to `most` bytes, without dashes at the end.
+priv fn cut(s: str, most: u64) -> str {
+    let out: str = if s.len() > most { s[0..most].clone() } else { s.clone() }
+    while out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// What to call someone new: the name they have at the sign-in server if it is free, else one made of it and their `sub`,
+/// so that two people never share an address. `names` are tried in order.
+pub fn handles_for(username: str, email: str, sub: str) -> Vec<str> needs { artery.Crypto } fails { artery.BindingError } {
+    let raw: str = username.trim()
+    if raw.len() == 0 && email.len() > 0 { raw = email[0..(email.find("@") ?? email.len())].clone() }
+    let label = to_label(raw)
+    let good = is_label(label) && !is_reserved(label)
+    let out: Vec<str> = []
+    if good { out.push(label.clone()) }
+    let digest: str = sha256_hex(std.bytes.of_str(sub))?[0..6].clone()
+    let base = if good { cut(label, 56) } else { "user" }
+    let second = "$base-$digest"
+    out.push(second.clone())
+    let extra: str = sha256_hex(std.bytes.of_str("$sub:$second"))?[0..4].clone()
+    out.push("${cut(base, 51)}-$digest-$extra")
+    out
+}

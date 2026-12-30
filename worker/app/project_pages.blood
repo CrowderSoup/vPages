@@ -1,0 +1,139 @@
+/// The pages about one project: Overview, Access & Sharing, Files, History and Settings, and the one to delete it.
+namespace vpages
+
+@derive(artery.Template)
+@artery.html(r##"<a class="crumb" href="/"><svg class="i sm" aria-hidden="true"><use href="#i-chevron"/></svg>Your pages</a>
+<div class="detail-shell" data-slug="{slug}"><header class="detail-head"><div class="detail-thumb">{thumb}</div>
+<div class="detail-head-copy"><div class="detail-title-row"><h1 class="frame-title" data-project-title>{name}</h1>{#if private}<span class="chip copper"><span class="vis-dot private" aria-hidden="true"></span> Private</span>{:else}<span class="chip"><span class="vis-dot public" aria-hidden="true"></span> Public</span>{/if}{#if is_root}<a class="chip" href="/_settings/" title="Served at your root address. Change it in Settings."><svg class="i xs" aria-hidden="true"><use href="#i-user"/></svg> Profile page</a>{/if}</div>
+<p class="detail-sub"><code data-project-url>{bare}</code> <span aria-hidden="true">·</span> <time class="updated" datetime="{iso}">Updated {date}</time></p></div>
+<div class="frame-actions"><button class="btn quiet" type="button" data-copy="{url}" data-project-url><svg class="i sm" aria-hidden="true"><use href="#i-copy"/></svg> Copy</button> <a class="btn" data-project-url href="{url}" target="_blank" rel="noopener"><svg class="i sm" aria-hidden="true"><use href="#i-external"/></svg> Open live</a></div></header>
+<nav class="detail-tabs" aria-label="Page sections">
+<a class="detail-tab" href="/projects/{slug}/" aria-current="{at_overview}"><svg class="i xs" aria-hidden="true"><use href="#i-globe"/></svg><span>Overview</span></a>
+<a class="detail-tab" href="/projects/{slug}/?tab=access" aria-current="{at_access}"><svg class="i xs" aria-hidden="true"><use href="#i-people"/></svg><span>Access &amp; Sharing</span>{#if shared}<span class="detail-tab-count">{people}</span>{/if}</a>
+<a class="detail-tab" href="/projects/{slug}/?tab=files" aria-current="{at_files}"><svg class="i xs" aria-hidden="true"><use href="#i-file"/></svg><span>Files</span><span class="detail-tab-count">{files}</span></a>
+<a class="detail-tab" href="/projects/{slug}/?tab=history" aria-current="{at_history}"><svg class="i xs" aria-hidden="true"><use href="#i-clock"/></svg><span>History</span><span class="detail-tab-count">{versions}</span></a>
+<a class="detail-tab" href="/projects/{slug}/?tab=settings" aria-current="{at_settings}"><svg class="i xs" aria-hidden="true"><use href="#i-settings"/></svg><span>Settings</span></a></nav>
+{body}</div>"##)
+pub struct ProjectFrame { pub slug: str, pub thumb: Thumb, pub name: str, pub private: bool, pub is_root: bool, pub bare: str, pub iso: str, pub date: str, pub url: str, pub at_overview: str, pub at_access: str, pub shared: bool, pub people: i64, pub at_files: str, pub files: i64, pub at_history: str, pub versions: i64, pub at_settings: str, pub body: artery.SafeHtml }
+
+@derive(artery.Template)
+@artery.html(r##"<section class="detail-metrics" aria-label="Page metrics">
+<div class="detail-metric"><div class="detail-metric-label">30-day views</div><div class="detail-metric-val">{views}{#if seen} {change}{/if}</div></div>
+<div class="detail-metric"><div class="detail-metric-label">30-day visits</div><div class="detail-metric-val">{visits}</div><div class="detail-metric-sub">unique browsers / day</div></div>
+<div class="detail-metric"><div class="detail-metric-label">Published bundle</div><div class="detail-metric-val">{size}</div><div class="detail-metric-sub">{files}</div></div></section>
+<div class="detail-overview-grid"><div class="browser-frame"><div class="browser-chrome"><div class="browser-dots" aria-hidden="true"><span></span><span></span><span></span></div><code class="browser-url">{bare}</code><form method="post" action="/projects/{slug}/preview/refresh/" class="inline-form"><button class="btn-sm quiet" type="submit" title="Queue a fresh screenshot"><svg class="i xs" aria-hidden="true"><use href="#i-refresh"/></svg> {refresh}</button></form></div><div class="browser-stage">{thumb}</div>{#if noted}<div class="browser-foot">{note}</div>{/if}</div>
+<div class="detail-side"><section class="card panel"><div class="panel-head"><h2>30-day trend</h2><a class="btn-sm quiet" href="/projects/{slug}/stats/">Full stats</a></div>
+{#if seen}<div class="detail-spark">{spark}</div>{:else}<p class="muted">No visits in the last 30 days. Views show up here as soon as someone opens it.</p>{/if}
+<div class="detail-access-note">{#if private}<strong>Private:</strong> {who}{/if}{#if is_root}<strong>Profile page:</strong> Opens at your root address. <code>/{slug}/</code> redirects there. <a href="/_settings/">Change</a>{/if}{#if listed}<strong>Public:</strong> Listed on your public profile and open to anyone with the link.{/if} <a href="/projects/{slug}/?tab=access">Manage access</a></div>
+<div class="linkrow"><code data-project-url>{url}</code><button class="btn-sm quiet" type="button" data-copy="{url}" data-project-url>Copy</button></div></section></div></div>"##)
+pub struct Overview { pub views: str, pub seen: bool, pub change: Change, pub visits: str, pub size: str, pub files: str, pub bare: str, pub refresh: str, pub noted: bool, pub note: str, pub thumb: Thumb, pub slug: str, pub spark: Spark, pub private: bool, pub who: str, pub is_root: bool, pub listed: bool, pub url: str }
+
+@derive(artery.Template)
+@artery.html(r##"<li><span class="chip plain">{email}</span><form method="post" action="/projects/{slug}/unshare/"><input type="hidden" name="email" value="{email}"><button class="btn-inline danger" type="submit" aria-label="Remove {email}">Remove</button></form></li>"##)
+pub struct Invited { pub slug: str, pub email: str }
+
+@derive(artery.Template)
+@artery.html(r##"<div class="detail-narrow stack"><section class="card panel"><h2>Visibility</h2><p class="muted">Control who can open this page. Switching to public keeps your saved allowlist intact if you make it private again.</p>
+{#if is_root}<div class="notice"><svg class="i sm" aria-hidden="true"><use href="#i-user"/></svg><p><b>This is your profile page.</b> Making it private switches your address back to the default profile card. Making it public again won't bring it back; pick it again in <a href="/_settings/">Settings</a>.</p></div>{/if}
+<form method="post" action="/projects/{slug}/visibility/" class="vis-form">{#if private}<input type="hidden" name="visibility" value="public"><button class="switch private" type="submit" aria-pressed="false" aria-label="Make public"><span class="knob" aria-hidden="true"></span> Private</button><span class="hint">Click to switch to Public.</span>{:else}<input type="hidden" name="visibility" value="private"><button class="switch public" type="submit" aria-pressed="true" aria-label="Make private"><span class="knob" aria-hidden="true"></span> Public</button><span class="hint">Click to switch to Private.</span>{/if}</form></section>
+{#if private}<section class="card panel"><h2>Shared with</h2>{#if some}<ul class="chips">{#each people as p}{p}{/each}</ul>{:else}<p class="muted share-only-you">Only you (and your MCP agents) can open this page.</p>{/if}
+<form class="inline" method="post" action="/projects/{slug}/share/"><label>Email <input name="email" type="email" placeholder="person@example.com" required></label><button class="btn-sm" type="submit">Share</button></form></section>
+<section class="card panel"><h2>Temporary view link</h2><p class="muted">Mint a 2-minute signed link to open this private page in another browser without signing in.</p>
+{#if linked}<div class="linkrow"><code>{link}</code><button class="btn-sm quiet" type="button" data-copy="{link}">Copy</button><a class="btn-sm quiet" href="{link}" target="_blank" rel="noopener">Open</a></div>{/if}
+<form method="post" action="/projects/{slug}/view-link/"><button class="btn-sm quiet" type="submit"><svg class="i xs" aria-hidden="true"><use href="#i-link"/></svg> Create temporary link</button></form></section>{/if}</div>"##)
+pub struct Access { pub slug: str, pub is_root: bool, pub private: bool, pub some: bool, pub people: Vec<Invited>, pub linked: bool, pub link: str }
+
+@derive(artery.Template)
+@artery.html(r##"<li><span class="file-path"><svg class="i xs" aria-hidden="true"><use href="#i-file"/></svg><code>{path}</code></span><span class="file-meta"><span>{kind}</span> <span aria-hidden="true">·</span> <span>{size}</span> <span aria-hidden="true">·</span> <code class="file-sha">{sha}</code></span></li>"##)
+pub struct FileLine { pub path: str, pub kind: str, pub size: str, pub sha: str }
+
+@derive(artery.Template)
+@artery.html(r##"<section class="card panel detail-wide"><div class="panel-head"><h2>Published files</h2><span class="chip plain">{about}</span></div><ul class="file-manifest">{#each files as f}{f}{/each}</ul></section>"##)
+pub struct FileList { pub about: str, pub files: Vec<FileLine> }
+
+@derive(artery.Template)
+@artery.html(r##"<div class="detail-narrow stack"><section class="card panel"><h2>Title &amp; Address</h2><p class="muted">Changing the slug keeps this project and redirects the old address automatically.</p>
+<form class="names settings-names" method="post" action="/projects/{slug}/details/">
+<label class="field"><span>Title</span><input class="title" name="title" maxlength="80" autocomplete="off" aria-label="Title" placeholder="{slug}" value="{title}"></label>
+<label class="field"><span>Slug</span><input class="slug" name="slug" maxlength="63" required autocapitalize="none" spellcheck="false" autocomplete="off" aria-label="Slug" title="The address. Changing it keeps this project, and the old address redirects." value="{slug}"></label>
+{#if moved}<p class="hint" data-former>Old addresses: {former}.</p>{:else}<p class="hint" data-former hidden></p>{/if}
+<div class="actions"><button class="btn-sm" type="submit">Save changes</button><p class="save-note" role="status"></p></div></form></section>
+<section class="frame-settings-card-danger"><div class="frame-settings-row"><div class="frame-settings-row-copy"><div class="frame-settings-row-label danger-label">Delete this page</div><p class="frame-settings-row-desc">Permanently removes <code>/{slug}</code>, its {files}, and all stats.</p></div><div class="frame-settings-row-control"><a class="btn-sm danger" href="/projects/{slug}/delete/" aria-label="Delete {slug}"><svg class="i xs" aria-hidden="true"><use href="#i-trash"/></svg> Delete {slug}</a></div></div></section></div>"##)
+pub struct ProjectSettings { pub slug: str, pub title: str, pub moved: bool, pub former: str, pub files: str }
+
+@derive(artery.Template)
+@artery.html(r##"<section class="card panel narrow"><h1>Delete {name}?</h1><p class="muted">This removes the files and the URL. Publishing it again creates a new project.</p><form method="post" action="/projects/{slug}/delete/" class="actions"><input type="hidden" name="confirm_token" value="{token}"><button class="btn solid-danger" type="submit">Delete {name}</button><a class="btn quiet" href="/">Cancel</a></form></section>"##)
+pub struct DeletePage { pub name: str, pub slug: str, pub token: str }
+
+priv fn files_words(n: i64) -> str { "$n ${plural(n, "file", "files")}" }
+
+/// Everything under /projects/<slug>/ that is looked at. A former slug leads to the one it has now.
+pub fn project_get(c: Ctx) -> artery.Response needs { Db, artery.RequestData, artery.Crypto, artery.Vars } fails { Refused, artery.BindingError } {
+    let parts = parts_of(artery.url_decode(c.req.path(), false))
+    if parts.len() < 2 { return missing_page(c) }
+    if !c.req.path().ends_with("/") { return go("${encoded_path(c.req.path())}/") }
+    let d = desk_of(c)?
+    let one: Option<ProjectRow> = .None
+    for p in d.shell.projects { if p.slug == parts[1] { one = .Some(p.clone()) } }
+    let .Some(p) = one else {
+        let .Some(moved) = find_project(c.person, parts[1])? else { return missing_page(c) }
+        let query = c.req.query_string()
+        let rest: str = std.text.join(parts.slice(2, parts.len()), "/")
+        return go("/projects/${moved.slug}/${encoded_path(rest)}${if rest.len() > 0 { "/" } else { "" }}${if query.len() > 0 { "?$query" } else { "" }}")
+    }
+    let rest: str = std.text.join(parts.slice(2, parts.len()), "/")
+    match rest {
+        "" => return project_page(c, d, p)?,
+        "stats" => return project_stats(c, d, p)?,
+        "stats/pages" => return whole_list(c, d, .Some(p), false)?,
+        "stats/referrers" => return whole_list(c, d, .Some(p), true)?,
+        "preview" => return preview_picture(c, p)?,
+        "delete" => {
+            let body = artery.render(DeletePage { name: p.name(), slug: p.slug.clone(), token: delete_token(c, p.id)? })
+            return framed(c, d, PageLook { title: "Delete ${p.slug} · vPages" }, move body)
+        }
+        _ => {}
+    }
+    if parts.len() >= 4 && parts.len() <= 5 && parts[2] == "history" { return history_get(c, d, p, std.num.parse_i64(parts[3]) ?? 0, if parts.len() == 5 { parts[4].clone() } else { "" })? }
+    missing_page(c)
+}
+
+priv fn project_page(c: Ctx, d: Desk, p: ProjectRow) -> artery.Response needs { Db, artery.RequestData, artery.Vars } fails { artery.BindingError } {
+    let tab: str = c.req.query("tab") ?? ""
+    if !["access", "files", "history", "settings"].to_vec().contains(tab) { tab = "overview" }
+    let emails: Vec<str> = []
+    for r in Db.query("SELECT email FROM grants WHERE project = ? ORDER BY email", [text(p.id)])? { emails.push(r.text("email")) }
+    let more = Db.query("SELECT v.files, (SELECT COUNT(*) FROM versions w WHERE w.project = p.id AND w.number > 0 AND w.dropped_at = 0) AS versions, (SELECT group_concat(slug, ', ') FROM (SELECT slug FROM aliases WHERE project = p.id ORDER BY slug)) AS former FROM projects p JOIN versions v ON v.id = p.current WHERE p.id = ?", [text(p.id)])?
+    // It was just deleted.
+    if more.len() != 1 { return missing_page(c) }
+    let files = more[0].int("files")
+    let people = emails.len().to_i64()
+    let body = no_html()
+    if tab == "overview" {
+        let s = span_of(c, 30)
+        let n = count_views(c, p.id, s)?
+        let state = preview_state(c, p.id)?
+        let waits = state.0 && state.1
+        let note: str = if waits { "This page is published often, so it gets a new screenshot every few hours. Refresh takes one now." } else if state.0 { "Preview capture queued. It shows up here once recent edits settle." } else if p.preview_key.len() == 0 { "No screenshot captured yet. Refresh takes one." } else { "" }
+        body = artery.render(Overview { views: grouped(n.views), seen: n.views > 0, change: change_words(n.views, n.views_before), visits: grouped(n.visits), size: file_size(p.bytes), files: files_words(files), bare: bare(p.url), refresh: if state.0 && !waits { "Queued" } else { "Refresh" }, noted: note.len() > 0, note, thumb: thumb_of(p), slug: p.slug.clone(), spark: spark(n.days), private: p.private, who: if people > 0 { "Shared with $people ${plural(people, "person", "people")}." } else { "Only you (and your MCP agents)." }, is_root: p.is_root, listed: !p.private && !p.is_root, url: p.url.clone() })
+    } else if tab == "access" {
+        let list: Vec<Invited> = []
+        for e in emails { list.push(Invited { slug: p.slug.clone(), email: e.clone() }) }
+        body = artery.render(Access { slug: p.slug.clone(), is_root: p.is_root, private: p.private, some: people > 0, people: list, linked: d.said.link.len() > 0, link: d.said.link.clone() })
+    } else if tab == "files" {
+        let list: Vec<FileLine> = []
+        for r in Db.query("SELECT f.path, f.type, f.size, f.sha256 FROM projects p JOIN version_files f ON f.version = p.current WHERE p.id = ? ORDER BY f.path", [text(p.id)])? { list.push(FileLine { path: r.text("path"), kind: r.text("type"), size: file_size(r.int("size")), sha: r.text("sha256")[0..8].clone() }) }
+        body = artery.render(FileList { about: "${files_words(files)} · ${file_size(p.bytes)}", files: list })
+    } else if tab == "history" { body = history_tab(c, p)? } else {
+        let former = more[0].text("former")
+        body = artery.render(ProjectSettings { slug: p.slug.clone(), title: p.title.clone(), moved: former.len() > 0, former, files: files_words(files) })
+    }
+    let whole = artery.render(ProjectFrame { slug: p.slug.clone(), thumb: thumb_of(p), name: p.name(), private: p.private, is_root: p.is_root, bare: bare(p.url), iso: iso(p.updated_at), date: long_date(p.updated_at), url: p.url.clone(), at_overview: yes_no(tab == "overview"), at_access: yes_no(tab == "access"), shared: p.private && people > 0, people, at_files: yes_no(tab == "files"), files, at_history: yes_no(tab == "history"), versions: more[0].int("versions"), at_settings: yes_no(tab == "settings"), body })
+    framed(c, d, PageLook { title: "${p.name()} · vPages", class: "dash detail-page", history: tab == "history" }, move whole)
+}
+
+priv fn preview_picture(c: Ctx, p: ProjectRow) -> artery.Response needs { Db, artery.RequestData } fails { artery.BindingError } {
+    if p.preview_key.len() == 0 { return missing_page(c) }
+    let kind = Db.query("SELECT preview_type FROM projects WHERE id = ?", [text(p.id)])?
+    picture_file(c, p.preview_key, if kind.len() == 1 { kind[0].text("preview_type") } else { "" })
+}

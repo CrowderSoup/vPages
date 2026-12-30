@@ -1,0 +1,38 @@
+diff -ruN a/artery/crypto.blood b/artery/crypto.blood
+--- a/artery/crypto.blood	2026-12-23 22:08:23.906408213 -0700
++++ b/artery/crypto.blood	2026-12-23 22:08:23.937287909 -0700
+@@ -37,6 +37,17 @@
+     r.len() == 1 && r[0] == 1
+ }
+ 
++/// HMAC-SHA-256 of `data`. The key has to be 32 bytes or longer.
++pub fn artery.hmac_of(key: [u8], data: [u8]) -> Vec<u8> needs { artery.Crypto } fails { artery.BindingError } {
++    artery.Crypto.run("hmac", [key.to_vec(), data.to_vec()])?
++}
++
++/// Whether `mac` is `key`'s HMAC-SHA-256 of `data`, compared in constant time by the platform.
++pub fn artery.hmac_ok(key: [u8], mac: [u8], data: [u8]) -> bool needs { artery.Crypto } fails { artery.BindingError } {
++    let r: Vec<u8> = artery.Crypto.run("hmac_ok", [key.to_vec(), mac.to_vec(), data.to_vec()])?
++    r.len() == 1 && r[0] == 1
++}
++
+ /// AES-256-GCM: a fresh 12-byte nonce, then the ciphertext and tag. `about` is authenticated only.
+ pub fn artery.seal(key: [u8], about: [u8], data: [u8]) -> Vec<u8> needs { artery.Crypto } fails { artery.BindingError } {
+     artery.Crypto.run("seal", [key.to_vec(), about.to_vec(), data.to_vec()])?
+diff -ruN a/js/shim.mjs b/js/shim.mjs
+--- a/js/shim.mjs	2026-12-23 22:08:23.909331341 -0700
++++ b/js/shim.mjs	2026-12-23 22:08:23.937378450 -0700
+@@ -227,7 +227,13 @@
+   if (raw.length !== 32) throw new Error("the key must be 32 bytes");
+   return crypto.subtle.importKey("raw", raw, "AES-GCM", false, [usage]);
+ }
++async function hmacKey(raw, usage) {
++  if (raw.length < 32) throw new Error("the key must be 32 bytes or longer");
++  return crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, [usage]);
++}
+ const CRYPTO = {
++  async hmac(key, data) { return crypto.subtle.sign("HMAC", await hmacKey(key, "sign"), data); },
++  async hmac_ok(key, mac, data) { return new Uint8Array([(await crypto.subtle.verify("HMAC", await hmacKey(key, "verify"), mac, data)) ? 1 : 0]); },
+   async random(n) {
+     const len = Number(dec.decode(n));
+     if (!Number.isInteger(len) || len < 1 || len > 1024) throw new Error("random: 1 to 1024 bytes");

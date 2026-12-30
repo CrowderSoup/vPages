@@ -1,0 +1,80 @@
+/// Numbers, sizes and dates the way pages show them.
+namespace vpages
+
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// `n` over `d`, rounded to the nearest whole number, and halves to the even one. `d` is over 0.
+pub fn rounded(n: i64, d: i64) -> i64 {
+    if n < 0 { return 0 - rounded(0 - n, d) }
+    let q = n / d
+    let twice = n % d * 2
+    if twice > d || (twice == d && q % 2 == 1) { q + 1 } else { q }
+}
+
+/// `n` over `d` with that many digits after the point. Neither is below 0.
+pub fn fixed(n: i64, d: i64, places: u64) -> str {
+    let scale: i64 = 1
+    for _ in 0..places { scale *= 10 }
+    let all = rounded(n * scale, d)
+    if places == 0 { return "$all" }
+    let tail: str = "${all % scale}"
+    while tail.len() < places { tail = "0$tail" }
+    "${all / scale}.$tail"
+}
+
+/// 1,234
+pub fn grouped(n: i64) -> str {
+    let digits: str = "$n"
+    let out: str = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 && digits.byte(i - 1) != '-' { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+pub fn plural(n: i64, one: str, many: str) -> str { if n == 1 { one.clone() } else { many.clone() } }
+
+/// 512 B, 1.4 KB, 12 MB
+pub fn file_size(n: i64) -> str {
+    if n < 1024 { return "$n B" }
+    let unit: i64 = if n < 1048576 { 1024 } else { 1048576 }
+    let s = fixed(n, unit, 1)
+    if s.ends_with(".0") { s = s[0..s.len() - 2].clone() }
+    "$s ${if unit == 1024 { "KB" } else { "MB" }}"
+}
+
+priv fn day_parts(at: i64) -> (str, str, str) {
+    let d = day_of(at)
+    let month = std.num.parse_u64(d[5..7].clone()) ?? 1
+    (MONTHS[month - 1].clone(), "${std.num.parse_u64(d[8..10].clone()) ?? 1}", d[0..4].clone())
+}
+
+/// Dec 23
+pub fn short_day(at: i64) -> str { let p = day_parts(at); "${p.0} ${p.1}" }
+
+/// Wed, Dec 23
+pub fn week_day(at: i64) -> str { "${std.time.weekday_short(std.time.weekday(std.time.civil_from_days(at / 86400)))}, ${short_day(at)}" }
+
+/// Dec 23, 2026, 4:05 PM UTC. Scripts turn it into the reader's own time.
+pub fn long_date(at: i64) -> str {
+    let p = day_parts(at)
+    let hour = at % 86400 / 3600
+    let minute = at % 3600 / 60
+    "${p.0} ${p.1}, ${p.2}, ${if hour % 12 == 0 { 12 } else { hour % 12 }}:${if minute < 10 { "0" } else { "" }}$minute ${if hour < 12 { "AM" } else { "PM" }} UTC"
+}
+
+/// The first letters of a name, large. ASCII and Latin-1; others stay as they are.
+pub fn initials(s: str, most: u64) -> str {
+    let out: str = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n == most { break }
+        n += 1
+        out.push_scalar(if (c >= 'a' && c <= 'z') || (c >= 0xe0 && c <= 0xfe && c != 0xf7) { c - 32 } else { c })
+    }
+    out
+}
+
+/// An address without its https://
+pub fn bare(url: str) -> str { let at: u64 = url.find("://") ?? 0; if at == 0 { url.clone() } else { url[at + 3..].clone() } }

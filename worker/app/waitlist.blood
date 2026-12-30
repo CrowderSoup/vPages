@@ -1,0 +1,224 @@
+/// The waitlist: asking for a username, holding it once the email is confirmed, and the admins' list. Where someone stands
+/// isn't stored. It comes from the row's times and from the accounts with the same email:
+///
+///     pending, expired   asked, and the link in the email is still open or not
+///     confirmed          the username is held for them
+///     invited            an admin said so, and they haven't signed in
+///     signed-in, locked  the account they came with, open or not
+///     member             an account that was there without an invitation
+///     ambiguous          more than one account has this email, and we don't guess
+namespace vpages
+
+const IP_TRIES: i64 = 8
+const EMAIL_TRIES: i64 = 3
+const CONFIRM_SECONDS: i64 = 172800
+
+priv fn provider_of(email: str) -> str {
+    match email[(email.find("@") ?? 0) + 1..].clone() {
+        "gmail.com" | "googlemail.com" => "google",
+        "outlook.com" | "hotmail.com" | "live.com" | "msn.com" => "microsoft",
+        "icloud.com" | "me.com" | "mac.com" => "apple",
+        _ => "other",
+    }
+}
+
+/// Takes a try from an address or an email, if it has one left. The address is kept for a day, and not as it is.
+priv fn may_try(c: Ctx, email: str) -> bool needs { Db, artery.RequestData, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let ip = hidden("waitlist-ip", c.req.header("cf-connecting-ip") ?? "")?
+    Db.query("INSERT INTO waitlist_attempts (ip, email, at) SELECT ?1, ?2, ?3 WHERE (SELECT COUNT(*) FROM waitlist_attempts WHERE ip = ?1 AND at > ?3 - 3600) < $IP_TRIES AND (?2 = '' OR (SELECT COUNT(*) FROM waitlist_attempts WHERE email = ?2 AND at > ?3 - 86400) < $EMAIL_TRIES) RETURNING id", [text(ip), text(email), int(c.now)])?.len() == 1
+}
+
+/// Asks for a username. True when a letter is on its way, false when they are on the list already.
+pub fn join_waitlist(c: Ctx, username: str, raw_email: str) -> bool needs { Db, artery.RequestData, artery.Crypto, artery.Vars } fails { Refused, artery.BindingError } {
+    let email = lower(raw_email.trim())
+    if !is_email(email) { fail Refused { why: "Enter an email address." } }
+    if !may_try(c, email)? { fail Refused { why: "Too many attempts from here. Try again later." } }
+    let name = to_label(username)
+    if !is_label(name) || is_reserved(name) { fail Refused { why: "Usernames are one label: lowercase letters, digits, and hyphens, and not a reserved name like www, api, or mail." } }
+    let held = Db.query("SELECT EXISTS (SELECT 1 FROM people WHERE handle = ?1) AS used, EXISTS (SELECT 1 FROM waitlist WHERE username = ?1 AND confirmed_at > 0 AND email != ?2) AS held", [text(name), text(email)])?[0].clone()
+    if held.int("used") == 1 { fail Refused { why: "$name is already in use." } }
+    if held.int("held") == 1 { fail Refused { why: "$name is already held." } }
+    let key = new_secret()?
+    let made = Db.query("INSERT INTO waitlist (email, username, provider, hash, made_at, confirm_by) VALUES (?1, ?2, ?3, ?4, ?5, ?5 + $CONFIRM_SECONDS) ON CONFLICT (email) DO UPDATE SET username = excluded.username, provider = excluded.provider, hash = excluded.hash, confirm_by = excluded.confirm_by WHERE waitlist.confirmed_at = 0 RETURNING id", [text(email), text(name), text(provider_of(email)), text(hash(key)?), int(c.now)])?
+    if made.len() != 1 { return false }
+    post_letter(c, Letter { to: email, subject: "Confirm your vPages waitlist spot", body: "Someone asked for the vPages username $name with this email address.\n\nConfirm it: ${c.origin}/waitlist/confirm/$key/\n\nThe link expires in two days. Confirming holds this username for you. It does not create an account or a site.\n" })?
+    true
+}
+
+/// What the link in the letter does. The row that is confirmed, now or before.
+pub fn confirm_waitlist(c: Ctx, key: str) -> artery.Row needs { Db, artery.Crypto } fails { Refused, artery.BindingError } {
+    let h = hash(key)?
+    let done = Db.query("UPDATE OR IGNORE waitlist SET confirmed_at = ?2 WHERE hash = ?1 AND confirmed_at = 0 AND confirm_by >= ?2 RETURNING email, username, confirmed_at", [text(h), int(c.now)])?
+    if done.len() == 1 { return done[0].clone() }
+    let rows = Db.query("SELECT email, username, confirmed_at, confirm_by FROM waitlist WHERE hash = ?", [text(h)])?
+    if rows.len() != 1 { fail Refused { why: "This confirmation link doesn't work. Join the list again." } }
+    if rows[0].int("confirmed_at") > 0 { return rows[0].clone() }
+    if rows[0].int("confirm_by") < c.now { fail Refused { why: "That link has expired. Join the list again." } }
+    fail Refused { why: "${rows[0].text("username")} is already held. Join the list again with a different username." }
+}
+
+// --- The pages everyone sees -----------------------------------------------------------------------------------------
+
+@derive(artery.Template)
+@artery.html(r##"<h1>{title}</h1>{#if fine}<p class="muted">{words}</p>{/if}{#if bad}<p class="error">{words}</p>{/if}<a class="btn quiet wide" href="/">Back to vPages</a>"##)
+pub struct WaitlistDone { pub title: str, pub fine: bool, pub bad: bool, pub words: str }
+
+priv fn waitlist_page(c: Ctx, status: u16, title: str, words: str) -> artery.Response needs { artery.RequestData } {
+    let res = solo_page(c, status, "Waitlist · vPages", artery.render(WaitlistDone { title: title.clone(), fine: status == 200 && words.len() > 0, bad: status != 200, words: words.clone() }), no_html())
+    // The address of a confirmation is a key.
+    res.headers.set("referrer-policy", "no-referrer")
+    res
+}
+
+pub fn waitlist_post(c: Ctx, f: Form) -> artery.Response needs { Db, artery.RequestData, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let sent = waitlist_page(c, 200, "Check your email.", "Open the confirmation link and that username is held for you. The link expires in two days.")
+    // A field nobody can see. Whatever fills it in isn't a person, and doesn't get to know.
+    if f.get("company").len() > 0 { let _ = may_try(c, "")?; return sent }
+    let joined = join_waitlist(c, f.get("username"), f.get("email")) catch {
+        Refused { why } => return landing(c, why, f.get("username"), f.get("email")),
+        artery.BindingError { binding, reason } => fail artery.BindingError { binding: binding.clone(), reason: reason.clone() },
+    }
+    if !joined { return waitlist_page(c, 200, "You're already on the list.", "") }
+    with_mail(mut sent)
+    sent
+}
+
+pub fn waitlist_get(c: Ctx, key: str) -> artery.Response needs { Db, artery.RequestData, artery.Crypto } fails { artery.BindingError } {
+    // Some mail programs look at links before anyone does, but not all the way.
+    if c.req.method != "GET" { return missing_page(c) }
+    let row = confirm_waitlist(c, key) catch {
+        Refused { why } => return waitlist_page(c, 400, "That link didn't work.", why),
+        artery.BindingError { binding, reason } => fail artery.BindingError { binding: binding.clone(), reason: reason.clone() },
+    }
+    waitlist_page(c, 200, "You're on the list.", "${row.text("username")} is held for ${row.text("email")}. It does not create a site yet.")
+}
+
+// --- The admins' list ------------------------------------------------------------------------------------------------
+
+pub fn is_admin(c: Ctx) -> bool needs { Db } fails { artery.BindingError } { c.signed_in() && Db.query("SELECT 1 AS yes FROM people WHERE id = ? AND admin = 1 AND off = 0", [int(c.person.id)])?.len() == 1 }
+
+/// `accounts` is how many have this email, and the rest is about the first of them.
+const LISTED: str = "SELECT w.id, w.email, w.username, w.provider, w.confirmed_at, w.confirm_by, w.invited_at, COUNT(p.id) AS accounts, MIN(p.id) AS account, COALESCE(MAX(p.off), 0) AS off, COALESCE(MAX(p.admin), 0) AS admin, COALESCE(MIN(p.handle), '') AS handle, EXISTS (SELECT 1 FROM people o WHERE o.handle = w.username AND lower(o.email) != w.email) AS taken FROM waitlist w LEFT JOIN people p ON p.email != '' AND lower(p.email) = w.email"
+
+pub fn stage_of(r: artery.Row, now: i64) -> str {
+    if r.int("confirmed_at") == 0 { return if r.int("confirm_by") >= now { "pending" } else { "expired" } }
+    if r.int("accounts") > 1 { return "ambiguous" }
+    let invited = r.int("invited_at") > 0
+    if r.int("accounts") == 1 { return if r.int("off") == 1 { "locked" } else if invited { "signed-in" } else { "member" } }
+    if invited { "invited" } else { "confirmed" }
+}
+
+@derive(artery.Template)
+@artery.html(r##"{#if current}<a class="chip pick on" href="{url}" aria-current="page">{label}</a>{:else}<a class="chip pick" href="{url}">{label}</a>{/if}"##)
+pub struct Pick { pub url: str, pub label: str, pub current: bool }
+
+@derive(artery.Template)
+@artery.html(r##"<tr><td><code>{username}</code></td><td>{email}</td><td><span class="chip plain">{provider}</span></td><td>{status}{#if collision} <span class="error">collision</span>{/if}</td><td class="row-actions">{#if acts}<form method="post" action="/_admin/waitlist/{id}/{act}/"><input type="hidden" name="q" value="{q}"><input type="hidden" name="status" value="{filter}">{#if revoke}<button class="btn-sm danger" type="submit">Revoke</button>{:else}<button class="btn-sm" type="submit">{label}</button>{/if}</form>{/if}</td></tr>"##)
+pub struct WaitRow { pub username: str, pub email: str, pub provider: str, pub status: str, pub collision: bool, pub acts: bool, pub id: i64, pub act: str, pub q: str, pub filter: str, pub revoke: bool, pub label: str }
+
+@derive(artery.Template)
+@artery.html(r##"<section class="frame-settings-section"><div class="frame-settings-section-head"><h2>Waitlist</h2><p>Signed in means that email already has an account. A collision means the username belongs to someone else, or two accounts share that email.</p><p>Inviting someone here only marks them. The invitation itself is made {#if linked}<a href="{invite_url}" target="_blank" rel="noopener">at the sign-in server</a>{:else}at the sign-in server{/if}.</p></div>
+<div class="frame-settings-card"><div class="frame-settings-row-stack"><form class="queue" method="get" action="/_admin"><label class="field"><span>Username or email</span><input type="text" name="q" value="{q}" maxlength="80" autocomplete="off" placeholder="Search waitlist…"></label>{#if filtered}<input type="hidden" name="status" value="{status}">{/if}<button class="btn settings-btn" type="submit">Search</button></form>
+<nav class="filters" aria-label="Waitlist status">{#each picks as p}{p}{/each}</nav></div>
+{#if nobody}<div class="frame-settings-row"><div class="frame-settings-row-copy"><p class="frame-settings-row-desc">{none}</p></div></div>{/if}
+{#if any}<div class="frame-settings-row-stack"><div class="tablewrap"><table><thead><tr><th>Username</th><th>Email</th><th>Sign-in</th><th>Status</th><th></th></tr></thead><tbody>{#each rows as r}{r}{/each}</tbody></table></div></div>{/if}</div></section>
+{#if any_pending}<section class="frame-settings-section"><div class="frame-settings-section-head"><h2>Waiting on confirmation</h2></div><div class="frame-settings-card"><div class="frame-settings-row-stack"><ul class="chips pending-list">{#each pending as p}<li><span class="chip plain">{p}</span></li>{/each}</ul></div></div></section>{/if}"##)
+pub struct AdminPage { pub linked: bool, pub invite_url: str, pub q: str, pub filtered: bool, pub status: str, pub picks: Vec<Pick>, pub nobody: bool, pub none: str, pub any: bool, pub rows: Vec<WaitRow>, pub any_pending: bool, pub pending: Vec<str> }
+
+const PICKS: [str; 6] = ["", "confirmed", "waiting", "invited", "signed-in", "collision"]
+
+/// The list with what was searched for.
+priv fn admin_url(q: str, status: str) -> str {
+    let out: Vec<str> = []
+    if status.len() > 0 && PICKS.to_vec().contains(status) { out.push("status=$status") }
+    if q.len() > 0 { out.push("q=${artery.url_encode(q)}") }
+    if out.len() == 0 { "/_admin" } else { "/_admin?${std.text.join(out, "&")}" }
+}
+
+priv fn short_query(raw: str) -> str { let q: str = one_line(raw); q[0..q.floor_char_boundary(if q.len() > 80 { 80 } else { q.len() })].clone() }
+
+pub fn admin_page(c: Ctx) -> artery.Response needs { Db, artery.RequestData, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    if !is_admin(c)? { return missing_page(c) }
+    let q = short_query(c.req.query("q") ?? "")
+    let status: str = c.req.query("status") ?? ""
+    if !PICKS.to_vec().contains(status) { status = "" }
+    let rows: Vec<WaitRow> = []
+    let pending: Vec<str> = []
+    for r in Db.query("$LISTED WHERE ?1 = '' OR instr(w.username, ?1) > 0 OR instr(w.email, ?1) > 0 GROUP BY w.id ORDER BY w.confirmed_at DESC, w.made_at DESC", [text(lower(q))])? {
+        let stage = stage_of(r, c.now)
+        if stage == "expired" { continue }
+        if stage == "pending" { if status == "" || status == "waiting" { pending.push("${r.text("username")} · ${r.text("email")} · ${r.text("provider")}") }; continue }
+        let collision = r.int("accounts") > 1 || r.int("taken") == 1
+        let signed_in = stage == "signed-in" || stage == "member"
+        if status == "waiting" || (status == "invited" && stage != "invited") || (status == "signed-in" && !signed_in) || (status == "collision" && !collision) { continue }
+        let revoke = stage == "invited" || (stage == "signed-in" && r.int("admin") == 0)
+        let invite = stage == "confirmed" || stage == "locked"
+        let words: str = match stage { "ambiguous" => "two accounts", "signed-in" | "member" => "signed in as ${r.text("handle")}", "confirmed" => "", _ => stage.clone() }
+        rows.push(WaitRow { username: r.text("username"), email: r.text("email"), provider: r.text("provider"), status: words, collision, acts: revoke || invite, id: r.int("id"), act: if revoke { "revoke" } else { "invite" }, q: q.clone(), filter: status.clone(), revoke, label: if stage == "locked" { "Invite again" } else { "Invite" } })
+    }
+    let picks: Vec<Pick> = []
+    let labels: [str; 6] = ["All", "Confirmed", "Waiting on confirmation", "Invited", "Signed in", "Collision"]
+    for i in 0..6 { picks.push(Pick { url: admin_url(q, PICKS[i]), label: labels[i].clone(), current: PICKS[i] == status }) }
+    let invite_url = artery.Vars.get("INVITE_URL") ?? ""
+    let body = artery.render(AdminPage { linked: invite_url.len() > 0, invite_url, q: q.clone(), filtered: status.len() > 0, status: status.clone(), picks, nobody: rows.len() + pending.len() == 0, none: if q.len() > 0 || status.len() > 0 { "No one matches." } else { "No one is waiting." }, any: rows.len() > 0, rows, any_pending: pending.len() > 0, pending })
+    settings_page(c, desk_of(c)?, "admin", "Admin", move body)
+}
+
+priv fn listed(c: Ctx, id: i64) -> artery.Row needs { Db } fails { Refused, artery.BindingError } {
+    let _ = c
+    let rows = Db.query("$LISTED WHERE w.id = ? GROUP BY w.id", [int(id)])?
+    if rows.len() != 1 { fail Refused { why: "That waitlist row is gone." } }
+    rows[0].clone()
+}
+
+/// Marks someone as invited, or opens the account that was locked. The invitation itself is made at the sign-in server.
+priv fn invite(c: Ctx, id: i64) -> Note needs { Db, artery.Vars } fails { Refused, artery.BindingError } {
+    let r = listed(c, id)?
+    let email = r.text("email")
+    match stage_of(r, c.now) {
+        "confirmed" | "invited" => {}
+        "locked" => {
+            let _ = Db.run("UPDATE people SET off = 0 WHERE id = ?", [int(r.int("account"))])?
+            let _ = Db.run("UPDATE waitlist SET invited_at = ? WHERE id = ?", [int(c.now), int(id)])?
+            return Note { words: "Invited $email again. Their account is open." }
+        }
+        "pending" | "expired" => fail Refused { why: "Confirm the email before inviting." },
+        "ambiguous" => fail Refused { why: "More than one account uses $email." },
+        _ => fail Refused { why: "$email is already signed in." },
+    }
+    let _ = Db.run("UPDATE waitlist SET invited_at = ? WHERE id = ?", [int(c.now), int(id)])?
+    let url = artery.Vars.get("INVITE_URL") ?? ""
+    Note { words: "Marked $email as invited. Now make the invitation at the sign-in server, with the username ${r.text("username")}.", href: url.clone(), label: if url.len() > 0 { "Open it" } else { "" } }
+}
+
+/// Takes an invitation back, or locks the account that came with it and signs it out.
+priv fn revoke(c: Ctx, id: i64) -> Note needs { Db } fails { Refused, artery.BindingError } {
+    let r = listed(c, id)?
+    match stage_of(r, c.now) {
+        "invited" => {
+            let _ = Db.run("UPDATE waitlist SET invited_at = 0 WHERE id = ?", [int(id)])?
+            Note { words: "Took back the invite for ${r.text("email")}. If you invited them at the sign-in server too, take that back there." }
+        }
+        "signed-in" => {
+            let done = Db.query("UPDATE people SET off = 1 WHERE id = ? AND admin = 0 RETURNING handle", [int(r.int("account"))])?
+            if done.len() != 1 { fail Refused { why: "${r.text("handle")} is an admin. That is changed on the command line first." } }
+            let _ = Db.run("DELETE FROM sessions WHERE person = ?", [int(r.int("account"))])?
+            Note { words: "Locked ${done[0].text("handle")}." }
+        }
+        "member" => fail Refused { why: "This person was not invited from the list." },
+        "locked" => fail Refused { why: "This account is already locked." },
+        "ambiguous" => fail Refused { why: "More than one account uses ${r.text("email")}." },
+        _ => fail Refused { why: "There is no invite to take back." },
+    }
+}
+
+pub fn admin_post(c: Ctx, f: Form, id: i64, what: str) -> artery.Response needs { Db, artery.RequestData, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    if !is_admin(c)? || (what != "invite" && what != "revoke") { return missing_page(c) }
+    let note = (if what == "invite" { invite(c, id)? } else { revoke(c, id)? }) catch {
+        Refused { why } => Note { level: "error", words: why.clone() },
+        artery.BindingError { binding, reason } => fail artery.BindingError { binding: binding.clone(), reason: reason.clone() },
+    }
+    let res = go(admin_url(short_query(f.get("q")), f.get("status")))
+    say_next(c, mut res, [note], "")?
+    res
+}

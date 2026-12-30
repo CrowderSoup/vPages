@@ -1,0 +1,281 @@
+/// Small things every part uses. All cryptography is Cloudflare's, through `artery.Crypto`.
+namespace vpages
+
+@derive(artery.D1) @artery.binding("DB")
+pub service Db {
+    fn query(sql: str, params: Vec<artery.Value>) -> Vec<artery.Row> fails { artery.BindingError };
+    fn run(sql: str, params: Vec<artery.Value>) -> artery.D1Run fails { artery.BindingError };
+}
+
+@derive(artery.R2) @artery.binding("FILES")
+pub service Files {
+    fn get(key: str) -> Option<artery.Object> fails { artery.BindingError };
+    fn put(key: str, body: [u8], content_type: str) -> artery.ObjectInfo fails { artery.BindingError };
+    fn put_all(items: Vec<artery.R2Item>) fails { artery.BindingError };
+    fn delete(key: str) fails { artery.BindingError };
+    fn list(opts: artery.R2List) -> artery.R2Page fails { artery.BindingError };
+}
+
+/// Ends a request early, with this for an answer.
+pub struct Stop { pub res: artery.Response }
+
+/// Something that can't be done as it was asked. `why` is written for whoever asked: a person or an agent.
+pub struct Refused { pub why: str }
+
+pub fn text(s: str) -> artery.Value { artery.Value.Text { value: s.clone() } }
+
+pub fn int(n: i64) -> artery.Value { artery.Value.Int { value: n } }
+
+pub fn maybe(s: Option<str>) -> artery.Value { if s is .Some(v) { text(v) } else { artery.Value.Null } }
+
+
+pub fn text_order(a: str, b: str) -> std.Ordering { vsuite.en_us_key(a).cmp(vsuite.en_us_key(b)) }
+
+struct TextKeyRow { pub k1: str, pub k2: str, pub row: artery.Row }
+
+/// Rows ordered by one or two text columns as PostgreSQL en_US.UTF-8 collation does (Django Postgres ORDER BY).
+pub fn rows_by_text(rows: Vec<artery.Row>, first: str, second: str) -> Vec<artery.Row> {
+    let keyed: Vec<TextKeyRow> = []
+    for r in rows {
+        let k1 = vsuite.en_us_key(r.text(first))
+        let k2: str = if second.len() > 0 { vsuite.en_us_key(r.text(second)) } else { "" }
+        keyed.push(TextKeyRow { k1, k2, row: r.clone() })
+    }
+    keyed.sort_by { a, b => if a.k1 == b.k1 { a.k2.cmp(b.k2) } else { a.k1.cmp(b.k1) } }
+    let out: Vec<artery.Row> = []
+    for x in keyed { out.push(x.row.clone()) }
+    out
+}
+
+struct RecentKeyRow { pub at: i64, pub key: str, pub row: artery.Row }
+
+/// Rows ordered newest first, then by a text column under en_US.UTF-8.
+pub fn rows_by_recent_text(rows: Vec<artery.Row>, at_col: str, text_col: str) -> Vec<artery.Row> {
+    let keyed: Vec<RecentKeyRow> = []
+    for r in rows {
+        keyed.push(RecentKeyRow { at: r.int(at_col), key: vsuite.en_us_key(r.text(text_col)), row: r.clone() })
+    }
+    keyed.sort_by { a, b => if a.at != b.at { b.at.cmp(a.at) } else { a.key.cmp(b.key) } }
+    let out: Vec<artery.Row> = []
+    for x in keyed { out.push(x.row.clone()) }
+    out
+}
+
+pub fn b64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+/// Strict base64url without padding, or nothing.
+pub fn unb64(s: str) -> Option<Vec<u8>> { (try std.enc.base64_decode_vec(s, .UrlNoPad)).ok() }
+
+pub fn hex(bytes: Vec<u8>) -> str {
+    let h: str = ""
+    std.enc.push_hex_in(mut h, bytes, bytes.len(), .Lower)
+    h
+}
+
+/// How anything secret is kept.
+pub fn hash(secret: str) -> str needs { artery.Crypto } fails { artery.BindingError } { b64(artery.sha256_of(std.bytes.of_str(secret))?) }
+
+pub fn sha256_hex(data: [u8]) -> str needs { artery.Crypto } fails { artery.BindingError } { hex(artery.sha256_of(data)?) }
+
+/// 256 random bits, as text that is safe in an address.
+pub fn new_secret() -> str needs { artery.Crypto } fails { artery.BindingError } { b64(artery.random_bytes(32)?) }
+
+/// A random id in the usual uuid form (version 4).
+pub fn new_id() -> str needs { artery.Crypto } fails { artery.BindingError } {
+    let b = artery.random_bytes(16)?
+    b[6] = (b[6] & 15) | 64
+    b[8] = (b[8] & 63) | 128
+    let h = hex(b)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+/// `s` as a uuid in its usual form, or nothing. Case doesn't matter.
+pub fn as_id(s: str) -> Option<str> {
+    let t = lower(s.trim())
+    if t.len() != 36 { return .None }
+    for i in 0..36 {
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (t.byte(i) == '-') || (!dash && std.enc.hex_nibble(t.byte(i)) is .None) { return .None }
+    }
+    .Some(t)
+}
+
+pub fn quoted(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions {})
+    b.into_str_lossy()
+}
+
+/// `s` in quotes, the way messages show what someone sent: on one line, whatever is in it.
+pub fn shown(s: str) -> str {
+    let mark: str = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let out = mark.clone()
+    let n: u64 = 0
+    for c in s.chars() {
+        n += 1
+        if n > 200 { out.push("..."); break }
+        if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c == '\'' && mark == "'" { out.push("\\'") }
+        else if c < 32 || c == 127 { out.push("\\x${std.enc.hex_digit_lower(c.to_u64() / 16).to_u64() - 48}"); out.push_scalar(std.enc.hex_digit_lower(c.to_u64() % 16).to_u32()) }
+        else { out.push_scalar(c) }
+    }
+    out.push(mark)
+    out
+}
+
+/// Writes a JSON object, member by member.
+pub struct Obj { priv out: str }
+
+pub fn Obj.new() -> Obj { Obj { out: "{" } }
+
+pub fn Obj.raw(mut o: Obj, key: str, json: str) {
+    if o.out.len() > 1 { o.out.push(",") }
+    o.out.push("${quoted(key)}:$json")
+}
+
+pub fn Obj.text(mut o: Obj, key: str, value: str) { o.raw(key, quoted(value)) }
+
+/// Null when there is nothing to say.
+pub fn Obj.maybe(mut o: Obj, key: str, value: str) { o.raw(key, if value.len() > 0 { quoted(value) } else { "null" }) }
+
+pub fn Obj.int(mut o: Obj, key: str, value: i64) { o.raw(key, "$value") }
+
+pub fn Obj.bool(mut o: Obj, key: str, value: bool) { o.raw(key, if value { "true" } else { "false" }) }
+
+pub fn Obj.done(o: Obj) -> str { "${o.out}}" }
+
+pub fn json_texts(items: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for i in items { out.push(quoted(i)) }
+    json_list(out)
+}
+
+/// A list of what is JSON already.
+pub fn json_list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+/// The member `key` of a JSON object that names it exactly once.
+pub fn value_at(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = v else { return .None }
+    let found: Option<std.json.Value> = .None
+    let times: u64 = 0
+    for i in 0..keys.len() { if keys[i] == key { times += 1; found = .Some(values[i].clone()) } }
+    if times == 1 { found } else { .None }
+}
+
+pub fn text_at(v: std.json.Value, key: str) -> Option<str> { if value_at(v, key) is .Some(.Str { value }) { .Some(value.clone()) } else { .None } }
+
+pub fn int_at(v: std.json.Value, key: str) -> Option<i64> {
+    if value_at(v, key) is .Some(.Number { value }) { return (try std.num.parse_i64(value.text)).ok() }
+    .None
+}
+
+pub fn is_true(v: std.json.Value, key: str) -> bool { if value_at(v, key) is .Some(.Bool { value }) { value } else { false } }
+
+pub fn list_at(v: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    let .Some(found) = value_at(v, key) else { return .None }
+    let .List { items } = found else { return .None }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    .Some(out)
+}
+
+pub fn parsed(s: str) -> Option<std.json.Value> { (try std.json.Value.parse(s)).ok() }
+
+/// ASCII letters made small.
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { let c = s.byte(i); out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out.into_str_lossy()
+}
+
+pub fn letters(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+priv fn is_space(c: u32) -> bool { c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 }
+
+/// `s` on one line, with single spaces.
+pub fn one_line(s: str) -> str {
+    let out: str = ""
+    let gap = false
+    for c in s.chars() {
+        if is_space(c) { gap = out.len() > 0 } else {
+            if gap { out.push(" "); gap = false }
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+pub fn has_controls(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < 32 { return true } }
+    false
+}
+
+/// Something that could be an email address: plain characters, one @, and a domain with a dot.
+pub fn is_email(s: str) -> bool {
+    if s.len() < 6 || s.len() > 254 { return false }
+    let at: u64 = s.find("@") ?? 0
+    if at == 0 || at > 64 || s.byte(at - 1) == '.' || s.byte(0) == '.' || s.contains("..") { return false }
+    for i in 0..at {
+        let c = s.byte(i)
+        if !is_word(c) && !("!#$%&'*+/=?^_`{}|~.-").contains(s[i..s.floor_char_boundary(i + 1)]) { return false }
+        if c >= 128 { return false }
+    }
+    let labels: Vec<str> = s[at + 1..].clone().split(".")
+    if labels.len() < 2 || labels[labels.len() - 1].len() < 2 { return false }
+    for l in labels {
+        if l.len() == 0 || l.len() > 63 || l.starts_with("-") || l.ends_with("-") { return false }
+        for i in 0..l.len() { if !is_word(l.byte(i)) && l.byte(i) != '-' { return false } }
+    }
+    true
+}
+
+/// An ASCII letter or digit.
+pub fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }
+
+/// `path` for a Location header, each part encoded.
+pub fn encoded_path(path: str) -> str {
+    let out: Vec<str> = []
+    for p in path.split("/") { out.push(artery.url_encode(p)) }
+    std.text.join(out, "/")
+}
+
+/// The day `at` is in, in UTC: 2026-12-23.
+pub fn day_of(at: i64) -> str { std.time.format_date(std.time.civil_from_days(at / 86400)) }
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// 2026-12-23T19:00:00+00:00
+pub fn iso(at: i64) -> str { "${day_of(at)}T${two(at % 86400 / 3600)}:${two(at % 3600 / 60)}:${two(at % 60)}+00:00" }
+
+/// The host in an address, without its port, or "".
+pub fn host_in(address: str) -> str {
+    let from: u64 = address.find("://") ?? address.len()
+    if from >= address.len() { return "" }
+    let rest: str = address[from + 3..].clone()
+    let end: u64 = rest.len()
+    for mark in ["/", "?", "#", "\\"] { let at: u64 = rest.find(mark) ?? rest.len(); if at < end { end = at } }
+    let host: str = rest[0..end].clone()
+    while host.contains("@") { host = host[(host.find("@") ?? 0) + 1..].clone() }
+    host = lower(host[0..(host.find(":") ?? host.len())].clone())
+    if host.ends_with(".") { host = host[0..host.len() - 1].clone() }
+    host
+}
+
+/// An answer that sends a browser on, with the 302 the Django app used.
+pub fn go(location: str) -> artery.Response {
+    let res = artery.Response.redirect(location)
+    res.status = 302
+    res
+}
+
+pub fn no_store(mut res: artery.Response) { res.headers.set("cache-control", "private, no-store") }
+
+/// A cookie of this host only. `seconds` 0 forgets it.
+pub fn cookie(name: str, value: str, path: str, seconds: i64, secure: bool) -> str { "$name=$value; Path=$path; Max-Age=$seconds; HttpOnly; SameSite=Lax${if secure { "; Secure" } else { "" }}" }

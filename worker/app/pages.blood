@@ -1,0 +1,174 @@
+/// The dashboard's pages, except those about one project, stats and the waitlist. The same as the Django app's templates.
+namespace vpages
+
+// --- Signing in ------------------------------------------------------------------------------------------------------
+
+@derive(artery.Template)
+@artery.html(r##"<h1>Log in</h1><p class="muted">There's no password to remember here. The next page signs you in.</p><a class="btn wide" href="/login/?next={next}">Continue with {name}</a>"##)
+pub struct LogIn { pub next: str, pub name: str }
+
+@derive(artery.Template)
+@artery.html(r##"<p class="solo-foot">Not invited yet? <a href="/#waitlist">Hold your name on the waitlist</a></p>"##)
+pub struct LogInFoot { pub none: bool }
+
+pub fn log_in_page(c: Ctx) -> artery.Response needs { artery.RequestData, artery.Vars } {
+    let next = safe_back(c.req.query("next") ?? "/")
+    if c.signed_in() { return go(next) }
+    solo_page(c, 200, "Sign in · vPages", artery.render(LogIn { next, name: artery.Vars.get("SIGN_IN_NAME") ?? "" }), artery.render(LogInFoot { none: true }))
+}
+
+// --- Your pages ------------------------------------------------------------------------------------------------------
+
+@derive(artery.Template)
+@artery.html(r##"<header class="frame-head page-header"><div><h1 class="frame-title">Your pages</h1><p class="frame-kicker">Manage links, visibility, files, and stats across your published pages.</p></div>
+<div class="frame-actions"><a class="btn quiet" href="{site}" target="_blank" rel="noopener"><svg class="i sm" aria-hidden="true"><use href="#i-external"/></svg> Public site</a></div></header>
+{#if some}<section class="shelf-ribbon" aria-label="Overview">
+<div class="ribbon-stat"><div class="ribbon-label">Published</div><div class="ribbon-val">{total} <small>{public} public · {private} private</small></div></div>
+<div class="ribbon-stat"><div class="ribbon-label">30-day views</div><div class="ribbon-val">{views} <small>{visits}</small></div></div>
+<div class="ribbon-stat"><div class="ribbon-label">Shared with you</div><div class="ribbon-val">{shared_count} <small>{shared_words}</small></div></div>
+</section>
+<div class="shelf-toolbar js-only" data-shelf-toolbar>
+<div class="shelf-filters" role="group" aria-label="Filter pages">
+<button class="filter-pill" type="button" data-filter="all" aria-pressed="true">All <span class="cnt">{total}</span></button>
+<button class="filter-pill" type="button" data-filter="public" aria-pressed="false">Public <span class="cnt">{public}</span></button>
+<button class="filter-pill" type="button" data-filter="private" aria-pressed="false">Private <span class="cnt">{private}</span></button>
+</div>
+<div class="shelf-controls">
+<label class="shelf-search"><svg class="i xs" aria-hidden="true"><use href="#i-search"/></svg><input type="search" placeholder="Filter pages…" aria-label="Filter pages" data-shelf-search></label>
+<select class="shelf-sort" aria-label="Sort pages" data-shelf-sort><option value="updated">Recently updated</option><option value="views">Most viewed</option><option value="name">Name A–Z</option></select>
+</div></div>
+<div class="shelf-grid" data-shelf-grid>{#each cards as c}{c}{/each}</div>
+<p class="empty" data-shelf-empty hidden>No pages match that filter.</p>
+{:else}<section class="dash-section"><p class="empty">Nothing published yet. Connect an agent in <a href="/_settings/mcp/">Settings → MCP &amp; Agents</a>, then ask it to publish a project.</p></section>{/if}
+{#if any_shared}<section class="dash-section"><div class="section-head"><h2 class="label">Shared with you</h2><span class="chip copper">{shared_count}</span></div><div class="shared-shelf-grid">{#each shared as s}{s}{/each}</div></section>{/if}"##)
+pub struct HomePage { pub site: str, pub some: bool, pub total: u64, pub public: u64, pub private: u64, pub views: str, pub visits: str, pub shared_count: u64, pub shared_words: str, pub cards: Vec<ShelfCard>, pub any_shared: bool, pub shared: Vec<SharedCard> }
+
+@derive(artery.Template)
+@artery.html(r##"<article class="shelf-card" data-slug="{slug}" data-title="{sorted}" data-visibility="{visibility}" data-views="{views}" data-updated="{updated}">
+<a class="shelf-card-main" href="/projects/{slug}/"><div class="shelf-thumb">{thumb}</div>
+<div class="shelf-info"><div class="shelf-title-row"><span class="vis-dot {visibility}" title="{label}" aria-hidden="true"></span><span class="shelf-title">{name}</span>{#if is_root}<span class="chip teal">Profile</span>{/if}</div>
+<div class="shelf-meta">{#if is_root}<code title="Served at your root address">/</code><span class="shelf-from">from <code>/{slug}</code></span>{:else}<code>/{slug}</code>{/if} <span aria-hidden="true">·</span> <time class="updated" data-compact datetime="{iso}">Updated {date}</time> <span aria-hidden="true">·</span> <span>{size}</span></div></div></a>
+<div class="shelf-end"><a class="shelf-views" href="/projects/{slug}/stats/" title="30-day stats for {name}">{#if seen}{spark}{/if}<span>{views_words}</span></a>
+<div class="shelf-actions"><button class="btn-icon" type="button" data-copy="{url}" title="Copy {url}" aria-label="Copy link for {name}"><svg class="i xs" aria-hidden="true"><use href="#i-copy"/></svg></button><a class="btn-icon" href="{url}" target="_blank" rel="noopener" title="Open {url}" aria-label="Open {name}"><svg class="i xs" aria-hidden="true"><use href="#i-external"/></svg></a></div></div></article>"##)
+pub struct ShelfCard { pub slug: str, pub sorted: str, pub visibility: str, pub label: str, pub views: i64, pub updated: i64, pub thumb: Thumb, pub name: str, pub is_root: bool, pub iso: str, pub date: str, pub size: str, pub seen: bool, pub spark: Spark, pub views_words: str, pub url: str }
+
+@derive(artery.Template)
+@artery.html(r##"<a class="shared-shelf-card" href="{url}" target="_blank" rel="noopener"><span class="badge folder"><svg class="i sm" aria-hidden="true"><use href="#i-lock"/></svg></span><span class="text"><span class="title">{name}</span><span class="meta">{owner}/{slug} · {size}</span></span><svg class="i xs end-icon" aria-hidden="true"><use href="#i-external"/></svg></a>"##)
+pub struct SharedCard { pub url: str, pub name: str, pub owner: str, pub slug: str, pub size: str }
+
+pub fn home(c: Ctx) -> artery.Response needs { Db, artery.RequestData, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    if !c.signed_in() { return landing(c, "", "", "") }
+    let d = desk_of(c)?
+    let numbers = counts_by_project(c, span_of(c, 30))?
+    let cards: Vec<ShelfCard> = []
+    let views: i64 = 0
+    let visits: i64 = 0
+    let private: u64 = 0
+    for p in d.shell.projects {
+        let n = project_count(numbers, p.id, span_of(c, 30))
+        views += n.views
+        visits += n.visits
+        if p.private { private += 1 }
+        cards.push(ShelfCard { slug: p.slug.clone(), sorted: lower(p.name()), visibility: p.visibility(), label: if p.private { "Private" } else { "Public" }, views: n.views, updated: p.updated_at, thumb: thumb_of(p), name: p.name(), is_root: p.is_root, iso: iso(p.updated_at), date: long_date(p.updated_at), size: file_size(p.bytes), seen: n.views > 0, spark: spark(n.days), views_words: if n.views > 0 { grouped(n.views) } else { "0 views" }, url: p.url.clone() })
+    }
+    let shared: Vec<SharedCard> = []
+    for s in d.shell.shared { shared.push(SharedCard { url: s.url.clone(), name: s.name(), owner: s.owner.clone(), slug: s.slug.clone(), size: file_size(s.bytes) }) }
+    let total = cards.len()
+    let shared_count = shared.len()
+    let body = artery.render(HomePage { site: c.root(c.person.handle), some: total > 0, total, public: total - private, private, views: grouped(views), visits: "${grouped(visits)} ${plural(visits, "visit", "visits")}", shared_count, shared_words: plural(shared_count.to_i64(), "private page", "private pages"), cards, any_shared: shared_count > 0, shared })
+    framed(c, d, PageLook { title: "Your pages · vPages" }, move body)
+}
+
+// --- Settings --------------------------------------------------------------------------------------------------------
+
+@derive(artery.Template)
+@artery.html(r##"<div class="frame-settings"><header class="frame-settings-head"><div><h1 class="frame-settings-title">{title}</h1><p class="frame-settings-kicker">{kicker}</p></div>
+{#if profile}<a class="btn quiet settings-btn" href="{site}" target="_blank" rel="noopener"><svg class="i sm" aria-hidden="true"><use href="#i-external"/></svg> Open profile</a>{/if}</header>
+<div class="frame-settings-layout"><nav class="frame-settings-rail" aria-label="Settings sections">
+<a class="frame-settings-rail-link" href="/_settings/" aria-current="{at_profile}"><svg class="i sm" aria-hidden="true"><use href="#i-user"/></svg><span>Profile</span></a>
+<a class="frame-settings-rail-link" href="/_settings/mcp/" aria-current="{at_mcp}"><svg class="i sm" aria-hidden="true"><use href="#i-code"/></svg><span>MCP &amp; Agents</span></a>
+{#if admin}<div class="frame-settings-rail-divider" aria-hidden="true"></div><a class="frame-settings-rail-link" href="/_admin" aria-current="{at_admin}"><svg class="i sm" aria-hidden="true"><use href="#i-shield"/></svg><span>Admin</span></a>{/if}
+</nav><div class="frame-settings-body">{body}</div></div></div>"##)
+pub struct SettingsFrame { pub title: str, pub kicker: str, pub profile: bool, pub site: str, pub at_profile: str, pub at_mcp: str, pub admin: bool, pub at_admin: str, pub body: artery.SafeHtml }
+
+/// `tab` is "profile", "mcp" or "admin".
+pub fn settings_page(c: Ctx, d: Desk, tab: str, title: str, move body: artery.SafeHtml) -> artery.Response needs { artery.RequestData, artery.Vars } {
+    let at_admin = tab == "admin"
+    let whole = artery.render(SettingsFrame { title: if at_admin { "Admin" } else { "Settings" }, kicker: if at_admin { "Search the waitlist, invite people you trust, or revoke access." } else { "Manage your public profile, appearance, and MCP agents." }, profile: tab == "profile", site: c.root(c.person.handle), at_profile: yes_no(tab == "profile"), at_mcp: yes_no(tab == "mcp"), admin: d.shell.admin, at_admin: yes_no(at_admin), body })
+    framed(c, d, PageLook { title: "$title · vPages", class: "dash settings-page" }, move whole)
+}
+
+@derive(artery.Template)
+@artery.html(r##"{#if chosen}<option value="{slug}" selected>{name} (/{slug}/)</option>{:else}<option value="{slug}">{name} (/{slug}/)</option>{/if}"##)
+pub struct PageChoice { pub slug: str, pub name: str, pub chosen: bool }
+
+@derive(artery.Template)
+@artery.html(r##"<section class="frame-settings-section"><div class="frame-settings-section-head"><h2>Public profile</h2>
+{#if custom}<p>Your address is serving <a href="/projects/{custom_slug}/">{custom_name}</a>. Name, bio, and picture show up there only if the page reads <code>/_profile.json</code>.</p>{:else}<p>This is what people see at your public address. Private projects stay off it.</p>{/if}</div>
+<form class="frame-settings-card" method="post" action="/_settings/" enctype="multipart/form-data">
+<div class="frame-settings-row"><div class="frame-settings-row-copy profile-preview-copy">{#if pictured}<img class="avatar" src="{picture}" alt="">{:else}<div class="avatar letter" aria-hidden="true">{letter}</div>{/if}
+<div><div class="frame-settings-row-label">{name}</div><p class="frame-settings-row-desc"><code class="profile-url-inline">{site}</code></p></div></div>
+<div class="frame-settings-row-control"><button class="btn-sm quiet" type="button" data-copy="{site}">Copy</button> <a class="btn-sm quiet" href="{site}" target="_blank" rel="noopener">Open</a></div></div>
+<div class="frame-settings-row"><div class="frame-settings-row-copy"><label class="frame-settings-row-label" for="id_profile_project">Profile page</label><p class="frame-settings-row-desc">What opens at your address: the default card below, or one of your public projects. A custom page can fetch <code>/_profile.json</code> for your name, bio, picture, and public projects.</p></div>
+<div class="frame-settings-row-control"><input type="hidden" name="profile_project_initial" value="{custom_slug}"><select id="id_profile_project" class="settings-control-input" name="profile_project"><option value="">Default profile card</option>{#each choices as p}{p}{/each}</select></div></div>
+<div class="frame-settings-row"><div class="frame-settings-row-copy"><label class="frame-settings-row-label" for="id_display_name">Name</label><p class="frame-settings-row-desc">{#if custom}Sent to your page in <code>/_profile.json</code>. Leave blank to use your handle.{:else}Shown on your public page. Leave blank to show your handle.{/if}</p></div>
+<div class="frame-settings-row-control"><input id="id_display_name" class="settings-control-input" name="display_name" maxlength="80" value="{display_name}"></div></div>
+<div class="frame-settings-row"><div class="frame-settings-row-copy"><label class="frame-settings-row-label" for="id_bio">Bio</label><p class="frame-settings-row-desc">{#if custom}Sent to your page in <code>/_profile.json</code>.{:else}Short intro rendered on your public profile.{/if}</p></div>
+<div class="frame-settings-row-control"><textarea id="id_bio" class="settings-control-input" name="bio" maxlength="500" rows="3">
+{bio}</textarea></div></div>
+<div class="frame-settings-row"><div class="frame-settings-row-copy"><label class="frame-settings-row-label" for="id_picture">Picture</label><p class="frame-settings-row-desc">PNG, JPEG, GIF, or WebP. Up to 2 MB.</p>{#if pictured}<label class="check settings-check-inline"><input type="checkbox" name="remove_picture"> Remove picture</label>{/if}</div>
+<div class="frame-settings-row-control"><input id="id_picture" class="settings-file-input" name="picture" type="file" accept="image/png,image/jpeg,image/gif,image/webp"></div></div>
+<div class="frame-settings-card-foot"><button class="btn settings-btn" type="submit">Save profile</button></div></form></section>
+<section class="frame-settings-section"><div class="frame-settings-section-head"><h2>Appearance &amp; account</h2><p>Local theme preference and sign-in identity.</p></div>
+<div class="frame-settings-card"><div class="frame-settings-row js-only"><div class="frame-settings-row-copy"><div class="frame-settings-row-label">Theme</div><p class="frame-settings-row-desc">Synced with the quick toggle in your sidebar account menu.</p></div><div class="frame-settings-row-control">{theme}</div></div>
+<div class="frame-settings-row"><div class="frame-settings-row-copy"><div class="frame-settings-row-label">Signed in as</div><p class="frame-settings-row-desc">Handle <code>{handle}</code> is permanent.</p></div><div class="frame-settings-row-control"><span class="frame-settings-pill frame-settings-pill-teal">@{handle}</span></div></div></div></section>"##)
+pub struct ProfileForm { pub custom: bool, pub custom_slug: str, pub custom_name: str, pub pictured: bool, pub picture: str, pub letter: str, pub name: str, pub site: str, pub choices: Vec<PageChoice>, pub display_name: str, pub bio: str, pub theme: ThemeSwitch, pub handle: str }
+
+pub fn profile_settings(c: Ctx) -> artery.Response needs { Db, artery.RequestData, artery.Crypto, artery.Vars } fails { artery.BindingError } {
+    let d = desk_of(c)?
+    let slug: str = ""
+    let name: str = ""
+    let open: Vec<PageChoice> = []
+    for p in d.shell.projects {
+        if !p.private {
+            if p.is_root { slug = p.slug.clone(); name = p.name() }
+            open.push(PageChoice { slug: p.slug.clone(), name: p.name(), chosen: p.is_root })
+        }
+    }
+    open.sort_by { a, b => text_order(a.slug.clone(), b.slug.clone()) }
+    let choices = open
+    let picture = d.shell.picture(c)
+    let body = artery.render(ProfileForm { custom: slug.len() > 0, custom_slug: slug, custom_name: name, pictured: picture.len() > 0, picture, letter: initials(c.person.handle, 1), name: d.shell.name(c), site: c.root(c.person.handle), choices, display_name: d.shell.display_name.clone(), bio: d.shell.bio.clone(), theme: ThemeSwitch { inline: true }, handle: c.person.handle.clone() })
+    settings_page(c, d, "profile", "Profile", move body)
+}
+
+// --- People's cards --------------------------------------------------------------------------------------------------
+
+@derive(artery.Template)
+@artery.html(r##"<meta name="description" content="{about}"><meta property="og:title" content="{name}"><meta property="og:description" content="{about}"><meta property="og:url" content="{url}"><meta property="og:type" content="profile">{#if pictured}<meta property="og:image" content="{picture}"><meta name="twitter:card" content="summary_large_image">{:else}<meta name="twitter:card" content="summary">{/if}"##)
+pub struct CardHead { pub about: str, pub name: str, pub url: str, pub pictured: bool, pub picture: str }
+
+@derive(artery.Template)
+@artery.html(r##"<li><a class="row-link" href="{path}"><span class="badge list"><svg class="i sm" aria-hidden="true"><use href="#i-globe"/></svg></span><span class="text"><span class="title">{name}</span><span class="meta">/{slug}/</span></span><span class="end">Open</span></a></li>"##)
+pub struct Work { pub path: str, pub name: str, pub slug: str }
+
+@derive(artery.Template)
+@artery.html(r##"{hills}<article class="card panel who"><div class="who-top">{#if pictured}<img class="avatar lg" src="{picture}" alt="">{:else}<div class="avatar lg letter" aria-hidden="true">{letter}</div>{/if}<div class="who-info"><h1>{name}</h1><p class="host">{host}</p></div></div>
+{#if told}<p class="bio">{bio}</p>{/if}
+<div class="who-actions"><button class="btn quiet" type="button" data-copy="{url}">Copy link</button></div></article>
+<section class="dash-section"><h2 class="label">Public projects</h2>{#if some}<ul class="card plain works">{#each works as w}{w}{/each}</ul>{:else}<p class="empty">Nothing public yet.</p>{/if}</section>"##)
+pub struct PersonCard { pub hills: Hills, pub pictured: bool, pub picture: str, pub letter: str, pub name: str, pub host: str, pub told: bool, pub bio: str, pub url: str, pub some: bool, pub works: Vec<Work> }
+
+pub fn profile_card(c: Ctx, r: artery.Row, cards: Vec<Card>) -> artery.Response needs { artery.RequestData } {
+    let handle = r.text("handle")
+    let name: str = if r.text("display_name").len() > 0 { r.text("display_name") } else { handle.clone() }
+    let url = c.root(handle)
+    let about = one_line(r.text("bio"))
+    about = if about.len() > 0 { about[0..about.floor_char_boundary(if about.len() > 200 { 200 } else { about.len() })].clone() } else { "Public pages by $name." }
+    let works: Vec<Work> = []
+    for p in cards { works.push(Work { path: p.path.clone(), name: if p.title.len() > 0 { p.title.clone() } else { p.slug.clone() }, slug: p.slug.clone() }) }
+    let picture = picture_path(r.text("picture_key"))
+    let pictured = picture.len() > 0
+    let head = artery.render(CardHead { about, name: name.clone(), url: url.clone(), pictured, picture: if pictured { "$url${picture[1..]}" } else { "" } })
+    card_page(c, "$name · vPages", move head, artery.render(PersonCard { hills: Hills { none: true }, pictured, picture, letter: initials(handle, 1), name: name.clone(), host: "$handle.${c.pages}", told: r.text("bio").len() > 0, bio: r.text("bio"), url, some: works.len() > 0, works }))
+}

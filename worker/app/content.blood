@@ -1,0 +1,94 @@
+/// What a project may hold, and how a browser should see it.
+namespace vpages
+
+/// Bytes in one file, one project and all of a person's, and files in a project.
+pub const MAX_FILE: i64 = 5242880
+pub const MAX_PROJECT: i64 = 20971520
+pub const MAX_PERSON: i64 = 209715200
+pub const MAX_FILES: u64 = 200
+
+const TYPES: [(str, str); 33] = [
+    ("html", "text/html; charset=utf-8"), ("htm", "text/html; charset=utf-8"), ("css", "text/css; charset=utf-8"), ("js", "text/javascript; charset=utf-8"), ("mjs", "text/javascript; charset=utf-8"),
+    ("json", "application/json"), ("map", "application/json"), ("txt", "text/plain; charset=utf-8"), ("md", "text/markdown; charset=utf-8"), ("csv", "text/csv; charset=utf-8"),
+    ("tsv", "text/tab-separated-values; charset=utf-8"), ("yaml", "text/yaml; charset=utf-8"), ("yml", "text/yaml; charset=utf-8"), ("toml", "application/toml; charset=utf-8"), ("xml", "application/xml"),
+    ("svg", "image/svg+xml"), ("png", "image/png"), ("jpg", "image/jpeg"), ("jpeg", "image/jpeg"), ("gif", "image/gif"), ("webp", "image/webp"), ("avif", "image/avif"), ("ico", "image/x-icon"),
+    ("woff", "font/woff"), ("woff2", "font/woff2"), ("ttf", "font/ttf"), ("otf", "font/otf"), ("webmanifest", "application/manifest+json"), ("pdf", "application/pdf"),
+    ("mp3", "audio/mpeg"), ("mp4", "video/mp4"), ("webm", "video/webm"), ("wasm", "application/wasm"),
+]
+
+/// These run on a server, and there is none.
+const NOT_STATIC: [str; 15] = ["php", "phtml", "py", "rb", "cgi", "pl", "asp", "aspx", "jsp", "sh", "exe", "dll", "so", "htaccess", "env"]
+
+/// What comes after the last dot of a path's last part, in small letters.
+priv fn ending(path: str) -> str {
+    let parts = path.split("/")
+    let dots = parts[parts.len() - 1].split(".")
+    if dots.len() < 2 { "" } else { lower(dots[dots.len() - 1]) }
+}
+
+pub fn type_of(path: str) -> str {
+    let e = ending(path)
+    for t in TYPES { if t.0 == e { return t.1.clone() } }
+    "application/octet-stream"
+}
+
+pub fn clean_path(raw: str) -> str fails { Refused } {
+    if raw.trim().len() == 0 { fail Refused { why: "Every file needs a path." } }
+    let parts: Vec<str> = []
+    for p in raw.split("/") {
+        if p.len() == 0 || p == "." { continue }
+        let good = p != ".."
+        for i in 0..p.len() { let c = p.byte(i); if !(is_word(c) || c == '.' || c == '_' || c == '~' || c == '-') { good = false } }
+        if !good { fail Refused { why: "${shown(raw)} is not a safe path." } }
+        parts.push(p.clone())
+    }
+    if parts.len() == 0 { fail Refused { why: "Every file needs a path." } }
+    let path = std.text.join(parts, "/")
+    if path.len() > 240 { fail Refused { why: "$path is too long." } }
+    let e = ending(path)
+    for bad in NOT_STATIC { if bad == e { fail Refused { why: "$path is not a static file." } } }
+    path
+}
+
+/// The parts of an address's path, already decoded, or none when it can't name a file. Empty ones don't count.
+pub fn parts_of(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if path.contains("\\") || path.contains("\0") { return out }
+    for p in path.split("/") {
+        if p == "." || p == ".." { return [] }
+        if p.len() > 0 { out.push(p.clone()) }
+    }
+    out
+}
+
+/// What an address leads to: a file's `path`, or another address `to`. Neither is a 404.
+pub struct Found { pub path: str, pub to: str }
+
+/// `under` is where the files are ("/trip/" or "/"), `rest` what was asked for there, `ended` whether with a slash at the
+/// end, `have` which of `rest` and `rest/index.html` exist.
+pub fn locate(under: str, rest: str, ended: bool, have: Vec<str>) -> Found {
+    let index: str = if rest.len() > 0 { "$rest/index.html" } else { "index.html" }
+    if rest.len() == 0 && !ended { return Found { path: "", to: under.clone() } }
+    if rest.len() > 0 && !ended && have.contains(rest) { return Found { path: rest.clone(), to: "" } }
+    if !have.contains(index) { return Found { path: "", to: "" } }
+    if ended { Found { path: index, to: "" } } else { Found { path: "", to: "$under$rest/" } }
+}
+
+/// If-None-Match compares weakly: W/"x" is "x".
+pub fn etag_matches(header: str, etag: str) -> bool {
+    if header.trim() == "*" { return true }
+    for t in header.split(",") {
+        let t: str = t.trim()
+        if t == etag || t == "W/$etag" { return true }
+    }
+    false
+}
+
+/// Where a visitor of a private page may be sent back to: a file of that project, or its start.
+pub fn safe_next(slug: str, next: str) -> str {
+    let start: str = "/$slug/"
+    if !next.starts_with(start) || next.contains("//") { return start }
+    for i in 0..next.len() { let c = next.byte(i); if !(is_word(c) || c == '.' || c == '_' || c == '~' || c == '-' || c == '/') { return start } }
+    for p in next.split("/") { if p == "." || p == ".." { return start } }
+    next.clone()
+}

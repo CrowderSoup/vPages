@@ -1,0 +1,18 @@
+{
+	"VPAGES_WORKER": "vpages",
+	"VPAGES_ORIGIN": "https://pages.crowder.cloud",
+	"VPAGES_PAGES_DOMAIN": "vpages.site",
+	"VPAGES_OLD_HOME": "temporary",
+	"VPAGES_ISSUER": "https://id.crowder.cloud",
+	"VPAGES_CLIENT_ID": "vpages",
+	"VPAGES_D1_NAME": "vpages",
+	"VPAGES_D1_ID": "c559f58b-a5c6-4e7f-b373-0da2f480dd2d",
+	"VPAGES_BUCKET": "vpages-files",
+	"VPAGES_SIGN_IN_NAME": "Antigen",
+	"VPAGES_INVITE_URL": "https://id.crowder.cloud/people",
+	"VPAGES_MAIL_FROM": "vPages <noreply@vpages.site>",
+	"VPAGES_APPS": "vTodo=https://todo.crowder.cloud vJournal=https://journal.crowder.cloud",
+	"VPAGES_DEMO_URL": "https://crowdersoup.vpages.site",
+	"VPAGES_DEMO_PAGES": "nature-bingo=nature-bingo",
+	"VPAGES_BARE": "route"
+}

@@ -1,0 +1,21 @@
+{
+	"name": "vpages",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"postinstall": "node tools/patch.mjs",
+		"dev": "node tools/static.mjs && cf d1 migrations apply 00000000-0000-4000-8000-000000000000 --local && VPAGES_DEV=1 VPAGES_ENTRY=./dev/local_browser.js artery dev --port 8820",
+		"build": "node tools/static.mjs && artery build",
+		"test": "blood test app",
+		"check": "python3 dev/check.py",
+		"check:pictures": "python3 dev/check_pictures.py",
+		"admin": "node tools/admin.mjs"
+	},
+	"artery": { "package": "vpages", "app": "vpages.Site", "layer": "vpages.Site.Live" },
+	"devDependencies": {
+		"artery": "github:matthewp/artery#a1b3151e07d02bb1b09db2aab51a942a5a540d53",
+		"cf": "^1.2.0",
+		"wrangler": "^4.177.0"
+	}
+}

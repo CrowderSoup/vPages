@@ -1,0 +1,46 @@
+namespace vpages
+
+test "addresses apps may send people back to" {
+    for ok in ["https://claude.ai/api/mcp/auth_callback", "https://www.cursor.com/agents/mcp/oauth/callback", "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-example", "https://example.com:8443/x?a=1", "cursor://anysphere.cursor-mcp/oauth/callback", "vscode://mcp/callback", "vscode-insiders://mcp/callback", "windsurf://oauth/callback", "antigravity://oauth/callback", "claude:/callback", "http://127.0.0.1:4321/callback", "http://localhost:4312/callback", "http://localhost/callback", "http://[::1]:4312/callback"] { assert redirect_of(ok) is .Some(_) }
+    for bad in ["", "http://evil.example/callback", "http://localhost.evil.com/callback", "http://user:pass@127.0.0.1/callback", "https://user:pass@claude.ai/x", "https://claude.ai@evil.example/x", "https://claude.ai/x#frag", "https://intranet/callback", "javascript:alert(1)", "javascript://claude.ai/%0aalert(1)", "data:text/html,hi", "file:///etc/passwd", "evilscheme://app/callback", "http://127.0.0.1:4321/callback\n", "https://claude.ai/x ", "https:\\\\claude.ai/x", "https://claude.ai\\@evil.example/", "https://claude.ai:99999/x", "https://claude.ai:/x", "https://claude.ai:080/x", "https:///x", "https:claude.ai", "//claude.ai/x", "/x", "http://[::1", "http://[::2]/x", "https://[::1]/x", "https://.ai/x", "https://a..b/x", "HTTPS://claude.ai/x", "cursor:x", "cursor:////x", "https://cl\u{430}ude.ai/x", "https://%63laude.ai/x"] { assert redirect_of(bad) is .None }
+}
+
+test "the port on this computer is free, nothing else is" {
+    assert redirect_fits("http://localhost:1/cb", "http://localhost:65535/cb")
+    assert redirect_fits("http://127.0.0.1/cb", "http://127.0.0.1:5000/cb")
+    assert redirect_fits("http://[::1]:1/cb", "http://[::1]:2/cb")
+    for bad in ["http://127.0.0.1:1/cb", "http://localhost:1/cb/", "http://localhost:1/cb?x=1", "http://localhost:1/CB", "https://localhost:1/cb"] { assert !redirect_fits("http://localhost:1/cb", bad) }
+    for bad in ["https://claude.ai/cb/", "https://claude.ai/cb?x", "https://claude.ai:444/cb", "https://claude.ai/", "https://claude.ai.evil.example/cb"] { assert !redirect_fits("https://claude.ai/cb", bad) }
+}
+
+test "names of apps" {
+    assert shown_name("  Claude \n Code ") == "Claude Code"
+    assert shown_name("a\u{202e}b\u{200b}c\u{feff}") == "abc"
+    assert app_name("") == "An app" && app_name("You") == "An app" && app_name("Claude") == "Claude"
+}
+
+priv fn no_range(key: str, from: str, to: str) -> str { try { let _ = range_of(1798052405, key, from, to)?; "" } catch { Refused { why } => why.clone() } }
+
+test "ranges of days" {
+    let r = range_of(1798052405, "", "", "")?
+    assert r.days() == 30 && day_text(r.end) == "2026-12-23" && day_text(r.start) == "2026-11-24" && day_text(r.before().end) == "2026-11-23" && r.before().days() == 30
+    assert range_of(1798052405, "", "2026-12-01", "2026-12-03")?.days() == 3
+    assert no_range("12mo", "", "") == "range is one of 7d, 30d, 90d."
+    for bad in ["2026-02-30", "2026-1-1", "yesterday", "20261201"] { assert no_range("", bad, "") == "from and to are dates: YYYY-MM-DD." }
+    assert no_range("", "", "2026-12-01") == "Pass from with to, or use range."
+    assert no_range("", "2026-12-02", "2026-12-01") == "from is after to."
+    assert no_range("", "2026-12-02", "2026-12-24") == "to is in the future."
+    assert no_range("", "2025-11-01", "") == "Stats go back 400 days."
+}
+
+test "change against before" {
+    assert change(8, 2) == "3.000" && change(1, 0) == "null" && change(0, 5) == "-1.000" && change(5, 5) == "0.000"
+    assert change(2, 3) == "-0.333" && change(5, 3) == "0.667" && change(100000, 100001) == "0.000"
+}
+
+test "the busiest day" {
+    let days = [Day { day: 1, views: 3, visits: 1 }, Day { day: 2, views: 3, visits: 1 }, Day { day: 3, views: 9, visits: 1 }].to_vec()
+    assert (busiest(days, 3) ?? days[2]).day == 2
+    assert (busiest(days, 4) ?? days[0]).day == 3
+    assert busiest([Day { day: 1, views: 0, visits: 0 }].to_vec(), 1) is .None
+}

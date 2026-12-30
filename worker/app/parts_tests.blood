@@ -1,0 +1,88 @@
+namespace vpages
+
+priv fn entry(path: str, sha: str, size: i64) -> Entry { Entry { path: path.clone(), key: "k-$sha", size, sha256: sha.clone(), kind: "text/plain", upload: "" } }
+
+test "what changed between versions" {
+    let c = changes_between([entry("b", "1", 1), entry("a", "1", 1), entry("gone", "1", 1)], [entry("z", "1", 1), entry("a", "2", 1), entry("b", "1", 1), entry("c", "1", 1)])
+    assert c.added == ["c", "z"] && c.changed == ["a"] && c.removed == ["gone"]
+    let first = changes_between([], [entry("index.html", "1", 1)])
+    assert first.added == ["index.html"] && first.changed.len() == 0 && first.removed.len() == 0
+}
+
+test "a patch keeps what isn't sent, a replace doesn't" {
+    let before = [entry("a", "1", 1), entry("b", "1", 1)].to_vec()
+    let patched = merged(before, [entry("b", "2", 1)], true)
+    assert patched.len() == 2 && patched[0].sha256 == "2" && patched[1].path == "a"
+    assert merged(before, [entry("b", "2", 1)], false).len() == 1
+}
+
+priv fn whole(files: Vec<Entry>) -> str { try { check_whole(files)?; "" } catch { Refused { why } => why.clone() } }
+
+test "limits of a project" {
+    assert whole([entry("index.html", "1", MAX_PROJECT)]) == ""
+    assert whole([entry("index.html", "1", MAX_PROJECT), entry("a", "1", 1)]) == "This project is over the per-project size cap."
+    assert whole([entry("docs/index.html", "1", 1)]) == "A project needs an index.html at its root."
+}
+
+test "whose address it is" {
+    let app: str = "https://vpages.example"
+    assert whose("https://vpages.example/x?y", app, "pages.example") == .Some("")
+    assert whose("https://ada.pages.example/x", app, "pages.example") == .Some("ada")
+    assert whose("http://ada.localhost:8820/", "http://localhost:8820", "localhost:8820") == .Some("ada")
+    for no in ["http://vpages.example/", "http://ada.pages.example/", "https://pages.example/", "https://a.b.pages.example/", "https://ada.pages.example:444/", "https://evilpages.example/", "https://ada.pages.example.evil.example/", "https://vpages.example.evil.example/", "https://.pages.example/"] { assert whose(no, app, "pages.example") is .None }
+}
+
+test "what only the dashboard has" {
+    for yes in ["/login", "/login/", "/_dev/in", "/projects/x/", "/o/token"] { assert is_ours(yes) }
+    for no in ["/", "/loginx", "/other/login", "/_profile.json", "/_picture", "/_auth/accept", "/_version/x/"] { assert !is_ours(no) }
+}
+
+test "the doors for developing" {
+    assert is_dev("1", "http://localhost:8820") && is_dev("1", "http://localhost")
+    for origin in ["https://localhost:8820", "http://localhost.evil.example", "https://vpages.example", "http://localhostx:1", ""] { assert !is_dev("1", origin) }
+    for setting in ["", "0", "true"] { assert !is_dev(setting, "http://localhost:8820") }
+}
+
+test "going back after signing in" {
+    assert safe_back("/auth/view/?handle=a&slug=b") == "/auth/view/?handle=a&slug=b"
+    for bad in ["", "x", "//evil.example", "/\\evil.example", "https://evil.example", "/a b", "/a\nb"] { assert safe_back(bad) == "/" }
+}
+
+test "machines aren't readers" {
+    for bot in ["", " ", "Googlebot/2.1", "curl/8", "Mozilla/5.0 HeadlessChrome/140", "WhatsApp/2"] { assert is_bot(bot) }
+    assert !is_bot("Mozilla/5.0 (X11; Linux x86_64) Chrome/140 Safari/537.36")
+}
+
+test "where readers come from" {
+    assert referrer_of("", "ada.pages.example", "vpages.example") == .Some("")
+    assert referrer_of("https://www.news.example/a", "ada.pages.example", "vpages.example") == .Some("news.example")
+    assert referrer_of("https://ada.pages.example/x", "ada.pages.example", "vpages.example") is .None
+    assert referrer_of("https://vpages.example/auth/view/", "ada.pages.example", "vpages.example") == .Some("")
+}
+
+test "pages as their address names them" {
+    assert page_path("", true) == "/" && page_path("docs", true) == "/docs/" && page_path("a.html", false) == "/a.html"
+    let long: str = ""
+    for _ in 0..200 { long.push("\u{e9}") }
+    assert page_path(long, false).len() <= 240
+}
+
+priv fn kind_of_picture(data: [u8]) -> str { try { picture_type(data)? } catch { Refused { .. } => "" } }
+
+test "pictures" {
+    assert kind_of_picture(std.bytes.of_str("GIF89a...")) == "image/gif"
+    assert kind_of_picture(std.bytes.of_str("RIFF1234WEBPVP8 ")) == "image/webp"
+    assert kind_of_picture([0xff, 0xd8, 0xff, 0xe0]) == "image/jpeg"
+    for bad in ["", "<svg xmlns='http://www.w3.org/2000/svg'/>", "RIFF1234WAVE", "GIF"] { assert kind_of_picture(std.bytes.of_str(bad)) == "" }
+}
+
+test "what the sign-in server says counts only when it is sure" {
+    let yes = claims_of("s", parsed("{\"email\":\" Ada@Example.com \",\"email_verified\":true,\"name\":\"Ada\\n L\",\"preferred_username\":\"ada\"}") ?? std.json.Value.Null)
+    assert yes.email == "ada@example.com" && yes.name == "Ada L" && yes.username == "ada"
+    for no in ["{\"email\":\"a@b.co\"}", "{\"email\":\"a@b.co\",\"email_verified\":false}", "{\"email\":\"a@b.co\",\"email_verified\":\"true\"}", "{\"email\":\"nope\",\"email_verified\":true}"] { assert claims_of("s", parsed(no) ?? std.json.Value.Null).email == "" }
+}
+
+test "a path to look at stays in its project" {
+    assert view_path("a", "")? == "/a/" && view_path("a", "docs/")? == "/a/docs/" && view_path("a", "/a/x.html")? == "/a/x.html" && view_path("a", "/docs/")? == "/a/docs/"
+    for bad in ["../x", "a//b", "a b", "%2e%2e/x"] { assert (try view_path("a", bad)).ok() is .None }
+}

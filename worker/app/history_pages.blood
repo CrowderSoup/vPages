@@ -1,0 +1,111 @@
+/// The History tab: the last five versions, the ones that are kept, and looking at one. Everything works as plain links and
+/// forms; history.js puts the same in dialogs.
+namespace vpages
+
+@derive(artery.Template)
+@artery.html(r##"<li class="ver" data-version="{id}" data-iso="{iso}" data-date="{date}" data-live="{live_word}">
+<a class="ver-thumb" href="/projects/{slug}/history/{id}/" data-look aria-label="Preview the version from {date}">{thumb}</a>
+<div><div class="ver-when">{#if by_name}{title}{#if unnamed}{time}{/if}{:else}{time}{/if}{#if live}<span class="chip">Live now</span>{/if}{#if marked}<span class="chip copper">Kept{#if named}: {name}{/if}</span>{/if}</div>
+<div class="ver-what">{#if by_name}{time} · {size}{:else}{#if restored}You restored the version from {from}{:else}{#if !moved}Published by {/if}{by} · {what}{/if}{/if}</div>
+<details><summary>What changed</summary><ul>{#if none}<li>Nothing. The files are the same as before.</li>{/if}{#each changed as p}<li>Changed <code>{p}</code></li>{/each}{#each added as p}<li>Added <code>{p}</code></li>{/each}{#each removed as p}<li>Removed <code>{p}</code></li>{/each}</ul></details>
+{#if last}<p class="hint">Goes away with the next publish, unless you keep it.</p>{/if}</div>
+<div class="ver-side">{#if kept}{#if by_name}<a class="btn-sm quiet" href="/projects/{slug}/history/{id}/drop/" data-drop>Stop keeping</a>{:else}<form method="post" action="/projects/{slug}/history/{id}/drop/"><button class="btn-sm quiet" type="submit">Stop keeping</button></form>{/if}{:else}<a class="btn-sm quiet" href="/projects/{slug}/history/{id}/keep/" data-keep>Keep</a>{/if}{#if !live}<form method="post" action="/projects/{slug}/history/{id}/restore/" data-restore><button class="btn-sm quiet" type="submit">Restore</button></form>{/if}</div></li>"##)
+pub struct VersionRow { pub id: i64, pub slug: str, pub iso: str, pub date: str, pub time: Moment, pub live: bool, pub live_word: str, pub thumb: Thumb, pub by_name: bool, pub title: str, pub unnamed: bool, pub marked: bool, pub named: bool, pub name: str, pub size: str, pub restored: bool, pub from: Moment, pub moved: bool, pub by: str, pub what: str, pub none: bool, pub changed: Vec<str>, pub added: Vec<str>, pub removed: Vec<str>, pub last: bool, pub kept: bool }
+
+/// A time that history.js says in the reader's own way: "Today, 4:12 PM". `size` "small" is for the middle of a sentence.
+@derive(artery.Template)
+@artery.html(r##"<time data-when="{size}" datetime="{iso}">{date}</time>"##)
+pub struct Moment { pub size: str, pub iso: str, pub date: str }
+
+priv fn moment(at: i64, size: str) -> Moment { Moment { size: size.clone(), iso: iso(at), date: long_date(at) } }
+
+@derive(artery.Template)
+@artery.html(r##"<div class="detail-wide stack" id="history"><section class="card panel"><h2>Recent versions</h2><p class="muted">{#if single}Each time this page is published, the version before it shows up here, so you can go back.{:else}The last five are here. Restoring one brings back its files. The title, address and sharing stay as they are now.{/if}</p><ul class="ver-list">{#each recent as v}{v}{/each}</ul></section>
+{#if any_old}<section class="card panel"><h2>Kept</h2><p class="muted">Older versions you chose to keep. They stay until you say otherwise.</p><ul class="ver-list">{#each old as v}{v}{/each}</ul></section>{/if}
+{#if any_kept}<p class="hint">The live version and the ones you keep count toward your storage. Other recent versions don't. You're using {used} of {most}.</p>{/if}</div>
+<dialog class="ver-ask" id="ask-restore" aria-labelledby="ask-restore-h"><form method="post" action="/"><h2 id="ask-restore-h">Restore this version?</h2><p>The page goes back to how it was <time data-when="at"></time>. Anyone with access sees it right away.</p><p>The version that's live now stays in the list, so you can undo this.</p><div class="ver-acts"><button class="btn quiet" type="button" data-close>Cancel</button><button class="btn" type="submit">Restore</button></div></form></dialog>
+<dialog class="ver-ask" id="ask-keep" aria-labelledby="ask-keep-h"><form method="post" action="/"><h2 id="ask-keep-h">Keep this version</h2><p>It stays until you say otherwise, however often the page is published.</p><label>Name, if you like<input name="name" maxlength="60" placeholder="Before the redesign" autocomplete="off"></label><div class="ver-acts"><button class="btn quiet" type="button" data-close>Cancel</button><button class="btn" type="submit">Keep</button></div></form></dialog>
+<dialog class="ver-ask" id="ask-drop" aria-labelledby="ask-drop-h"><form method="post" action="/"><h2 id="ask-drop-h">Delete this version?</h2><p>It isn't one of the last five, so it goes away for good when you stop keeping it.</p><div class="ver-acts"><button class="btn quiet" type="button" data-close>Cancel</button><button class="btn" type="submit">Delete it</button></div></form></dialog>
+<dialog class="ver-look" id="look" aria-label="Preview"><div class="look-bar"><div><b><time data-when="big"></time></b><span data-words></span></div><div class="look-acts"><button class="btn quiet" type="button" data-close>Close</button><button class="btn" type="button" data-look-restore>Restore</button></div></div><iframe sandbox="allow-scripts allow-forms allow-popups allow-modals" title="The page"></iframe></dialog>"##)
+pub struct HistoryTab { pub single: bool, pub recent: Vec<VersionRow>, pub any_old: bool, pub old: Vec<VersionRow>, pub any_kept: bool, pub used: str, pub most: str }
+
+priv fn names_at(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in list_at(v, key) ?? [] { if i is .Str { value } { out.push(value.clone()) } }
+    out
+}
+
+/// "2 files changed, 1 added"
+pub fn change_summary(first: bool, changed: u64, added: u64, removed: u64) -> str {
+    if first { return "First version" }
+    let out: Vec<str> = []
+    for k in [(changed, "changed"), (added, "added"), (removed, "removed")] {
+        if k.0 == 0 { continue }
+        out.push(if out.len() == 0 { "${k.0} ${if k.0 == 1 { "file" } else { "files" }} ${k.1}" } else { "${k.0} ${k.1}" })
+    }
+    if out.len() == 0 { "No files changed" } else { std.text.join(out, ", ") }
+}
+
+pub fn history_tab(c: Ctx, p: ProjectRow) -> artery.SafeHtml needs { Db } fails { artery.BindingError } {
+    let recent: Vec<VersionRow> = []
+    let old: Vec<VersionRow> = []
+    let any_kept = false
+    for r in version_rows(p.id)? {
+        let v = parsed(r.text("changes")) ?? std.json.Value.Null
+        let changed = names_at(v, "changed")
+        let added = names_at(v, "added")
+        let removed = names_at(v, "removed")
+        let at = r.int("made_at")
+        let kept = r.int("kept") == 1
+        let is_recent = r.int("recent") == 1
+        let live = r.int("live") == 1
+        let name = r.text("name")
+        // Not published by anyone here: what the page was when vPages moved, so it says that instead.
+        let moved = r.text("client") == MOVED
+        any_kept = any_kept || kept
+        let thumb = thumb_at(p, r.text("picture_key"), "/projects/${p.slug}/history/${r.int("id")}/picture/")
+        let row = VersionRow { id: r.int("id"), slug: p.slug.clone(), iso: iso(at), date: long_date(at), time: moment(at, if !is_recent && name.len() == 0 { "small" } else { "big" }), live, live_word: if live { "1" } else { "" }, thumb, by_name: !is_recent, title: if name.len() > 0 { name.clone() } else { "Version from " }, unnamed: name.len() == 0, marked: kept && is_recent, named: name.len() > 0, name, size: file_size(r.int("bytes")), restored: !r.is_null("restored_from"), from: moment(r.int("restored_at"), "small"), moved, by: if r.text("client").len() > 0 { r.text("client") } else { "you" }, what: if moved { files_words(r.int("files")) } else { change_summary(r.int("number") == 1, changed.len(), added.len(), removed.len()) }, none: changed.len() + added.len() + removed.len() == 0, changed, added, removed, last: recent.len() == 4 && !kept, kept }
+        if is_recent { recent.push(row) } else { old.push(row) }
+    }
+    artery.render(HistoryTab { single: recent.len() + old.len() == 1, recent, any_old: old.len() > 0, old, any_kept, used: file_size(stored(c.person)?), most: file_size(MAX_PERSON) })
+}
+
+// --- One version, without scripts ------------------------------------------------------------------------------------
+
+@derive(artery.Template)
+@artery.html(r##"<div class="look-page"><div class="look-bar"><div><b>{time}</b><span>{words}</span></div><div class="look-acts"><a class="btn quiet" href="/projects/{slug}/?tab=history">Close</a>{#if !live}<form method="post" action="/projects/{slug}/history/{id}/restore/"><button class="btn" type="submit">Restore</button></form>{/if}</div></div><iframe src="{url}" sandbox="allow-scripts allow-forms allow-popups allow-modals" title="The page"></iframe></div>"##)
+pub struct LookPage { pub time: Moment, pub words: str, pub slug: str, pub live: bool, pub id: i64, pub url: str }
+
+@derive(artery.Template)
+@artery.html(r##"<section class="card panel narrow"><h1>Keep this version</h1><p class="muted">It stays until you say otherwise, however often the page is published.</p><form class="stack" method="post" action="/projects/{slug}/history/{id}/keep/"><label class="field"><span>Name, if you like</span><input name="name" maxlength="60" placeholder="Before the redesign" autocomplete="off"></label><div class="actions"><button class="btn" type="submit">Keep</button><a class="btn quiet" href="/projects/{slug}/?tab=history">Cancel</a></div></form></section>"##)
+pub struct KeepPage { pub slug: str, pub id: i64 }
+
+@derive(artery.Template)
+@artery.html(r##"<section class="card panel narrow"><h1>Delete this version?</h1><p class="muted">It isn't one of the last five, so it goes away for good when you stop keeping it.</p><form method="post" action="/projects/{slug}/history/{id}/drop/" class="actions"><button class="btn solid-danger" type="submit">Delete it</button><a class="btn quiet" href="/projects/{slug}/?tab=history">Cancel</a></form></section>"##)
+pub struct DropPage { pub slug: str, pub id: i64 }
+
+/// /projects/<slug>/history/<id>/ shows a version, .../picture/ is what it looked like, .../keep/ and .../drop/ ask before they do it. For history.js the first
+/// one only says where the version is.
+pub fn history_get(c: Ctx, d: Desk, p: ProjectRow, id: i64, what: str) -> artery.Response needs { Db, artery.RequestData, artery.Crypto, artery.Vars } fails { Refused, artery.BindingError } {
+    let rows = Db.query("SELECT made_at, picture_key FROM versions WHERE id = ? AND project = ? AND number > 0 AND dropped_at = 0", [int(id), text(p.id)])?
+    if rows.len() != 1 { return missing_page(c) }
+    match what {
+        "keep" => return framed(c, d, PageLook { title: "Keep a version · vPages" }, artery.render(KeepPage { slug: p.slug.clone(), id })),
+        "drop" => return framed(c, d, PageLook { title: "Delete a version · vPages" }, artery.render(DropPage { slug: p.slug.clone(), id })),
+        "picture" => return if rows[0].is_null("picture_key") { missing_page(c) } else { picture_file(c, rows[0].text("picture_key"), "image/jpeg") },
+        "" => {}
+        _ => return missing_page(c),
+    }
+    let url = version_link(c, p.id, id)?
+    if (c.req.header("accept") ?? "").contains("application/json") {
+        let o = Obj.new()
+        o.text("url", url)
+        let res = artery.Response.json(200, o.done())
+        no_store(mut res)
+        return res
+    }
+    let live = Db.query("SELECT 1 AS yes FROM projects WHERE id = ? AND current = ?", [text(p.id), int(id)])?.len() == 1
+    look_page(c, artery.render(LookPage { time: moment(rows[0].int("made_at"), "big"), words: look_words(live), slug: p.slug.clone(), live, id, url }))
+}
+
+priv fn look_words(live: bool) -> str { if live { "This is the version that's live now." } else { "Only you can see this preview. The live page hasn't changed." } }

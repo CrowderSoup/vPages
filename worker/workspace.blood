@@ -1,0 +1,2 @@
+// app/ is vPages. .artery/ is written by artery (copies of the framework, and the Worker's entry).
+Workspace { members: ["app", "vendor/vsuite", ".artery/artery", ".artery/artery_host", ".artery/worker"] }
