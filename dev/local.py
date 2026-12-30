@@ -126,7 +126,7 @@ def stop_chrome():
 
 
 def open_guard():
-    """Marks the local database opened, as move/open.py does after verify. Tests of being closed skip this."""
+    """Marks the local database opened for tests."""
     sql("INSERT OR IGNORE INTO move_guard (id, opened_at) VALUES (1, '2026-01-01T00:00:00.000000Z')")
 
 

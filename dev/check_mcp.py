@@ -338,7 +338,7 @@ def check_oauth(ada, bob):
 
 def check_protocol(ada):
     app = App(ada)
-    ref = json.load(open(f"{ROOT}/dev/django_tools.json"))
+    ref = json.load(open(f"{ROOT}/dev/mcp_tools.json"))
     here = f"http://<your-handle>.{PAGES}/"
     listed = {t["name"]: t for t in app.rpc("tools/list").json["result"]["tools"]}
     for t in ref:

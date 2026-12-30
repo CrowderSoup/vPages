@@ -2,7 +2,7 @@
 
 One Cloudflare Worker written in Blood with [blood-web](https://github.com/CrowderSoup/blood-web), a D1 database, and a private R2 bucket.
 
-It has publishing, versions, serving, private pages, uploads, sign-in, pictures of pages, the dashboard with History, stats and the waitlist, and MCP with its own OAuth server. `move/` brings the data over from the Django app: see [its README](move/README.md).
+It has publishing, versions, serving, private pages, uploads, sign-in, pictures of pages, the dashboard with History, stats and the waitlist, and MCP with its own OAuth server.
 
 ## Commands
 
@@ -17,9 +17,7 @@ python dev/check_pictures.py  # pictures of pages, also of pages that try to mis
 python dev/browser.py OUT  # clicks through the dashboard in Chrome, with pictures of every page in OUT
 python dev/check_mcp.py   # MCP and OAuth, on 8830. With the `mcp` package it runs the official client too
 VPAGES_CHECK_PORT=8840 python dev/check.py   # any of the three on another port, and the one after it
-python move/check_move.py  # the move from the Django app, with made-up data. Needs docker and the Django app's Python
-python move/rehearse.py   # one full rehearsal: move, open, publish/delete, close, back and compare
-python dev/check_cleanup.py  # clean-up bounds, errors, rechecks and age (also check_storage/atomic/secrets/export)
+python dev/check_cleanup.py  # clean-up bounds, errors, rechecks and age (also check_storage/atomic/secrets)
 python dev/oidc.py &      # a stand-in for the sign-in server, on 8821
 node dev/chrome.mjs &     # a stand-in for Browser Run, on 8822, with the Chrome that is installed
 npm run dev               # http://localhost:8820, and http://<handle>.localhost:8820
@@ -55,17 +53,15 @@ Don't let Cloudflare cache people's pages (no Workers Cache, no cache rule): who
 
 Stopping anywhere before 3 changes nothing for readers. The timer deletes what is left behind after an hour (never anything younger than a day), and bytes at least a day old after the last thing that used them is gone. Clean-up only touches listed prefixes, stops above 100 objects or 10%, rechecks before deleting, and never touches `exports/`.
 
-## Moving, opening and exports
+## Nightly exports
 
-Before the move is finalized `/` answers 503 with `Retry-After`, and the timer, clean-up and nightly export do nothing. `move/move.py open` runs full verification itself and writes the marker; `close` puts it back to 503 and jobs off before going back with `move/back.py`, and in one atomic D1 batch also creates BEFORE INSERT/UPDATE/DELETE guard triggers on every app table so a request that passed the Worker check before close cannot write afterwards. `reopen` drops exactly those triggers and clears the marker in one batch; both are idempotent. `dev/check_close.py` proves held requests, close under load, retries and R2 safety; `move/check_move.py` and `move/rehearse.py` cover the move, open, new writes, close, way back, reopening and live page comparison.
-
-The scheduled export at 03:00 UTC writes `exports/` in the bucket in `common/backup/FORMAT.md`. `move/restore.py` brings it all back from the backup into an empty D1 and bucket (`move/README.md`, "Back from the backup"), and `dev/check_export.py` checks that the same pages and permissions come out byte for byte.
+The scheduled export at 03:00 UTC writes `exports/` in the R2 bucket.
 
 ## Apps
 
 An app finds everything from `<origin>/mcp`: it registers itself, a person says yes at `/o/authorize/`, and it gets an access token for an hour and a refresh token for 30 days. A refresh gives a new access token and the same refresh token, whose 30 days start over, because several agents can share one connection. The access tokens before it keep their hour. A code that is used twice ends the connection. People see and disconnect their apps at `/_settings/mcp/`.
 
-`dev/django_tools.json` is what the Django app's `tools/list` said, for `dev/check_mcp.py` to compare with.
+`dev/mcp_tools.json` is the expected `tools/list` schema snapshot that `dev/check_mcp.py` compares against.
 
 ## Pictures of pages
 
