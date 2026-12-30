@@ -14,7 +14,7 @@ priv fn provider_of(email: str) -> str {
     }
 }
 
-priv fn may_try_query(c: Ctx, email: str) -> web.worker.Response {
+priv fn may_try_query(c: Ctx, email: str) -> web.worker.Step {
     let ip = c.hidden("waitlist-ip", c.req.header("cf-connecting-ip") ?? "")
     cf.d1_query(1u32, "DB", "INSERT INTO waitlist_attempts (ip, email, at) SELECT ?1, ?2, ?3 WHERE (SELECT COUNT(*) FROM waitlist_attempts WHERE ip = ?1 AND at > ?3 - 3600) < $IP_TRIES AND (?2 = '' OR (SELECT COUNT(*) FROM waitlist_attempts WHERE email = ?2 AND at > ?3 - 86400) < $EMAIL_TRIES) RETURNING id", [text(ip), text(email), int(c.now)])
 }
@@ -30,7 +30,7 @@ priv fn waitlist_page(c: Ctx, status: u16, title: str, words: str) -> cf.Respons
     res
 }
 
-priv fn is_admin_query(c: Ctx) -> web.worker.Response {
+priv fn is_admin_query(c: Ctx) -> web.worker.Step {
     cf.d1_query(1u32, "DB", "SELECT 1 AS yes FROM people WHERE id = ? AND admin = 1 AND off = 0", [int(c.person.id)])
 }
 
@@ -242,17 +242,17 @@ priv fn admin_post_seal(ctx: Ctx, dest: str, note: Note) -> (WaitlistState, Step
     (WaitlistState.AdminPostSeal { ctx: ctx.clone(), dest: dest.clone() }, step_call(say_next_action(ctx, [note.clone()], "")))
 }
 
-pub fn waitlist_step(move state: WaitlistState, status: u32, body: [u8]) -> (WaitlistState, Step) {
+pub fn waitlist_step(move state: WaitlistState, outcome: web.worker.Outcome) -> (WaitlistState, Step) {
     match move state {
         WaitlistState.Done => (WaitlistState.Done, step_reply(cf.Response.not_found())),
         WaitlistState.Honeypot { ctx } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (WaitlistState.Done, step_err(err)),
                 .Ok(_) => (WaitlistState.Done, step_reply(waitlist_page(ctx, 200, "Check your email.", "Open the confirmation link and that username is held for you. The link expires in two days."))),
             }
         },
         WaitlistState.JoinTry { ctx, raw_user, raw_email, email } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (WaitlistState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() != 1 {
@@ -270,7 +270,7 @@ pub fn waitlist_step(move state: WaitlistState, status: u32, body: [u8]) -> (Wai
             }
         },
         WaitlistState.JoinHeld { ctx, raw_user, raw_email, email, name } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (WaitlistState.Done, step_err(err)),
                 .Ok(rows) => {
                     let held = rows[0].clone()
@@ -287,7 +287,7 @@ pub fn waitlist_step(move state: WaitlistState, status: u32, body: [u8]) -> (Wai
             }
         },
         WaitlistState.JoinRand { ctx, email, name } => {
-            match cf.parse_bytes("crypto", status, body) {
+            match cf.parse_bytes("crypto", outcome) {
                 .Err(err) => (WaitlistState.Done, step_err(err)),
                 .Ok(b) => {
                     let key = b64(b)
@@ -297,7 +297,7 @@ pub fn waitlist_step(move state: WaitlistState, status: u32, body: [u8]) -> (Wai
             }
         },
         WaitlistState.JoinInsert { ctx, email, name, key } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (WaitlistState.Done, step_err(err)),
                 .Ok(made) => {
                     if made.len() != 1 {
@@ -310,7 +310,7 @@ pub fn waitlist_step(move state: WaitlistState, status: u32, body: [u8]) -> (Wai
             }
         },
         WaitlistState.JoinLetter { ctx, sub } => {
-            let (ns, st) = post_letter_step(move sub, status, body)
+            let (ns, st) = post_letter_step(move sub, outcome)
             match st {
                 PostLetterStep.Call { action } => (WaitlistState.JoinLetter { ctx, sub: ns }, step_call(action)),
                 PostLetterStep.Err { err } => (WaitlistState.Done, step_err(err)),
@@ -322,11 +322,11 @@ pub fn waitlist_step(move state: WaitlistState, status: u32, body: [u8]) -> (Wai
             }
         },
         WaitlistState.LandingErr { sub } => {
-            let (ns, st) = pages_step(move sub, status, body)
+            let (ns, st) = pages_step(move sub, outcome)
             (WaitlistState.LandingErr { sub: ns }, st)
         },
         WaitlistState.ConfirmUpdate { ctx, h } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (WaitlistState.Done, step_err(err)),
                 .Ok(done) => {
                     if done.len() == 1 {
@@ -338,7 +338,7 @@ pub fn waitlist_step(move state: WaitlistState, status: u32, body: [u8]) -> (Wai
             }
         },
         WaitlistState.ConfirmCheck { ctx } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (WaitlistState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (WaitlistState.Done, step_reply(waitlist_page(ctx, 400, "That link didn't work.", "This confirmation link doesn't work. Join the list again."))) }
@@ -349,7 +349,7 @@ pub fn waitlist_step(move state: WaitlistState, status: u32, body: [u8]) -> (Wai
             }
         },
         WaitlistState.AdminCheck { ctx } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (WaitlistState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (WaitlistState.Done, step_reply(missing_page(ctx))) }
@@ -362,18 +362,18 @@ pub fn waitlist_step(move state: WaitlistState, status: u32, body: [u8]) -> (Wai
             }
         },
         WaitlistState.AdminRows { ctx, q, status: st_text } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (WaitlistState.Done, step_err(err)),
                 .Ok(db_rows) => (WaitlistState.AdminVarInvite { ctx, q, status: st_text, db_rows }, step_var("INVITE_URL")),
             }
         },
         WaitlistState.AdminVarInvite { ctx, q, status: st_text, db_rows } => {
-            let invite_url = parse_var(status, body)
+            let invite_url = parse_var(outcome)
             let (sub, act) = desk_start(ctx.clone())
             (WaitlistState.AdminDesk { ctx, q, status: st_text, db_rows, invite_url, sub }, step_call(act))
         },
         WaitlistState.AdminDesk { ctx, q, status: st_text, db_rows, invite_url, sub } => {
-            let (ns, st) = desk_step(move sub, status, body)
+            let (ns, st) = desk_step(move sub, outcome)
             match st {
                 DeskStep.Call { action } => (WaitlistState.AdminDesk { ctx, q, status: st_text, db_rows, invite_url, sub: ns }, step_call(action)),
                 DeskStep.Err { err } => (WaitlistState.Done, step_err(err)),
@@ -381,7 +381,7 @@ pub fn waitlist_step(move state: WaitlistState, status: u32, body: [u8]) -> (Wai
             }
         },
         WaitlistState.AdminPostCheck { ctx, f, id, what } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (WaitlistState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (WaitlistState.Done, step_reply(missing_page(ctx))) }
@@ -392,7 +392,7 @@ pub fn waitlist_step(move state: WaitlistState, status: u32, body: [u8]) -> (Wai
         },
         WaitlistState.AdminPostListed { ctx, f, id, what } => {
             let dest = admin_url(short_query(f.get("q")), f.get("status"))
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (WaitlistState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() != 1 { return admin_post_seal(ctx, dest, Note { level: "error", words: "That waitlist row is gone." }) }
@@ -435,7 +435,7 @@ pub fn waitlist_step(move state: WaitlistState, status: u32, body: [u8]) -> (Wai
             }
         },
         WaitlistState.AdminPostRun { ctx, dest, note, need_invite_url, email, username } => {
-            match cf.parse_ok("DB", status, body) {
+            match cf.parse_ok("DB", outcome) {
                 .Err(err) => (WaitlistState.Done, step_err(err)),
                 .Ok(_) => {
                     if need_invite_url { return (WaitlistState.AdminPostVarInvite { ctx, dest, email, username }, step_var("INVITE_URL")) }
@@ -444,12 +444,12 @@ pub fn waitlist_step(move state: WaitlistState, status: u32, body: [u8]) -> (Wai
             }
         },
         WaitlistState.AdminPostVarInvite { ctx, dest, email, username } => {
-            let url = parse_var(status, body)
+            let url = parse_var(outcome)
             let note = Note { words: "Marked $email as invited. Now make the invitation at the sign-in server, with the username $username.", href: url.clone(), label: if url.len() > 0 { "Open it" } else { "" } }
             admin_post_seal(ctx, dest, note)
         },
         WaitlistState.AdminPostLock { ctx, dest, account, handle } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (WaitlistState.Done, step_err(err)),
                 .Ok(done) => {
                     if done.len() != 1 { return admin_post_seal(ctx, dest, Note { level: "error", words: "$handle is an admin. That is changed on the command line first." }) }
@@ -459,13 +459,13 @@ pub fn waitlist_step(move state: WaitlistState, status: u32, body: [u8]) -> (Wai
             }
         },
         WaitlistState.AdminPostDelSess { ctx, dest, handle } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (WaitlistState.Done, step_err(err)),
                 .Ok(_) => admin_post_seal(ctx, dest, Note { words: "Locked $handle." }),
             }
         },
         WaitlistState.AdminPostSeal { ctx, dest } => {
-            match cf.parse_bytes("crypto", status, body) {
+            match cf.parse_bytes("crypto", outcome) {
                 .Err(err) => (WaitlistState.Done, step_err(err)),
                 .Ok(sealed_bytes) => {
                     let res = go(dest)

@@ -1,15 +1,6 @@
 Lock {
   deps: [
     LockedDep {
-      name: "cf"
-      url: "https://github.com/CrowderSoup/blood-web.git"
-      version: "0.1.0"
-      commit: "affe1f2812357aa904e91b591cc4f3028c6245ae"
-      hash: "blake3:719e592ab688f23467d0e81d2cbb0a8b1f3c1d7ada5294922e843565677af41d"
-      path: "pkg/cf"
-      deps: ["web"]
-    }
-    LockedDep {
       name: "motion"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -20,10 +11,10 @@ Lock {
     }
     LockedDep {
       name: "web"
-      url: "https://github.com/CrowderSoup/blood-web.git"
+      url: "https://github.com/anomalyco/blood-web.git"
       version: "0.1.0"
-      commit: "affe1f2812357aa904e91b591cc4f3028c6245ae"
-      hash: "blake3:8793a4a8d059846dee35f032b81c948be504e95fb08e6d68f12db362f335e183"
+      commit: "35f0f90ccf02c1cb8af679c9c0a38637caad9256"
+      hash: "blake3:6a99ed38eeff705efc9800a32d1830d995a6dd0b5700ac4ca4baae3413a42b73"
       path: "pkg/web"
       deps: ["motion"]
     }

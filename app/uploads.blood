@@ -8,7 +8,7 @@ const MAX_OPEN: i64 = 40
 // --- Reusable sub-machine: create_upload ---
 
 pub enum CreateUploadStep {
-    Call { action: web.worker.Response },
+    Call { action: web.worker.Step },
     Done { obj: Obj },
     Refused { why: str },
     Err { err: cf.BindingError },
@@ -20,20 +20,20 @@ pub enum CreateUploadState {
     Insert { ctx: Ctx, raw: str, id: str },
 }
 
-pub fn create_upload_start(ctx: Ctx) -> (CreateUploadState, web.worker.Response) {
+pub fn create_upload_start(ctx: Ctx) -> (CreateUploadState, web.worker.Step) {
     (CreateUploadState.RandRaw { ctx: ctx.clone() }, cf.crypto_random(1u32, 32))
 }
 
-pub fn create_upload_step(move state: CreateUploadState, status: u32, body: [u8]) -> (CreateUploadState, CreateUploadStep) {
+pub fn create_upload_step(move state: CreateUploadState, outcome: web.worker.Outcome) -> (CreateUploadState, CreateUploadStep) {
     match move state {
         CreateUploadState.RandRaw { ctx } => {
-            match cf.parse_bytes("crypto", status, body) {
+            match cf.parse_bytes("crypto", outcome) {
                 .Err(err) => (CreateUploadState.RandRaw { ctx }, CreateUploadStep.Err { err }),
                 .Ok(b) => (CreateUploadState.RandId { ctx, raw: b64(b) }, CreateUploadStep.Call { action: cf.crypto_random(1u32, 16) }),
             }
         },
         CreateUploadState.RandId { ctx, raw } => {
-            match cf.parse_bytes("crypto", status, body) {
+            match cf.parse_bytes("crypto", outcome) {
                 .Err(err) => (CreateUploadState.RandId { ctx, raw }, CreateUploadStep.Err { err }),
                 .Ok(b) => {
                     let id = uuid_from_bytes(b)
@@ -43,7 +43,7 @@ pub fn create_upload_step(move state: CreateUploadState, status: u32, body: [u8]
             }
         },
         CreateUploadState.Insert { ctx, raw, id } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (CreateUploadState.Insert { ctx, raw, id }, CreateUploadStep.Err { err }),
                 .Ok(made) => {
                     if made.len() != 1 {
@@ -85,10 +85,10 @@ pub fn end_upload_start(ctx: Ctx) -> (UploadRouteState, Step) {
     (UploadRouteState.EndUpdate { id, size, sha }, step_call(q))
 }
 
-pub fn upload_route_step(move state: UploadRouteState, status: u32, body: [u8]) -> (UploadRouteState, Step) {
+pub fn upload_route_step(move state: UploadRouteState, outcome: web.worker.Outcome) -> (UploadRouteState, Step) {
     match move state {
         UploadRouteState.BeginLookup { ctx } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (UploadRouteState.BeginLookup { ctx }, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (UploadRouteState.BeginLookup { ctx }, step_reply(cf.Response.not_found())) }
@@ -97,7 +97,7 @@ pub fn upload_route_step(move state: UploadRouteState, status: u32, body: [u8]) 
             }
         },
         UploadRouteState.BeginRand { ctx, id } => {
-            match cf.parse_bytes("crypto", status, body) {
+            match cf.parse_bytes("crypto", outcome) {
                 .Err(err) => (UploadRouteState.BeginRand { ctx, id }, step_err(err)),
                 .Ok(b) => {
                     let key = "uploads/$id/${uuid_from_bytes(b)}"
@@ -107,7 +107,7 @@ pub fn upload_route_step(move state: UploadRouteState, status: u32, body: [u8]) 
             }
         },
         UploadRouteState.BeginRecord { id, key } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (UploadRouteState.BeginRecord { id, key }, step_err(err)),
                 .Ok(_) => {
                     let o = Obj.new()
@@ -119,7 +119,7 @@ pub fn upload_route_step(move state: UploadRouteState, status: u32, body: [u8]) 
             }
         },
         UploadRouteState.EndUpdate { id, size, sha } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (UploadRouteState.EndUpdate { id, size, sha }, step_err(err)),
                 .Ok(done) => {
                     if done.len() != 1 { return (UploadRouteState.EndUpdate { id, size, sha }, step_reply(cf.Response.not_found())) }

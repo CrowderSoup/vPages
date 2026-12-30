@@ -19,8 +19,8 @@ priv fn parse_oidc_server(issuer: str, v: std.json.Value) -> Result<OidcServer, 
     .Ok(s)
 }
 
-priv fn parse_fetch_json(url: str, status: u32, body: [u8]) -> Result<std.json.Value, Refused> {
-    match cf.parse_fetch(status, body) {
+priv fn parse_fetch_json(url: str, outcome: web.worker.Outcome) -> Result<std.json.Value, Refused> {
+    match cf.parse_fetch(outcome) {
         .Err(err) => .Err(Refused { why: err.reason }),
         .Ok(res) => {
             if res.status != 200 { return .Err(Refused { why: "$url answered ${res.status}" }) }
@@ -92,7 +92,7 @@ priv fn validate_id_token_claims(v: std.json.Value, issuer: str, client: str, no
 const KNOWN_PERSON_SQL: str = "UPDATE people SET email = CASE WHEN ?2 != '' THEN ?2 ELSE email END, name = CASE WHEN ?3 != '' THEN ?3 ELSE name END WHERE sub = ?1 RETURNING id, off"
 
 pub enum PersonForStep {
-    Call { action: web.worker.Response },
+    Call { action: web.worker.Step },
     Done { id: Option<i64> },
     Refused { why: str },
     Err { err: cf.BindingError },
@@ -109,7 +109,7 @@ pub enum PersonForState {
     FinalKnown,
 }
 
-pub fn person_for_start(ctx: Ctx, who: Claims) -> (PersonForState, web.worker.Response) {
+pub fn person_for_start(ctx: Ctx, who: Claims) -> (PersonForState, web.worker.Step) {
     let q = cf.d1_query(1u32, "DB", KNOWN_PERSON_SQL, [text(who.sub.clone()), text(who.email.clone()), text(who.name.clone())])
     (PersonForState.Existing { ctx: ctx.clone(), who: who.clone() }, q)
 }
@@ -124,11 +124,11 @@ priv fn start_handles(ctx: Ctx, who: Claims) -> (PersonForState, PersonForStep) 
     (PersonForState.TryHandleKnown { ctx: ctx.clone(), who: who.clone(), handles, idx: 0 }, PersonForStep.Call { action: q })
 }
 
-pub fn person_for_step(move state: PersonForState, status: u32, body: [u8]) -> (PersonForState, PersonForStep) {
+pub fn person_for_step(move state: PersonForState, outcome: web.worker.Outcome) -> (PersonForState, PersonForStep) {
     match move state {
         PersonForState.Done => (PersonForState.Done, PersonForStep.Done { id: .None }),
         PersonForState.Existing { ctx, who } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (PersonForState.Done, PersonForStep.Err { err }),
                 .Ok(existing) => {
                     if existing.len() == 1 {
@@ -144,7 +144,7 @@ pub fn person_for_step(move state: PersonForState, status: u32, body: [u8]) -> (
             }
         },
         PersonForState.SameEmail { ctx, who } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (PersonForState.Done, PersonForStep.Err { err }),
                 .Ok(same) => {
                     if same.len() == 0 { return start_handles(ctx, who) }
@@ -154,7 +154,7 @@ pub fn person_for_step(move state: PersonForState, status: u32, body: [u8]) -> (
             }
         },
         PersonForState.UnlinkedEmail { ctx, who, same_len } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (PersonForState.Done, PersonForStep.Err { err }),
                 .Ok(unlinked) => {
                     if same_len == 1 && unlinked.len() == 1 {
@@ -168,7 +168,7 @@ pub fn person_for_step(move state: PersonForState, status: u32, body: [u8]) -> (
         },
         PersonForState.LinkUpdate { ctx, who } => {
             let _ = (ctx, who)
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (PersonForState.Done, PersonForStep.Err { err }),
                 .Ok(linked) => {
                     if linked.len() == 1 {
@@ -180,7 +180,7 @@ pub fn person_for_step(move state: PersonForState, status: u32, body: [u8]) -> (
             }
         },
         PersonForState.TryHandleKnown { ctx, who, handles, idx } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (PersonForState.Done, PersonForStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() == 1 {
@@ -194,7 +194,7 @@ pub fn person_for_step(move state: PersonForState, status: u32, body: [u8]) -> (
             }
         },
         PersonForState.TryHandleInsert { ctx, who, handles, idx } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (PersonForState.Done, PersonForStep.Err { err }),
                 .Ok(made) => {
                     if made.len() == 1 { return (PersonForState.Done, PersonForStep.Done { id: .Some(made[0].int("id")) }) }
@@ -208,7 +208,7 @@ pub fn person_for_step(move state: PersonForState, status: u32, body: [u8]) -> (
             }
         },
         PersonForState.FinalKnown => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (PersonForState.Done, PersonForStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() == 1 {
@@ -284,15 +284,15 @@ pub fn logout_start(ctx: Ctx) -> (SigninState, Step) {
     (SigninState.Done, step_reply(res))
 }
 
-pub fn signin_step(move state: SigninState, status: u32, body: [u8]) -> (SigninState, Step) {
+pub fn signin_step(move state: SigninState, outcome: web.worker.Outcome) -> (SigninState, Step) {
     match move state {
         SigninState.Done => (SigninState.Done, step_reply(cf.Response.not_found())),
         SigninState.LoginVarIssuer { ctx, back } => {
-            let issuer = parse_var(status, body)
+            let issuer = parse_var(outcome)
             (SigninState.LoginFetchDisc { ctx, back, issuer: issuer.clone() }, step_fetch(cf.Request { url: "$issuer/.well-known/openid-configuration" }))
         },
         SigninState.LoginFetchDisc { ctx, back, issuer } => {
-            let v = match parse_fetch_json("$issuer/.well-known/openid-configuration", status, body) {
+            let v = match parse_fetch_json("$issuer/.well-known/openid-configuration", outcome) {
                 .Ok(v) => v,
                 .Err(Refused { why }) => return (SigninState.Done, step_reply(trouble(ctx, why))),
             }
@@ -303,11 +303,11 @@ pub fn signin_step(move state: SigninState, status: u32, body: [u8]) -> (SigninS
             (SigninState.LoginVarClient { ctx, back, srv }, step_var("OIDC_CLIENT_ID"))
         },
         SigninState.LoginVarClient { ctx, back, srv } => {
-            let client = parse_var(status, body)
+            let client = parse_var(outcome)
             (SigninState.LoginRand { ctx, back, srv, client }, step_random(96))
         },
         SigninState.LoginRand { ctx, back, srv, client } => {
-            match cf.parse_bytes("crypto", status, body) {
+            match cf.parse_bytes("crypto", outcome) {
                 .Err(err) => (SigninState.Done, step_err(err)),
                 .Ok(b) => {
                     let st = b64(b[0..32])
@@ -327,7 +327,7 @@ pub fn signin_step(move state: SigninState, status: u32, body: [u8]) -> (SigninS
             }
         },
         SigninState.LoginSeal { ctx, res } => {
-            match cf.parse_bytes("crypto", status, body) {
+            match cf.parse_bytes("crypto", outcome) {
                 .Err(err) => (SigninState.Done, step_err(err)),
                 .Ok(sealed_bytes) => {
                     res.headers.add("set-cookie", cookie(trip_cookie(ctx), b64(sealed_bytes), "/", TRIP_SECONDS, ctx.secure()))
@@ -337,7 +337,7 @@ pub fn signin_step(move state: SigninState, status: u32, body: [u8]) -> (SigninS
             }
         },
         SigninState.CbOpenTrip { ctx } => {
-            let trip_str = match cf.parse_bytes("crypto", status, body) {
+            let trip_str = match cf.parse_bytes("crypto", outcome) {
                 .Ok(b) => std.text.from_utf8_lossy(b),
                 .Err(_) => "",
             }
@@ -352,11 +352,11 @@ pub fn signin_step(move state: SigninState, status: u32, body: [u8]) -> (SigninS
             (SigninState.CbVarIssuer { ctx, trip }, step_var("ISSUER"))
         },
         SigninState.CbVarIssuer { ctx, trip } => {
-            let issuer = parse_var(status, body)
+            let issuer = parse_var(outcome)
             (SigninState.CbFetchDisc { ctx, trip, issuer: issuer.clone() }, step_fetch(cf.Request { url: "$issuer/.well-known/openid-configuration" }))
         },
         SigninState.CbFetchDisc { ctx, trip, issuer } => {
-            let v = match parse_fetch_json("$issuer/.well-known/openid-configuration", status, body) {
+            let v = match parse_fetch_json("$issuer/.well-known/openid-configuration", outcome) {
                 .Ok(v) => v,
                 .Err(Refused { why }) => return cb_refused(ctx, why),
             }
@@ -368,11 +368,11 @@ pub fn signin_step(move state: SigninState, status: u32, body: [u8]) -> (SigninS
             (SigninState.CbVarClient { ctx, trip, srv }, step_var("OIDC_CLIENT_ID"))
         },
         SigninState.CbVarClient { ctx, trip, srv } => {
-            let client = parse_var(status, body)
+            let client = parse_var(outcome)
             (SigninState.CbVarSecret { ctx, trip, srv, client }, step_var("OIDC_CLIENT_SECRET"))
         },
         SigninState.CbVarSecret { ctx, trip, srv, client } => {
-            let secret = parse_var(status, body)
+            let secret = parse_var(outcome)
             let headers = cf.Headers.new()
             headers.set("content-type", "application/x-www-form-urlencoded")
             headers.set("accept", "application/json")
@@ -381,7 +381,7 @@ pub fn signin_step(move state: SigninState, status: u32, body: [u8]) -> (SigninS
             (SigninState.CbFetchToken { ctx, trip, srv, client }, step_fetch(req))
         },
         SigninState.CbFetchToken { ctx, trip, srv, client } => {
-            let given = match parse_fetch_json(srv.token, status, body) {
+            let given = match parse_fetch_json(srv.token, outcome) {
                 .Ok(v) => v,
                 .Err(Refused { why }) => return cb_refused(ctx, why),
             }
@@ -390,7 +390,7 @@ pub fn signin_step(move state: SigninState, status: u32, body: [u8]) -> (SigninS
             (SigninState.CbFetchJwks { ctx, trip, srv: srv.clone(), client, id_token, access_token }, step_fetch(cf.Request { url: srv.jwks.clone() }))
         },
         SigninState.CbFetchJwks { ctx, trip, srv, client, id_token, access_token } => {
-            let keys = match parse_fetch_json(srv.jwks, status, body) {
+            let keys = match parse_fetch_json(srv.jwks, outcome) {
                 .Ok(v) => v,
                 .Err(Refused { why }) => return cb_refused(ctx, why),
             }
@@ -402,7 +402,7 @@ pub fn signin_step(move state: SigninState, status: u32, body: [u8]) -> (SigninS
             (SigninState.CbVerifyJwt { ctx, trip, srv, client, access_token, payload: pj.payload }, step_call(act))
         },
         SigninState.CbVerifyJwt { ctx, trip, srv, client, access_token, payload } => {
-            match cf.parse_bool("crypto", status, body) {
+            match cf.parse_bool("crypto", outcome) {
                 .Err(err) => return (SigninState.Done, step_err(err)),
                 .Ok(ok) => {
                     if !ok { return cb_refused(ctx, "the ID token's signature is wrong") }
@@ -418,7 +418,7 @@ pub fn signin_step(move state: SigninState, status: u32, body: [u8]) -> (SigninS
             }
         },
         SigninState.CbFetchUserinfo { ctx, trip, sub } => {
-            let about = match parse_fetch_json("userinfo", status, body) {
+            let about = match parse_fetch_json("userinfo", outcome) {
                 .Ok(v) => v,
                 .Err(Refused { why }) => return cb_refused(ctx, why),
             }
@@ -428,7 +428,7 @@ pub fn signin_step(move state: SigninState, status: u32, body: [u8]) -> (SigninS
             (SigninState.CbPersonFor { ctx, back, sub: p_sub }, step_call(act))
         },
         SigninState.CbPersonFor { ctx, back, sub } => {
-            let (ns, st) = person_for_step(move sub, status, body)
+            let (ns, st) = person_for_step(move sub, outcome)
             match st {
                 PersonForStep.Call { action } => (SigninState.CbPersonFor { ctx, back, sub: ns }, step_call(action)),
                 PersonForStep.Err { err } => (SigninState.Done, step_err(err)),
@@ -443,7 +443,7 @@ pub fn signin_step(move state: SigninState, status: u32, body: [u8]) -> (SigninS
             }
         },
         SigninState.CbBeginSession { ctx, sub } => {
-            let (ns, st) = begin_session_step(move sub, status, body)
+            let (ns, st) = begin_session_step(move sub, outcome)
             match st {
                 BeginSessionStep.Call { action } => (SigninState.CbBeginSession { ctx, sub: ns }, step_call(action)),
                 BeginSessionStep.Err { err } => (SigninState.Done, step_err(err)),
@@ -454,7 +454,7 @@ pub fn signin_step(move state: SigninState, status: u32, body: [u8]) -> (SigninS
             }
         },
         SigninState.LogoutDel { ctx } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (SigninState.Done, step_err(err)),
                 .Ok(_) => {
                     let res = go("/")

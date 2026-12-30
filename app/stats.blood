@@ -65,11 +65,11 @@ priv fn insert_hit_step(ctx: Ctx, person_id: i64, project_id: str, path: str, da
     (CountViewState.InsertHit, step_call(q))
 }
 
-pub fn count_view_step(move state: CountViewState, status: u32, body: [u8]) -> (CountViewState, Step) {
+pub fn count_view_step(move state: CountViewState, outcome: web.worker.Outcome) -> (CountViewState, Step) {
     match move state {
         CountViewState.Done => (CountViewState.Done, step_reply(cf.Response.text(200, ""))),
         CountViewState.SaltQuery { ctx, person_id, project_id, path, day, handle, agent } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (CountViewState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() == 1 {
@@ -80,7 +80,7 @@ pub fn count_view_step(move state: CountViewState, status: u32, body: [u8]) -> (
             }
         },
         CountViewState.SaltRand { ctx, person_id, project_id, path, day, handle, agent } => {
-            match cf.parse_bytes("crypto", status, body) {
+            match cf.parse_bytes("crypto", outcome) {
                 .Err(err) => (CountViewState.Done, step_err(err)),
                 .Ok(b) => {
                     let q = cf.d1_run(1u32, "DB", "INSERT OR IGNORE INTO salts (day, secret) VALUES (?, ?)", [text(day.clone()), text(b64(b))])
@@ -89,7 +89,7 @@ pub fn count_view_step(move state: CountViewState, status: u32, body: [u8]) -> (
             }
         },
         CountViewState.SaltInsert { ctx, person_id, project_id, path, day, handle, agent } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (CountViewState.Done, step_err(err)),
                 .Ok(_) => {
                     let q = cf.d1_query(1u32, "DB", "SELECT secret FROM salts WHERE day = ?", [text(day.clone())])
@@ -98,7 +98,7 @@ pub fn count_view_step(move state: CountViewState, status: u32, body: [u8]) -> (
             }
         },
         CountViewState.SaltRequery { ctx, person_id, project_id, path, day, handle, agent } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (CountViewState.Done, step_err(err)),
                 .Ok(rows) => {
                     let salt = if rows.len() > 0 { rows[0].text("secret") } else { "" }
@@ -107,7 +107,7 @@ pub fn count_view_step(move state: CountViewState, status: u32, body: [u8]) -> (
             }
         },
         CountViewState.InsertHit => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (CountViewState.Done, step_err(err)),
                 .Ok(_) => (CountViewState.Done, step_reply(cf.Response.text(200, ""))),
             }
@@ -118,7 +118,7 @@ pub fn count_view_step(move state: CountViewState, status: u32, body: [u8]) -> (
 // --- Reusable sub-machine: fold_days (called by tidy) ---
 
 pub enum FoldDaysStep {
-    Call { action: web.worker.Response },
+    Call { action: web.worker.Step },
     Done,
     Err { err: cf.BindingError },
 }
@@ -129,14 +129,14 @@ pub enum FoldDaysState {
     CleanupBatch,
 }
 
-pub fn fold_days_start(ctx_in: Ctx) -> (FoldDaysState, web.worker.Response) {
+pub fn fold_days_start(ctx_in: Ctx) -> (FoldDaysState, web.worker.Step) {
     let ctx = ctx_in.clone()
     let today = day_of(ctx.now)
     let q = cf.d1_query(1u32, "DB", "SELECT DISTINCT day FROM hits WHERE day < ? ORDER BY day LIMIT 3", [text(today.clone())])
     (FoldDaysState.SelectDays { ctx, today }, q)
 }
 
-priv fn fold_cleanup_batch(ctx: Ctx, today: str) -> web.worker.Response {
+priv fn fold_cleanup_batch(ctx: Ctx, today: str) -> web.worker.Step {
     let last = day_of(ctx.now - KEEP_DAYS * 86400)
     cf.d1_batch(1u32, "DB", [
         cf.Statement { sql: "DELETE FROM salts WHERE day < ? AND day NOT IN (SELECT day FROM hits)", params: [text(today)] },
@@ -146,10 +146,10 @@ priv fn fold_cleanup_batch(ctx: Ctx, today: str) -> web.worker.Response {
     ])
 }
 
-pub fn fold_days_step(move state: FoldDaysState, status: u32, body: [u8]) -> (FoldDaysState, FoldDaysStep) {
+pub fn fold_days_step(move state: FoldDaysState, outcome: web.worker.Outcome) -> (FoldDaysState, FoldDaysStep) {
     match move state {
         FoldDaysState.SelectDays { ctx, today } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (FoldDaysState.CleanupBatch, FoldDaysStep.Err { err }),
                 .Ok(rows) => {
                     let days: Vec<str> = []
@@ -163,7 +163,7 @@ pub fn fold_days_step(move state: FoldDaysState, status: u32, body: [u8]) -> (Fo
             }
         },
         FoldDaysState.InsertFold { ctx, today, days, idx } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (FoldDaysState.CleanupBatch, FoldDaysStep.Err { err }),
                 .Ok(_) => {
                     let next = idx + 1
@@ -176,7 +176,7 @@ pub fn fold_days_step(move state: FoldDaysState, status: u32, body: [u8]) -> (Fo
             }
         },
         FoldDaysState.CleanupBatch => {
-            match cf.parse_ok("DB", status, body) {
+            match cf.parse_ok("DB", outcome) {
                 .Err(err) => (FoldDaysState.CleanupBatch, FoldDaysStep.Err { err }),
                 .Ok(_) => (FoldDaysState.CleanupBatch, FoldDaysStep.Done),
             }

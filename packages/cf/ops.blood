@@ -1,0 +1,236 @@
+/// Step-based Cloudflare Workers binding ops and direct `web.worker.Outcome` extractors.
+namespace cf
+
+pub fn d1_query(req_id: u32, binding: str, sql: str, params: Vec<Value>) -> web.worker.Step {
+    let _ = req_id
+    web.worker.Step.call(.D1Exec {
+        binding: binding.clone(),
+        stmt: web.worker.D1Stmt { sql: sql.clone(), params: to_d1_values(params), mode: .All },
+    })
+}
+
+pub fn d1_run(req_id: u32, binding: str, sql: str, params: Vec<Value>) -> web.worker.Step {
+    let _ = req_id
+    web.worker.Step.call(.D1Exec {
+        binding: binding.clone(),
+        stmt: web.worker.D1Stmt { sql: sql.clone(), params: to_d1_values(params), mode: .Run },
+    })
+}
+
+pub fn d1_batch(req_id: u32, binding: str, all: Vec<Statement>) -> web.worker.Step {
+    let _ = req_id
+    let stmts: Vec<web.worker.D1Stmt> = []
+    for s in all {
+        stmts.push(web.worker.D1Stmt { sql: s.sql.clone(), params: to_d1_values(s.params), mode: .Run })
+    }
+    web.worker.Step.call(.D1Batch { binding: binding.clone(), stmts })
+}
+
+pub fn r2_head(req_id: u32, binding: str, key: str) -> web.worker.Step {
+    let _ = req_id
+    web.worker.Step.call(.R2Head { binding: binding.clone(), key: key.clone() })
+}
+
+pub fn r2_get(req_id: u32, binding: str, key: str) -> web.worker.Step {
+    let _ = req_id
+    web.worker.Step.call(.R2Get { binding: binding.clone(), key: key.clone(), max_bytes: 33_554_432u32 })
+}
+
+pub fn r2_put(req_id: u32, binding: str, key: str, body: [u8], content_type: str) -> web.worker.Step {
+    let _ = req_id
+    web.worker.Step.call(.R2Put {
+        binding: binding.clone(),
+        key: key.clone(),
+        body: body.to_vec(),
+        options: web.worker.R2PutOptions { content_type: content_type.clone() },
+    })
+}
+
+pub fn r2_put_all(req_id: u32, binding: str, items: Vec<R2Item>) -> web.worker.Step {
+    let _ = req_id
+    web.worker.Step.call(.Custom {
+        name: "r2_put_all",
+        payload: encode_r2_put_all(binding, items),
+    })
+}
+
+pub fn r2_delete(req_id: u32, binding: str, key: str) -> web.worker.Step {
+    let _ = req_id
+    web.worker.Step.call(.R2Delete { binding: binding.clone(), keys: [key.clone()] })
+}
+
+pub fn r2_delete_many(req_id: u32, binding: str, keys: Vec<str>) -> web.worker.Step {
+    let _ = req_id
+    web.worker.Step.call(.R2Delete { binding: binding.clone(), keys: keys.clone() })
+}
+
+pub fn r2_list(req_id: u32, binding: str, options: R2List) -> web.worker.Step {
+    let _ = req_id
+    web.worker.Step.call(.R2List {
+        binding: binding.clone(),
+        options: web.worker.R2ListOptions {
+            prefix: options.prefix.clone(),
+            cursor: options.cursor.clone(),
+            limit: options.limit,
+            delimiter: options.delimiter.clone(),
+        },
+    })
+}
+
+pub fn var_get(req_id: u32, name: str) -> web.worker.Step {
+    let _ = req_id
+    web.worker.Step.call(.EnvGet { names: [name.clone()] })
+}
+
+pub fn fetch_send(req_id: u32, req: Request) -> web.worker.Step {
+    let _ = req_id
+    web.worker.Step.call(.Fetch(web.worker.FetchOptions {
+        method: req.method.clone(),
+        url: req.url.clone(),
+        headers: req.headers.items.clone(),
+        body: req.body.clone(),
+        timeout_ms: 10_000u32,
+        max_bytes: 4_194_304u32,
+        cache_ttl_s: 0u32,
+    }))
+}
+
+pub fn encode_crypto_parts(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(parts.len().to_u32())
+    for p in parts {
+        out.push_u32_le(p.len().to_u32())
+        out.push_bytes(p)
+    }
+    out.view_of().to_vec()
+}
+
+pub fn crypto_random(req_id: u32, n: u64) -> web.worker.Step {
+    let _ = req_id
+    web.worker.Step.call(.Custom {
+        name: "crypto_random",
+        payload: std.bytes.of_str("$n"),
+    })
+}
+
+pub fn crypto_verify(req_id: u32, alg: str, jwk: str, sig: [u8], data: [u8]) -> web.worker.Step {
+    let _ = req_id
+    web.worker.Step.call(.Custom {
+        name: "crypto_verify",
+        payload: encode_crypto_parts([std.bytes.of_str(alg), std.bytes.of_str(jwk), sig.to_vec(), data.to_vec()]),
+    })
+}
+
+pub fn crypto_seal(req_id: u32, key: [u8], about: [u8], data: [u8]) -> web.worker.Step {
+    let _ = req_id
+    web.worker.Step.call(.Custom {
+        name: "crypto_seal",
+        payload: encode_crypto_parts([key.to_vec(), about.to_vec(), data.to_vec()]),
+    })
+}
+
+pub fn crypto_open(req_id: u32, key: [u8], about: [u8], sealed: [u8]) -> web.worker.Step {
+    let _ = req_id
+    web.worker.Step.call(.Custom {
+        name: "crypto_open",
+        payload: encode_crypto_parts([key.to_vec(), about.to_vec(), sealed.to_vec()]),
+    })
+}
+
+priv fn bind_err(binding: str, reason: str) -> BindingError {
+    BindingError {
+        binding: binding.clone(),
+        reason: if reason.len() > 0 { reason.clone() } else { "host call failed" },
+    }
+}
+
+pub fn parse_rows(binding: str, outcome: web.worker.Outcome) -> Result<Vec<Row>, BindingError> {
+    let .D1(res) = outcome else { return .Err(bind_err(binding, "unexpected outcome for D1 query")) }
+    if !res.ok { return .Err(bind_err(binding, res.error)) }
+    try { .Ok(decode_rows_json(res.rows_json)?) } catch { std.Malformed { .. } => .Err(bind_err(binding, "malformed D1 rows")) }
+}
+
+pub fn parse_run(binding: str, outcome: web.worker.Outcome) -> Result<D1Run, BindingError> {
+    let .D1(res) = outcome else { return .Err(bind_err(binding, "unexpected outcome for D1 run")) }
+    if !res.ok { return .Err(bind_err(binding, res.error)) }
+    .Ok(D1Run { changes: res.changes, last_row_id: res.last_row_id })
+}
+
+pub fn parse_ok(binding: str, outcome: web.worker.Outcome) -> Result<(), BindingError> {
+    match outcome {
+        .D1(res) => if res.ok { .Ok(()) } else { .Err(bind_err(binding, res.error)) },
+        .D1Batch(results) => {
+            for r in results { if !r.ok { return .Err(bind_err(binding, r.error)) } }
+            .Ok(())
+        }
+        .Unit(res) => match res {
+            .Ok(_) => .Ok(()),
+            .Err(msg) => .Err(bind_err(binding, msg)),
+        }
+        .R2Meta(res) => match res {
+            .Ok(_) => .Ok(()),
+            .Err(msg) => .Err(bind_err(binding, msg)),
+        }
+        .BytesResult(res) => match res {
+            .Ok(_) => .Ok(()),
+            .Err(msg) => .Err(bind_err(binding, msg)),
+        }
+        _ => .Err(bind_err(binding, "unexpected outcome")),
+    }
+}
+
+pub fn parse_r2_get(binding: str, outcome: web.worker.Outcome) -> Result<Option<Object>, BindingError> {
+    let .R2Object(res) = outcome else { return .Err(bind_err(binding, "unexpected outcome for R2 get")) }
+    match res {
+        .Ok(.Some(pair)) => .Ok(.Some(object_from_v2(pair.0, pair.1.clone()))),
+        .Ok(.None) => .Ok(.None),
+        .Err(msg) => .Err(bind_err(binding, msg)),
+    }
+}
+
+pub fn parse_r2_list(binding: str, outcome: web.worker.Outcome) -> Result<R2Page, BindingError> {
+    let .R2List(res) = outcome else { return .Err(bind_err(binding, "unexpected outcome for R2 list")) }
+    match res {
+        .Ok(page) => .Ok(r2_page_from_v2(page)),
+        .Err(msg) => .Err(bind_err(binding, msg)),
+    }
+}
+
+pub fn parse_fetch(outcome: web.worker.Outcome) -> Result<Response, BindingError> {
+    let .Fetch(reply) = outcome else { return .Err(bind_err("fetch", "unexpected outcome for fetch")) }
+    if reply.status == 0u16 { return .Err(bind_err("fetch", reply.error)) }
+    .Ok(Response {
+        status: reply.status,
+        headers: Headers { items: reply.headers.clone() },
+        body: std.bytes.Bytes.from_vec(reply.body.clone()),
+    })
+}
+
+pub fn parse_bytes(binding: str, outcome: web.worker.Outcome) -> Result<Vec<u8>, BindingError> {
+    let .BytesResult(res) = outcome else { return .Err(bind_err(binding, "unexpected outcome for bytes")) }
+    match res {
+        .Ok(bytes) => .Ok(bytes.clone()),
+        .Err(msg) => .Err(bind_err(binding, msg)),
+    }
+}
+
+pub fn parse_bool(binding: str, outcome: web.worker.Outcome) -> Result<bool, BindingError> {
+    match outcome {
+        .BoolResult(res) => match res {
+            .Ok(b) => .Ok(b),
+            .Err(msg) => .Err(bind_err(binding, msg)),
+        }
+        .BytesResult(res) => match res {
+            .Ok(bytes) => .Ok(bytes.len() == 1 && bytes[0] == 1),
+            .Err(msg) => .Err(bind_err(binding, msg)),
+        }
+        _ => .Err(bind_err(binding, "unexpected outcome for bool")),
+    }
+}
+
+pub fn parse_var(outcome: web.worker.Outcome) -> str {
+    if outcome is .Env(pairs) && pairs.len() > 0 && pairs[0].1 is .Some(v) {
+        return v.clone()
+    }
+    ""
+}

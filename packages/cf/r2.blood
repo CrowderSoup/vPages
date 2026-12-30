@@ -1,0 +1,88 @@
+/// R2 object types and direct `web.worker` v2 conversions.
+namespace cf
+
+/// What R2 knows about an object. `etag` is bare (no quotes); `uploaded` is milliseconds since epoch.
+pub struct ObjectInfo {
+    pub key: str = ""
+    pub size: u64 = 0
+    pub etag: str = ""
+    pub content_type: str = "application/octet-stream"
+    pub uploaded: u64 = 0
+}
+
+/// An object and its bytes.
+pub struct Object {
+    pub key: str = ""
+    pub size: u64 = 0
+    pub etag: str = ""
+    pub content_type: str = "application/octet-stream"
+    pub uploaded: u64 = 0
+    pub body: Vec<u8> = []
+}
+
+/// The body as text.
+pub fn Object.text(o: Object) -> str { std.text.from_utf8_lossy(o.body) }
+
+/// An object to write with `put_all`, which writes up to six at a time and answers when all are written.
+pub struct R2Item {
+    pub key: str
+    pub content_type: str
+    pub body: Vec<u8>
+}
+
+pub struct R2List {
+    pub prefix: str = ""
+    pub cursor: str = ""
+    pub limit: u32 = 0
+    pub delimiter: str = ""
+}
+
+pub struct R2Page {
+    pub objects: Vec<ObjectInfo> = []
+    pub prefixes: Vec<str> = []
+    pub truncated: bool = false
+    pub cursor: str = ""
+}
+
+/// Encodes `(binding, items)` for the `r2_put_all` custom action.
+pub fn encode_r2_put_all(binding: str, items: Vec<R2Item>) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(binding.len().to_u32())
+    out.push_str(binding)
+    out.push_u32_le(items.len().to_u32())
+    for i in items {
+        out.push_u32_le(i.key.len().to_u32())
+        out.push_str(i.key)
+        out.push_u32_le(i.content_type.len().to_u32())
+        out.push_str(i.content_type)
+        out.push_u32_le(i.body.len().to_u32())
+        out.push_bytes(i.body)
+    }
+    out.view_of().to_vec()
+}
+
+pub fn object_info_from_v2(m: web.worker.R2Meta) -> ObjectInfo {
+    ObjectInfo {
+        key: m.key.clone(),
+        size: m.size,
+        etag: m.etag.clone(),
+        content_type: if m.content_type.len() > 0 { m.content_type.clone() } else { "application/octet-stream" },
+        uploaded: if m.uploaded_ms > 0 { m.uploaded_ms.to_u64() } else { 0 },
+    }
+}
+
+pub fn object_from_v2(m: web.worker.R2Meta, body: Vec<u8>) -> Object {
+    let i = object_info_from_v2(m)
+    Object { key: i.key, size: i.size, etag: i.etag, content_type: i.content_type, uploaded: i.uploaded, body: body.clone() }
+}
+
+pub fn r2_page_from_v2(page: web.worker.R2ListResult) -> R2Page {
+    let objects: Vec<ObjectInfo> = []
+    for m in page.objects { objects.push(object_info_from_v2(m)) }
+    R2Page {
+        objects,
+        prefixes: page.delimited_prefixes.clone(),
+        truncated: page.truncated,
+        cursor: if page.truncated { page.cursor.clone() } else { "" },
+    }
+}

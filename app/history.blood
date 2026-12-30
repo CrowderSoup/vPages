@@ -7,18 +7,18 @@ const VERSION_SECONDS: i64 = 1800
 /// What a version has for a `client` when it came along from the old vPages.
 pub const MOVED: str = "Moved from the old vPages"
 
-pub fn version_rows_query(project: str) -> web.worker.Response {
+pub fn version_rows_query(project: str) -> web.worker.Step {
     cf.d1_query(1u32, "DB", "SELECT v.id, v.number, v.made_at, v.client, v.restored_from, v.restored_at, v.files, v.bytes, v.changes, v.kept, v.name, v.picture_key, v.id = p.current AS live, v.number > l.number - 5 AS recent, v.id = p.current AND v.restored_from IS NOT NULL AND v.kept = 0 AS undo FROM projects p JOIN versions l ON l.id = p.current JOIN versions v ON v.project = p.id AND v.number > 0 AND v.dropped_at = 0 WHERE p.id = ? ORDER BY v.number DESC", [text(project)])
 }
 
-priv fn version_of_query(p: Project, id: i64) -> web.worker.Response {
+priv fn version_of_query(p: Project, id: i64) -> web.worker.Step {
     cf.d1_query(1u32, "DB", "SELECT id, number, made_at, kept, name FROM versions WHERE id = ? AND project = ? AND number > 0 AND dropped_at = 0", [int(id), text(p.id)])
 }
 
 // --- Reusable sub-machine: HistoryOp ---
 
 pub enum HistoryOpStep {
-    Call { action: web.worker.Response },
+    Call { action: web.worker.Step },
     DoneJson { json: str },
     DonePub { res: Published },
     DoneBool { val: bool },
@@ -97,11 +97,11 @@ pub fn hist_version_link_start(ctx: Ctx, ref_s: str, id: i64) -> (HistoryOpState
     hist_start_owned(ctx, ref_s, AfterHistOwned.VersionLink { id })
 }
 
-pub fn hist_op_step(move state: HistoryOpState, status: u32, body: [u8]) -> (HistoryOpState, HistoryOpStep) {
+pub fn hist_op_step(move state: HistoryOpState, outcome: web.worker.Outcome) -> (HistoryOpState, HistoryOpStep) {
     match move state {
         HistoryOpState.Done => (HistoryOpState.Done, HistoryOpStep.DoneEmpty),
         HistoryOpState.FindOwned { ctx, by_id, raw_ref, after } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() != 1 {
@@ -127,7 +127,7 @@ pub fn hist_op_step(move state: HistoryOpState, status: u32, body: [u8]) -> (His
             }
         },
         HistoryOpState.ListRows { ctx } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
                 .Ok(rows) => {
                     let out: Vec<str> = []
@@ -153,7 +153,7 @@ pub fn hist_op_step(move state: HistoryOpState, status: u32, body: [u8]) -> (His
             }
         },
         HistoryOpState.ListStored { items } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
                 .Ok(rows) => {
                     let o = Obj.new()
@@ -165,7 +165,7 @@ pub fn hist_op_step(move state: HistoryOpState, status: u32, body: [u8]) -> (His
             }
         },
         HistoryOpState.RestoreVerOf { ctx, p, id, client } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (HistoryOpState.Done, HistoryOpStep.Refused { why: "That version isn't there any more." }) }
@@ -175,7 +175,7 @@ pub fn hist_op_step(move state: HistoryOpState, status: u32, body: [u8]) -> (His
             }
         },
         HistoryOpState.RestoreFiles { ctx, p, id, client, made_at } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
                 .Ok(rows) => {
                     let files = files_of_rows(rows)
@@ -187,7 +187,7 @@ pub fn hist_op_step(move state: HistoryOpState, status: u32, body: [u8]) -> (His
             }
         },
         HistoryOpState.RestoreBefore { ctx, p, by, files, attempt } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
                 .Ok(rows) => {
                     let (sub, act) = write_version_start(ctx.clone(), p.id.clone(), by.clone(), files_of_rows(rows), files.clone())
@@ -196,7 +196,7 @@ pub fn hist_op_step(move state: HistoryOpState, status: u32, body: [u8]) -> (His
             }
         },
         HistoryOpState.RestoreWrite { ctx, p, by, files, attempt, sub } => {
-            let (ns, st) = write_version_step(move sub, status, body)
+            let (ns, st) = write_version_step(move sub, outcome)
             match st {
                 WriteVersionStep.Call { action } => (HistoryOpState.RestoreWrite { ctx, p, by, files, attempt, sub: ns }, HistoryOpStep.Call { action }),
                 WriteVersionStep.Err { err } => (HistoryOpState.Done, HistoryOpStep.Err { err }),
@@ -207,7 +207,7 @@ pub fn hist_op_step(move state: HistoryOpState, status: u32, body: [u8]) -> (His
             }
         },
         HistoryOpState.RestoreSwitch { ctx, p, by, files, attempt, version_id } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() == 1 {
@@ -219,7 +219,7 @@ pub fn hist_op_step(move state: HistoryOpState, status: u32, body: [u8]) -> (His
             }
         },
         HistoryOpState.RestoreWhyNot { ctx, p, by, files, attempt, sub } => {
-            let (ns, st) = why_not_step(move sub, status, body)
+            let (ns, st) = why_not_step(move sub, outcome)
             match st {
                 WhyNotStep.Call { action } => (HistoryOpState.RestoreWhyNot { ctx, p, by, files, attempt, sub: ns }, HistoryOpStep.Call { action }),
                 WhyNotStep.Err { err } => (HistoryOpState.Done, HistoryOpStep.Err { err }),
@@ -233,7 +233,7 @@ pub fn hist_op_step(move state: HistoryOpState, status: u32, body: [u8]) -> (His
             }
         },
         HistoryOpState.RestoreRefind { ctx, by, files, attempt } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (HistoryOpState.Done, HistoryOpStep.Refused { why: "No project with that id." }) }
@@ -244,7 +244,7 @@ pub fn hist_op_step(move state: HistoryOpState, status: u32, body: [u8]) -> (His
             }
         },
         HistoryOpState.UndoLookup { ctx, p, id } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() != 1 || rows[0].is_null("restored_from") { return (HistoryOpState.Done, HistoryOpStep.Refused { why: "There is no restore to undo." }) }
@@ -257,7 +257,7 @@ pub fn hist_op_step(move state: HistoryOpState, status: u32, body: [u8]) -> (His
             }
         },
         HistoryOpState.UndoUpdate { ctx, p, id, before } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
                 .Ok(done) => {
                     if done.len() == 1 {
@@ -269,7 +269,7 @@ pub fn hist_op_step(move state: HistoryOpState, status: u32, body: [u8]) -> (His
             }
         },
         HistoryOpState.UndoNeedRoom => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
                 .Ok(rows) => {
                     if rows[0].int("n") > MAX_PERSON { return (HistoryOpState.Done, HistoryOpStep.Refused { why: "This would put you over the per-user size cap." }) }
@@ -278,7 +278,7 @@ pub fn hist_op_step(move state: HistoryOpState, status: u32, body: [u8]) -> (His
             }
         },
         HistoryOpState.KeepUpdate { ctx, p, id } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
                 .Ok(done) => {
                     if done.len() == 1 { return (HistoryOpState.Done, HistoryOpStep.DoneEmpty) }
@@ -287,7 +287,7 @@ pub fn hist_op_step(move state: HistoryOpState, status: u32, body: [u8]) -> (His
             }
         },
         HistoryOpState.KeepCheckVer { ctx, id } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (HistoryOpState.Done, HistoryOpStep.Refused { why: "That version isn't there any more." }) }
@@ -297,7 +297,7 @@ pub fn hist_op_step(move state: HistoryOpState, status: u32, body: [u8]) -> (His
             }
         },
         HistoryOpState.KeepNeedRoom => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
                 .Ok(rows) => {
                     if rows[0].int("n") > MAX_PERSON { return (HistoryOpState.Done, HistoryOpStep.Refused { why: "This would put you over the per-user size cap." }) }
@@ -307,7 +307,7 @@ pub fn hist_op_step(move state: HistoryOpState, status: u32, body: [u8]) -> (His
         },
         HistoryOpState.StopCheckVer { ctx, p, id } => {
             let _ = ctx
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (HistoryOpState.Done, HistoryOpStep.Refused { why: "That version isn't there any more." }) }
@@ -317,7 +317,7 @@ pub fn hist_op_step(move state: HistoryOpState, status: u32, body: [u8]) -> (His
             }
         },
         HistoryOpState.StopUpdate { id } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
                 .Ok(_) => {
                     let q = cf.d1_query(1u32, "DB", "SELECT 1 AS yes FROM versions WHERE id = ?", [int(id)])
@@ -326,13 +326,13 @@ pub fn hist_op_step(move state: HistoryOpState, status: u32, body: [u8]) -> (His
             }
         },
         HistoryOpState.StopCheckGone => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
                 .Ok(rows) => (HistoryOpState.Done, HistoryOpStep.DoneBool { val: rows.len() == 0 }),
             }
         },
         HistoryOpState.LinkCheckVer { ctx, p, id } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (HistoryOpState.Done, HistoryOpStep.Refused { why: "That version isn't there any more." }) }

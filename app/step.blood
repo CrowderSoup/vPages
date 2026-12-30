@@ -2,12 +2,12 @@
 namespace vpages
 
 pub enum Step {
-    Call { action: web.worker.Response },
+    Call { action: web.worker.Step },
     Reply { res: cf.Response },
     Err { err: cf.BindingError },
 }
 
-pub fn step_call(action: web.worker.Response) -> Step { Step.Call { action: action.clone() } }
+pub fn step_call(action: web.worker.Step) -> Step { Step.Call { action: action.clone() } }
 pub fn step_reply(res: cf.Response) -> Step { Step.Reply { res: res.clone() } }
 pub fn step_err(err: cf.BindingError) -> Step { Step.Err { err: err.clone() } }
 
@@ -71,8 +71,8 @@ pub fn step_fetch(req: cf.Request) -> Step {
     Step.Call { action: cf.fetch_send(1u32, req) }
 }
 
-pub fn parse_var(status: u32, body: [u8]) -> str {
-    if status == 200 { std.text.from_utf8_lossy(body) } else { "" }
+pub fn parse_var(outcome: web.worker.Outcome) -> str {
+    cf.parse_var(outcome)
 }
 
 pub fn uuid_from_bytes(b: [u8]) -> str {

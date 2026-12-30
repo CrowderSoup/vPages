@@ -1,35 +1,52 @@
-/// Zero-import step-based WASM entry for blood-web's Worker.
-/// One shared WASM instance handles all concurrent requests via boxed `vpages.Machine` handles.
+/// Zero-import step-based WASM entry for upstream blood-web's `web.worker` v2 (BWW2).
+/// One shared WASM instance handles all concurrent requests via `web.worker.dispatch`.
 namespace vpages.worker
 
-@export("bw_http_start")
-pub fn bw_http_start(raw: [u8]) -> u64 {
-    std.hot.box_new(vpages.start_request(cf.Request.read(raw)))
+enum WorkerState {
+    ReadingBody { ev: web.worker.FetchEvent },
+    Running { machine: vpages.Machine },
 }
 
-@export("bw_http_resume")
-pub fn bw_http_resume(handle: u64, req_id: u32, status: u32, body: [u8], mut out: [u8]) -> u32 {
-    let .Some(m) = std.hot.try_box_take<vpages.Machine>(handle) else { return 0 }
-    let res = vpages.step_request(mut m, req_id, status, body)
-    let enc = res.encode()
-    let n = put(enc, mut out)
-    m.pending_out = if n.to_u64() > out.len() { std.slice.to_vec(enc) } else { [] }
-    let _ = std.hot.try_box_put<vpages.Machine>(handle, move m)
-    n
+priv fn on_fetch(move ev: web.worker.FetchEvent) -> (WorkerState, web.worker.Step) {
+    if ev.has_body {
+        return (
+            WorkerState.ReadingBody { ev: move ev },
+            web.worker.Step.call(.ReadBody { max_bytes: 33_554_432u32 }),
+        )
+    }
+    let (m, step) = vpages.start_request(cf.Request.from_fetch_event(ev, []))
+    (WorkerState.Running { machine: move m }, step)
 }
 
-@export("bw_http_flush")
-pub fn bw_http_flush(handle: u64, mut out: [u8]) -> u32 {
-    let .Some(m) = std.hot.try_box_take<vpages.Machine>(handle) else { return 0 }
-    let n = put(m.pending_out, mut out)
-    let _ = std.hot.try_box_put<vpages.Machine>(handle, move m)
-    n
+priv fn on_resume(mut st: WorkerState, move outcome: web.worker.Outcome) -> web.worker.Step {
+    let cur = std.mem.replace(mut st, WorkerState.Running { machine: vpages.Machine { state: vpages.RouteState.Done } })
+    match move cur {
+        WorkerState.ReadingBody { ev } => match move outcome {
+            .Body(.Ok(bytes)) => {
+                let (m, step) = vpages.start_request(cf.Request.from_fetch_event(ev, bytes))
+                st = WorkerState.Running { machine: move m }
+                step
+            }
+            .Body(.Err(.TooLarge)) => web.worker.Step.reply(web.worker.Reply.text(413u16, "Too large\n")),
+            .Body(.Err(_)) => web.worker.Step.reply(web.worker.Reply.text(400u16, "Bad Request\n")),
+            _ => web.worker.Step.reply(web.worker.Reply.text(500u16, "Unexpected body outcome\n")),
+        }
+        WorkerState.Running { machine } => {
+            let step = vpages.step_request(mut machine, outcome)
+            st = WorkerState.Running { machine: move machine }
+            step
+        }
+    }
 }
 
-@export("bw_http_close")
-pub fn bw_http_close(handle: u64) -> u32 { if std.hot.try_box_drop<vpages.Machine>(handle) { 1 } else { 0 } }
-
-priv fn put(s: [u8], mut out: [u8]) -> u32 {
-    if s.len() <= out.len() { let _ = std.slice.copy_bytes(mut out, s) }
-    s.len().to_u32()
+@export("bw_worker_call")
+pub fn bw_worker_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.worker.dispatch(
+        web.worker.Handler.new(on_fetch, on_resume),
+        op,
+        h,
+        arg,
+        input,
+        mut out,
+    )
 }

@@ -1,6 +1,6 @@
 # vPages
 
-One Cloudflare Worker written in Blood (`0.0.28`) with zero-import step-based [blood-web](https://github.com/CrowderSoup/blood-web), a D1 database, and a private R2 bucket.
+One Cloudflare Worker written in Blood (`0.0.28`) with zero-import step-based [blood-web](https://github.com/anomalyco/blood-web), a D1 database, and a private R2 bucket.
 
 It has publishing, versions, serving, private pages, uploads, sign-in, pictures of pages, the dashboard with History, stats and the waitlist, and MCP with its own OAuth server.
 
@@ -87,4 +87,5 @@ Browser Run is billed by the time browsers are open, and needs no setting beside
 - `dev.blood`: the doors for developing
 - `dev/`: the Miniflare runner (`serve.mjs`), checks, and their stand-ins (`oidc.py`, `chrome.mjs`, `fake_web.js` and others)
 - `static/`: the vSuite theme, scripts and pictures. `tools/static.mjs` puts them in the Worker, which serves them only at the dashboard's address, so that they never hide a file of someone's
-- `packages/worker`: the zero-import `blood-web` Worker entry (`bw_http_start`/`resume`/`flush`/`close`) boxing `vpages.Machine`
+- `packages/cf`: thin Cloudflare Workers adapter over upstream `blood-web`'s `web.worker` v2 (`BWW2`) protocol
+- `packages/worker`: the zero-import `blood-web` Worker entry (`bw_worker_call`) running `vpages.Machine`

@@ -87,7 +87,7 @@ pub fn say_next_json(c: Ctx, notes: Vec<Note>, link: str) -> str {
     o.done()
 }
 
-pub fn say_next_action(c: Ctx, notes: Vec<Note>, link: str) -> web.worker.Response {
+pub fn say_next_action(c: Ctx, notes: Vec<Note>, link: str) -> web.worker.Step {
     cf.crypto_seal(1u32, c.sealing_key(), std.bytes.of_str("said"), std.bytes.of_str(say_next_json(c, notes, link)))
 }
 
@@ -145,7 +145,7 @@ pub struct Desk { pub shell: Shell, pub said: Said, pub fresh: bool, pub apps: V
 // --- Reusable sub-machine: desk_of ---
 
 pub enum DeskStep {
-    Call { action: web.worker.Response },
+    Call { action: web.worker.Step },
     Done { desk: Desk },
     Err { err: cf.BindingError },
 }
@@ -157,11 +157,11 @@ pub enum DeskState {
     VarApps { shell: Shell, said: Said, fresh: bool },
 }
 
-priv fn own_rows_query(ctx: Ctx) -> web.worker.Response {
+priv fn own_rows_query(ctx: Ctx) -> web.worker.Step {
     cf.d1_query(1u32, "DB", "SELECT o.display_name, o.bio, o.picture_key, o.admin, p.id, p.slug, p.title, p.visibility, p.updated_at, p.preview_key, (o.profile_project = p.id AND p.visibility = 'public') AS is_root, v.bytes FROM people o LEFT JOIN projects p ON p.person = o.id LEFT JOIN versions v ON v.id = p.current WHERE o.id = ?", [int(ctx.person.id)])
 }
 
-pub fn desk_start(ctx: Ctx) -> (DeskState, web.worker.Response) {
+pub fn desk_start(ctx: Ctx) -> (DeskState, web.worker.Step) {
     let raw = ctx.req.cookie(host_cookie(ctx, SAID)) ?? ""
     if raw.len() > 0 {
         let decoded = unb64(raw) ?? []
@@ -174,10 +174,10 @@ pub fn desk_start(ctx: Ctx) -> (DeskState, web.worker.Response) {
     (DeskState.OwnRows { ctx: ctx.clone(), said: Said { notes: [], link: "" }, fresh: false }, own_rows_query(ctx))
 }
 
-pub fn desk_step(move state: DeskState, status: u32, body: [u8]) -> (DeskState, DeskStep) {
+pub fn desk_step(move state: DeskState, outcome: web.worker.Outcome) -> (DeskState, DeskStep) {
     match move state {
         DeskState.UnsealSaid { ctx } => {
-            let s = match cf.parse_bytes("crypto", status, body) {
+            let s = match cf.parse_bytes("crypto", outcome) {
                 .Ok(plain) => parse_said_json(ctx, std.text.from_utf8_lossy(plain)),
                 .Err(_) => Said { notes: [], link: "" },
             }
@@ -185,7 +185,7 @@ pub fn desk_step(move state: DeskState, status: u32, body: [u8]) -> (DeskState, 
             (DeskState.OwnRows { ctx, said: s, fresh: true }, DeskStep.Call { action: q })
         },
         DeskState.OwnRows { ctx, said, fresh } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (DeskState.OwnRows { ctx, said, fresh }, DeskStep.Err { err }),
                 .Ok(rows) => {
                     let s = Shell { display_name: "", bio: "", picture_key: "", admin: false, projects: [], shared: [] }
@@ -209,7 +209,7 @@ pub fn desk_step(move state: DeskState, status: u32, body: [u8]) -> (DeskState, 
             }
         },
         DeskState.SharedRows { ctx, shell, said, fresh } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (DeskState.VarApps { shell, said, fresh }, DeskStep.Err { err }),
                 .Ok(rows) => {
                     for r in rows_by_text(rows, "handle", "slug") {
@@ -221,7 +221,7 @@ pub fn desk_step(move state: DeskState, status: u32, body: [u8]) -> (DeskState, 
         },
         DeskState.VarApps { shell, said, fresh } => {
             let apps: Vec<AppLink> = []
-            for a in pairs_in(parse_var(status, body)) { apps.push(AppLink { name: a.0.clone(), url: a.1.clone() }) }
+            for a in pairs_in(parse_var(outcome)) { apps.push(AppLink { name: a.0.clone(), url: a.1.clone() }) }
             (DeskState.VarApps { shell: shell.clone(), said: said.clone(), fresh }, DeskStep.Done { desk: Desk { shell, said, fresh, apps } })
         },
     }

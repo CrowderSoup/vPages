@@ -79,7 +79,7 @@ priv fn feed_headers(mut res: cf.Response) {
 
 pub struct Card { pub slug: str, pub title: str, pub url: str, pub path: str, pub is_root: bool, pub updated_at: i64 }
 
-pub fn public_projects_query(person: i64) -> web.worker.Response {
+pub fn public_projects_query(person: i64) -> web.worker.Step {
     cf.d1_query(1u32, "DB", "SELECT p.slug, p.title, p.updated_at, p.id = o.profile_project AS is_root, o.handle FROM projects p JOIN people o ON o.id = p.person WHERE p.person = ? AND p.visibility = 'public'", [int(person)])
 }
 
@@ -227,11 +227,11 @@ pub fn download_start(c: Ctx, token: str) -> (ServeState, Step) {
     (ServeState.Download, step_call(q))
 }
 
-pub fn serve_step(move state: ServeState, status: u32, body: [u8]) -> (ServeState, Step) {
+pub fn serve_step(move state: ServeState, outcome: web.worker.Outcome) -> (ServeState, Step) {
     match move state {
         ServeState.Done => (ServeState.Done, step_reply(missing())),
         ServeState.RootLookup { ctx, only } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ServeState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() == 0 { return (ServeState.Done, step_reply(missing())) }
@@ -245,7 +245,7 @@ pub fn serve_step(move state: ServeState, status: u32, body: [u8]) -> (ServeStat
             }
         },
         ServeState.RootProjects { ctx, owner_row } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ServeState.Done, step_err(err)),
                 .Ok(rows) => {
                     let res = profile_card(ctx, owner_row, public_projects_from_rows(ctx, rows))
@@ -255,7 +255,7 @@ pub fn serve_step(move state: ServeState, status: u32, body: [u8]) -> (ServeStat
             }
         },
         ServeState.ProfileJsonOwner { ctx } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ServeState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() == 0 { return (ServeState.Done, step_reply(missing())) }
@@ -265,7 +265,7 @@ pub fn serve_step(move state: ServeState, status: u32, body: [u8]) -> (ServeStat
             }
         },
         ServeState.ProfileJsonProjects { ctx, owner_row } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ServeState.Done, step_err(err)),
                 .Ok(rows) => {
                     let list: Vec<str> = []
@@ -291,7 +291,7 @@ pub fn serve_step(move state: ServeState, status: u32, body: [u8]) -> (ServeStat
         },
         ServeState.Picture { ctx } => {
             let _ = ctx
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ServeState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() == 0 { return (ServeState.Done, step_reply(missing())) }
@@ -304,7 +304,7 @@ pub fn serve_step(move state: ServeState, status: u32, body: [u8]) -> (ServeStat
             }
         },
         ServeState.Accept { ctx, who, lasts, next } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ServeState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (ServeState.Done, step_reply(missing())) }
@@ -324,7 +324,7 @@ pub fn serve_step(move state: ServeState, status: u32, body: [u8]) -> (ServeStat
             }
         },
         ServeState.VersionFile { ctx, token_part, rest, ended } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ServeState.Done, step_err(err)),
                 .Ok(rows) => {
                     let at = locate("/_version/$token_part/", rest, ended, paths_in(rows))
@@ -343,7 +343,7 @@ pub fn serve_step(move state: ServeState, status: u32, body: [u8]) -> (ServeStat
             }
         },
         ServeState.ProjectLookup { ctx, first, rest, whole, ended, version, only, viewer } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ServeState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() > 0 {
@@ -369,7 +369,7 @@ pub fn serve_step(move state: ServeState, status: u32, body: [u8]) -> (ServeStat
             }
         },
         ServeState.FallbackLookup { ctx, rest, whole, ended, only } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ServeState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() == 0 { return (ServeState.Done, step_reply(missing())) }
@@ -390,7 +390,7 @@ pub fn serve_step(move state: ServeState, status: u32, body: [u8]) -> (ServeStat
             }
         },
         ServeState.ViewPage { ctx } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ServeState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (ServeState.Done, step_reply(missing_page(ctx))) }
@@ -403,7 +403,7 @@ pub fn serve_step(move state: ServeState, status: u32, body: [u8]) -> (ServeStat
             }
         },
         ServeState.Download => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ServeState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (ServeState.Done, step_reply(missing())) }

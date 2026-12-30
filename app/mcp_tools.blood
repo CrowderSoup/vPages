@@ -282,7 +282,7 @@ priv fn whole_number(v: std.json.Value) -> Option<i64> {
 // --- Step sub-machine: call_tool ---
 
 pub enum ToolStep {
-    Call { action: web.worker.Response },
+    Call { action: web.worker.Step },
     Done { said: ToolSaid },
     Err { err: cf.BindingError },
 }
@@ -477,11 +477,11 @@ pub fn call_tool_start(c: Ctx, client: str, name: str, args: std.json.Value) -> 
     }
 }
 
-pub fn call_tool_step(move state: ToolState, status: u32, body: [u8]) -> (ToolState, ToolStep) {
+pub fn call_tool_step(move state: ToolState, outcome: web.worker.Outcome) -> (ToolState, ToolStep) {
     match move state {
         ToolState.Done => (ToolState.Done, ToolStep.Done { said: tool_ok_said("{}") }),
         ToolState.Upload { name, sub } => {
-            let (ns, st) = create_upload_step(move sub, status, body)
+            let (ns, st) = create_upload_step(move sub, outcome)
             match st {
                 CreateUploadStep.Call { action } => (ToolState.Upload { name, sub: ns }, ToolStep.Call { action }),
                 CreateUploadStep.Err { err } => (ToolState.Done, ToolStep.Err { err }),
@@ -490,7 +490,7 @@ pub fn call_tool_step(move state: ToolState, status: u32, body: [u8]) -> (ToolSt
             }
         },
         ToolState.Publish { ctx, name, sub } => {
-            let (ns, st) = publish_step(move sub, status, body)
+            let (ns, st) = publish_step(move sub, outcome)
             match st {
                 PublishStep.Call { action } => (ToolState.Publish { ctx, name, sub: ns }, ToolStep.Call { action }),
                 PublishStep.Err { err } => (ToolState.Done, ToolStep.Err { err }),
@@ -507,7 +507,7 @@ pub fn call_tool_step(move state: ToolState, status: u32, body: [u8]) -> (ToolSt
             }
         },
         ToolState.PubSummary { ctx, name, pid, version, restored_from, has_ver, sub } => {
-            let (ns, st) = proj_op_step(move sub, status, body)
+            let (ns, st) = proj_op_step(move sub, outcome)
             match st {
                 ProjectOpStep.Call { action } => (ToolState.PubSummary { ctx, name, pid, version, restored_from, has_ver, sub: ns }, ToolStep.Call { action }),
                 ProjectOpStep.Err { err } => (ToolState.Done, ToolStep.Err { err }),
@@ -521,7 +521,7 @@ pub fn call_tool_step(move state: ToolState, status: u32, body: [u8]) -> (ToolSt
             }
         },
         ToolState.Warnings { obj } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ToolState.Done, ToolStep.Err { err }),
                 .Ok(rows) => {
                     let hidden = hidden_by_from_rows(rows)
@@ -531,15 +531,15 @@ pub fn call_tool_step(move state: ToolState, status: u32, body: [u8]) -> (ToolSt
             }
         },
         ToolState.ProjOp { ctx, name, add_warnings, sub } => {
-            let (ns, st) = proj_op_step(move sub, status, body)
+            let (ns, st) = proj_op_step(move sub, outcome)
             finish_proj_op(ctx, name, add_warnings, move ns, st)
         },
         ToolState.HistOp { ctx, name, version, label, sub } => {
-            let (ns, st) = hist_op_step(move sub, status, body)
+            let (ns, st) = hist_op_step(move sub, outcome)
             finish_hist_op(ctx, name, version, label, move ns, st)
         },
         ToolState.KeepStored { version, label } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ToolState.Done, ToolStep.Err { err }),
                 .Ok(rows) => {
                     let o = Obj.new()
@@ -553,7 +553,7 @@ pub fn call_tool_step(move state: ToolState, status: u32, body: [u8]) -> (ToolSt
             }
         },
         ToolState.DropStored { version, gone } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ToolState.Done, ToolStep.Err { err }),
                 .Ok(rows) => {
                     let o = Obj.new()
@@ -568,7 +568,7 @@ pub fn call_tool_step(move state: ToolState, status: u32, body: [u8]) -> (ToolSt
             }
         },
         ToolState.SetProf { ctx, name, sub } => {
-            let (ns, st) = update_profile_step(move sub, status, body)
+            let (ns, st) = update_profile_step(move sub, outcome)
             match st {
                 UpdateProfileStep.Call { action } => (ToolState.SetProf { ctx, name, sub: ns }, ToolStep.Call { action }),
                 UpdateProfileStep.Err { err } => (ToolState.Done, ToolStep.Err { err }),
@@ -577,7 +577,7 @@ pub fn call_tool_step(move state: ToolState, status: u32, body: [u8]) -> (ToolSt
             }
         },
         ToolState.ProfOwner { ctx } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ToolState.Done, ToolStep.Err { err }),
                 .Ok(rows) => {
                     let q = public_projects_query(ctx.person.id)
@@ -586,7 +586,7 @@ pub fn call_tool_step(move state: ToolState, status: u32, body: [u8]) -> (ToolSt
             }
         },
         ToolState.ProfProjects { ctx, row } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ToolState.Done, ToolStep.Err { err }),
                 .Ok(rows) => {
                     let root = ctx.root(row.text("handle"))
@@ -613,7 +613,7 @@ pub fn call_tool_step(move state: ToolState, status: u32, body: [u8]) -> (ToolSt
             }
         },
         ToolState.DelAskFind { ctx, name, by_id, raw_ref } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ToolState.Done, ToolStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() != 1 {
@@ -632,7 +632,7 @@ pub fn call_tool_step(move state: ToolState, status: u32, body: [u8]) -> (ToolSt
             }
         },
         ToolState.DelAskSummary { ctx, name, pid, sub } => {
-            let (ns, st) = proj_op_step(move sub, status, body)
+            let (ns, st) = proj_op_step(move sub, outcome)
             match st {
                 ProjectOpStep.Call { action } => (ToolState.DelAskSummary { ctx, name, pid, sub: ns }, ToolStep.Call { action }),
                 ProjectOpStep.Err { err } => (ToolState.Done, ToolStep.Err { err }),
@@ -649,7 +649,7 @@ pub fn call_tool_step(move state: ToolState, status: u32, body: [u8]) -> (ToolSt
             }
         },
         ToolState.StatsFind { ctx, name, by_id, raw_ref, range, each_day } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ToolState.Done, ToolStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() != 1 {
@@ -663,7 +663,7 @@ pub fn call_tool_step(move state: ToolState, status: u32, body: [u8]) -> (ToolSt
             }
         },
         ToolState.StatsDaily { ctx, project, range, each_day } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ToolState.Done, ToolStep.Err { err }),
                 .Ok(rows) => {
                     let days = daily_from_rows(range, rows)
@@ -674,7 +674,7 @@ pub fn call_tool_step(move state: ToolState, status: u32, body: [u8]) -> (ToolSt
             }
         },
         ToolState.StatsBefore { ctx, project, range, each_day, days } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ToolState.Done, ToolStep.Err { err }),
                 .Ok(rows) => {
                     let before = total(daily_from_rows(range.before(), rows))
@@ -688,7 +688,7 @@ pub fn call_tool_step(move state: ToolState, status: u32, body: [u8]) -> (ToolSt
             }
         },
         ToolState.StatsTopPages { ctx, project, range, each_day, days, before } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ToolState.Done, ToolStep.Err { err }),
                 .Ok(rows) => {
                     let pages = ranked_from_rows(rows)
@@ -698,7 +698,7 @@ pub fn call_tool_step(move state: ToolState, status: u32, body: [u8]) -> (ToolSt
             }
         },
         ToolState.StatsTopRefs { ctx, project, range, each_day, days, before, pages } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ToolState.Done, ToolStep.Err { err }),
                 .Ok(rows) => {
                     let refs = ranked_from_rows(rows)
@@ -733,7 +733,7 @@ pub fn call_tool_step(move state: ToolState, status: u32, body: [u8]) -> (ToolSt
         },
         ToolState.StatsByProj { ctx, range, each_day, days, before } => {
             let _ = ctx
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ToolState.Done, ToolStep.Err { err }),
                 .Ok(rows) => {
                     let now = total(days)

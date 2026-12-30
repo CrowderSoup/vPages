@@ -31,7 +31,7 @@ pub fn is_resource(c: Ctx, s: str) -> bool { s == c.resource() || s == "${c.reso
 
 pub struct Client { pub id: str, pub name: str, pub redirects: Vec<str>, pub method: str, pub secret: str }
 
-pub fn client_query(id: str) -> web.worker.Response {
+pub fn client_query(id: str) -> web.worker.Step {
     cf.d1_query(1u32, "DB", "SELECT id, name, redirects, method, secret FROM oauth_clients WHERE id = ?", [text(id)])
 }
 
@@ -225,7 +225,7 @@ priv fn parse_client_creds(c: Ctx) -> Result<(str, str), cf.Response> {
     .Ok((id, secret))
 }
 
-priv fn give_query(c: Ctx, client: Client, access: str, refresh: str, good: str, about: Vec<cf.Value>) -> web.worker.Response {
+priv fn give_query(c: Ctx, client: Client, access: str, refresh: str, good: str, about: Vec<cf.Value>) -> web.worker.Step {
     let values = [int(c.now), text(hash(access)), text(hash(refresh)), text(client.id)].to_vec()
     for a in about { values.push(a.clone()) }
     cf.d1_query(1u32, "DB", "INSERT INTO oauth_tokens (hash, kind, grant_id, made_at, expires_at) SELECT k.hash, k.kind, g.id, ?1, ?1 + k.lasts FROM oauth_grants g JOIN people p ON p.id = g.person AND p.off = 0, (SELECT ?2 AS hash, 'access' AS kind, $ACCESS_SECONDS AS lasts UNION ALL SELECT ?3, 'refresh', $REFRESH_SECONDS) k WHERE g.client = ?4 AND g.ended = 0 AND $good ON CONFLICT (hash) DO UPDATE SET expires_at = excluded.expires_at RETURNING hash", values)
@@ -329,15 +329,15 @@ priv fn reg_limit_res() -> cf.Response {
     res
 }
 
-pub fn oauth_step(move state: OAuthState, status: u32, body: [u8]) -> (OAuthState, Step) {
+pub fn oauth_step(move state: OAuthState, outcome: web.worker.Outcome) -> (OAuthState, Step) {
     match move state {
         OAuthState.Done => (OAuthState.Done, step_reply(cf.Response.not_found())),
         OAuthState.Consent { sub } => {
-            let (ns, st) = consent_step(move sub, status, body)
+            let (ns, st) = consent_step(move sub, outcome)
             (OAuthState.Consent { sub: ns }, st)
         },
         OAuthState.RegTries { ctx, to, method, name } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (OAuthState.Done, step_err(err)),
                 .Ok(tried) => {
                     if tried[0].int("n") > REGISTRATIONS_HOUR { return (OAuthState.Done, step_reply(reg_limit_res())) }
@@ -347,7 +347,7 @@ pub fn oauth_step(move state: OAuthState, status: u32, body: [u8]) -> (OAuthStat
             }
         },
         OAuthState.RegRand { ctx, to, method, name } => {
-            match cf.parse_bytes("crypto", status, body) {
+            match cf.parse_bytes("crypto", outcome) {
                 .Err(err) => (OAuthState.Done, step_err(err)),
                 .Ok(b) => {
                     let id = b64(b[0..32])
@@ -358,7 +358,7 @@ pub fn oauth_step(move state: OAuthState, status: u32, body: [u8]) -> (OAuthStat
             }
         },
         OAuthState.RegInsert { ctx, to, method, name, id, secret } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (OAuthState.Done, step_err(err)),
                 .Ok(made) => {
                     if made.len() != 1 { return (OAuthState.Done, step_reply(reg_limit_res())) }
@@ -382,7 +382,7 @@ pub fn oauth_step(move state: OAuthState, status: u32, body: [u8]) -> (OAuthStat
             }
         },
         OAuthState.TokClient { ctx, secret } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (OAuthState.Done, step_err(err)),
                 .Ok(rows) => {
                     let no = problem(401, "invalid_client", "This app isn't known, or its secret is wrong.")
@@ -411,7 +411,7 @@ pub fn oauth_step(move state: OAuthState, status: u32, body: [u8]) -> (OAuthStat
             }
         },
         OAuthState.TokCodeRand { ctx, client, code, to, challenge } => {
-            match cf.parse_bytes("crypto", status, body) {
+            match cf.parse_bytes("crypto", outcome) {
                 .Err(err) => (OAuthState.Done, step_err(err)),
                 .Ok(b) => {
                     let refresh = b64(b[0..32])
@@ -423,7 +423,7 @@ pub fn oauth_step(move state: OAuthState, status: u32, body: [u8]) -> (OAuthStat
         },
         OAuthState.TokCodeGive { ctx, client, code, to, challenge, access, refresh } => {
             let _ = ctx
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (OAuthState.Done, step_err(err)),
                 .Ok(made) => {
                     if made.len() == 2 { return (OAuthState.Done, step_reply(token_ok_response(access, refresh))) }
@@ -434,7 +434,7 @@ pub fn oauth_step(move state: OAuthState, status: u32, body: [u8]) -> (OAuthStat
         },
         OAuthState.TokCodeUsed { code, client_id, to, challenge } => {
             let _ = (code, client_id, to, challenge)
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (OAuthState.Done, step_err(err)),
                 .Ok(used) => {
                     if used.len() == 1 {
@@ -446,13 +446,13 @@ pub fn oauth_step(move state: OAuthState, status: u32, body: [u8]) -> (OAuthStat
             }
         },
         OAuthState.TokCodeEnd => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (OAuthState.Done, step_err(err)),
                 .Ok(_) => (OAuthState.Done, step_reply(problem(400, "invalid_grant", "This code can't be used. Start again."))),
             }
         },
         OAuthState.TokRefRand { ctx, client, refresh } => {
-            match cf.parse_bytes("crypto", status, body) {
+            match cf.parse_bytes("crypto", outcome) {
                 .Err(err) => (OAuthState.Done, step_err(err)),
                 .Ok(b) => {
                     let access = b64(b)
@@ -463,7 +463,7 @@ pub fn oauth_step(move state: OAuthState, status: u32, body: [u8]) -> (OAuthStat
             }
         },
         OAuthState.TokRefGive { ctx, client, refresh, access } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (OAuthState.Done, step_err(err)),
                 .Ok(made) => {
                     let ok_res: Option<cf.Response> = if made.len() == 2 { .Some(token_ok_response(access, refresh.clone())) } else { .None }
@@ -473,7 +473,7 @@ pub fn oauth_step(move state: OAuthState, status: u32, body: [u8]) -> (OAuthStat
             }
         },
         OAuthState.TokRefTrim { ctx, client, refresh, ok_res } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (OAuthState.Done, step_err(err)),
                 .Ok(_) => {
                     if ok_res is .Some(r) { return (OAuthState.Done, step_reply(r)) }
@@ -483,7 +483,7 @@ pub fn oauth_step(move state: OAuthState, status: u32, body: [u8]) -> (OAuthStat
             }
         },
         OAuthState.TokRefCheck => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (OAuthState.Done, step_err(err)),
                 .Ok(good) => {
                     if good.len() == 0 { return (OAuthState.Done, step_reply(problem(400, "invalid_grant", "This refresh token can't be used. Connect again."))) }
@@ -494,7 +494,7 @@ pub fn oauth_step(move state: OAuthState, status: u32, body: [u8]) -> (OAuthStat
             }
         },
         OAuthState.RevClient { ctx, secret } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (OAuthState.Done, step_err(err)),
                 .Ok(rows) => {
                     let no = problem(401, "invalid_client", "This app isn't known, or its secret is wrong.")
@@ -507,7 +507,7 @@ pub fn oauth_step(move state: OAuthState, status: u32, body: [u8]) -> (OAuthStat
             }
         },
         OAuthState.RevLookup => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (OAuthState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() == 1 {
@@ -521,7 +521,7 @@ pub fn oauth_step(move state: OAuthState, status: u32, body: [u8]) -> (OAuthStat
             }
         },
         OAuthState.RevEnd => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (OAuthState.Done, step_err(err)),
                 .Ok(_) => {
                     let res = cf.Response.json(200, "{}")
@@ -540,7 +540,7 @@ pub struct Caller { pub person: Person, pub client: str }
 pub fn app_name(name: str) -> str { if name.len() > 0 && lower(name) != "you" { name.clone() } else { "An app" } }
 
 pub enum CallerStep {
-    Call { action: web.worker.Response },
+    Call { action: web.worker.Step },
     Done { caller: Option<Caller> },
     Err { err: cf.BindingError },
 }
@@ -558,10 +558,10 @@ pub fn caller_start(ctx: Ctx, raw: str) -> (CallerState, CallerStep) {
     (CallerState.Query { ctx: ctx.clone() }, CallerStep.Call { action: q })
 }
 
-pub fn caller_step(move state: CallerState, status: u32, body: [u8]) -> (CallerState, CallerStep) {
+pub fn caller_step(move state: CallerState, outcome: web.worker.Outcome) -> (CallerState, CallerStep) {
     match move state {
         CallerState.Query { ctx } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (CallerState.Query { ctx }, CallerStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (CallerState.Query { ctx }, CallerStep.Done { caller: .None }) }
@@ -575,7 +575,7 @@ pub fn caller_step(move state: CallerState, status: u32, body: [u8]) -> (CallerS
             }
         },
         CallerState.Touch { caller } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (CallerState.Touch { caller }, CallerStep.Err { err }),
                 .Ok(_) => (CallerState.Touch { caller: caller.clone() }, CallerStep.Done { caller: .Some(caller) }),
             }

@@ -221,11 +221,11 @@ pub fn history_get_start(c: Ctx, d: Desk, p: ProjectRow, id: i64, what: str) -> 
     (HistoryGetState.QueryVer { ctx: c.clone(), desk: d.clone(), p: p.clone(), id, what: what.clone() }, step_call(q))
 }
 
-pub fn history_get_step(move state: HistoryGetState, status: u32, body: [u8]) -> (HistoryGetState, Step) {
+pub fn history_get_step(move state: HistoryGetState, outcome: web.worker.Outcome) -> (HistoryGetState, Step) {
     match move state {
         HistoryGetState.Done => (HistoryGetState.Done, step_reply(cf.Response.not_found())),
         HistoryGetState.QueryVer { ctx, desk, p, id, what } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (HistoryGetState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (HistoryGetState.Done, step_reply(missing_page(ctx))) }
@@ -281,7 +281,7 @@ pub fn history_get_step(move state: HistoryGetState, status: u32, body: [u8]) ->
             }
         },
         HistoryGetState.QueryLive { ctx, p, made_at, url } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (HistoryGetState.Done, step_err(err)),
                 .Ok(rows) => {
                     let live = rows.len() == 1

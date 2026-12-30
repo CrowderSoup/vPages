@@ -14,7 +14,7 @@ const LEFT_AFTER: i64 = 3600
 // --- Reusable sub-machine: tidy_finish_pending ---
 
 pub enum TidyPendingStep {
-    Call { action: web.worker.Response },
+    Call { action: web.worker.Step },
     Done,
     Err { err: cf.BindingError },
 }
@@ -24,14 +24,14 @@ pub enum TidyPendingState {
     Finish,
 }
 
-pub fn tidy_pending_start() -> (TidyPendingState, web.worker.Response) {
+pub fn tidy_pending_start() -> (TidyPendingState, web.worker.Step) {
     (TidyPendingState.Check, cf.d1_query(1u32, "DB", "SELECT 1 AS y FROM tidy_explained WHERE at < 0 LIMIT 1", []))
 }
 
-pub fn tidy_pending_step(move state: TidyPendingState, status: u32, body: [u8]) -> (TidyPendingState, TidyPendingStep) {
+pub fn tidy_pending_step(move state: TidyPendingState, outcome: web.worker.Outcome) -> (TidyPendingState, TidyPendingStep) {
     match move state {
         TidyPendingState.Check => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (TidyPendingState.Finish, TidyPendingStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() == 0 { return (TidyPendingState.Finish, TidyPendingStep.Done) }
@@ -45,7 +45,7 @@ pub fn tidy_pending_step(move state: TidyPendingState, status: u32, body: [u8]) 
             }
         },
         TidyPendingState.Finish => {
-            match cf.parse_ok("DB", status, body) {
+            match cf.parse_ok("DB", outcome) {
                 .Err(err) => (TidyPendingState.Finish, TidyPendingStep.Err { err }),
                 .Ok(_) => (TidyPendingState.Finish, TidyPendingStep.Done),
             }
@@ -164,11 +164,11 @@ priv fn unknown_next_chunk(ctx_in: Ctx, unexplained: i64, total: i64, report_due
     (TidyState.UnknownDoneSave { ctx, unexplained, total, report_due, gone }, step_call(q))
 }
 
-pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, Step) {
+pub fn tidy_step(move state: TidyState, outcome: web.worker.Outcome) -> (TidyState, Step) {
     match move state {
         TidyState.Done => (TidyState.Done, step_reply(cf.Response.text(200, "0"))),
         TidyState.Guard { ctx } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (TidyState.Done, step_err(err)),
                 .Ok(g) => {
                     if g.len() != 1 || g[0].text("opened_at").len() == 0 || g[0].text("closed_at").len() > 0 {
@@ -185,7 +185,7 @@ pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, 
             }
         },
         TidyState.Housekeeping { ctx } => {
-            match cf.parse_ok("DB", status, body) {
+            match cf.parse_ok("DB", outcome) {
                 .Err(err) => (TidyState.Done, step_err(err)),
                 .Ok(_) => {
                     let (sub, act) = fold_days_start(ctx.clone())
@@ -194,7 +194,7 @@ pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, 
             }
         },
         TidyState.Fold { ctx, sub } => {
-            let (ns, res) = fold_days_step(move sub, status, body)
+            let (ns, res) = fold_days_step(move sub, outcome)
             match res {
                 FoldDaysStep.Call { action } => (TidyState.Fold { ctx, sub: ns }, step_call(action)),
                 FoldDaysStep.Err { err } => (TidyState.Done, step_err(err)),
@@ -205,7 +205,7 @@ pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, 
             }
         },
         TidyState.Pending1 { ctx, sub } => {
-            let (ns, res) = tidy_pending_step(move sub, status, body)
+            let (ns, res) = tidy_pending_step(move sub, outcome)
             match res {
                 TidyPendingStep.Call { action } => (TidyState.Pending1 { ctx, sub: ns }, step_call(action)),
                 TidyPendingStep.Err { err } => (TidyState.Done, step_err(err)),
@@ -216,7 +216,7 @@ pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, 
             }
         },
         TidyState.Unexplained { ctx } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (TidyState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() != 1 || rows[0].is_null("n") {
@@ -229,7 +229,7 @@ pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, 
             }
         },
         TidyState.Total { ctx, unexplained } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (TidyState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() != 1 || rows[0].is_null("n") {
@@ -248,7 +248,7 @@ pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, 
             }
         },
         TidyState.AlertCheck { ctx, unexplained, total } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (TidyState.Done, step_err(err)),
                 .Ok(rows) => {
                     let last_alert: i64 = if rows.len() > 0 { rows[0].int("due_alert_at") } else { 0 }
@@ -258,7 +258,7 @@ pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, 
             }
         },
         TidyState.SweepCandidates { ctx, unexplained, total, report_due } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (TidyState.Done, step_err(err)),
                 .Ok(rows) => {
                     let keys: Vec<str> = []
@@ -281,13 +281,13 @@ pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, 
             }
         },
         TidyState.SweepMarkUsed { ctx, unexplained, total, report_due } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (TidyState.Done, step_err(err)),
                 .Ok(_) => start_versions_clean(ctx, unexplained, total, report_due, 0),
             }
         },
         TidyState.SweepRecheck { ctx, unexplained, total, report_due, keys, keys_json } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (TidyState.Done, step_err(err)),
                 .Ok(rows) => {
                     let count = keys.len().to_i64()
@@ -306,7 +306,7 @@ pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, 
             }
         },
         TidyState.SweepMarkGone { ctx, unexplained, total, report_due, keys, keys_json } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (TidyState.Done, step_err(err)),
                 .Ok(rows) => {
                     let count = keys.len().to_i64()
@@ -325,7 +325,7 @@ pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, 
             }
         },
         TidyState.SweepClaimed { ctx, unexplained, total, report_due, keys, keys_json } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => clear_gone_then_err(keys_json, err),
                 .Ok(rows) => {
                     let count = keys.len().to_i64()
@@ -343,7 +343,7 @@ pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, 
             }
         },
         TidyState.SweepDeleteR2 { ctx, unexplained, total, report_due, keys, keys_json, idx } => {
-            match cf.parse_ok("FILES", status, body) {
+            match cf.parse_ok("FILES", outcome) {
                 .Err(err) => clear_gone_then_err(keys_json, err),
                 .Ok(_) => {
                     let next = idx + 1
@@ -362,17 +362,17 @@ pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, 
             }
         },
         TidyState.SweepAfterR2 { ctx, unexplained, total, report_due, gone } => {
-            match cf.parse_ok("DB", status, body) {
+            match cf.parse_ok("DB", outcome) {
                 .Err(err) => (TidyState.Done, step_err(err)),
                 .Ok(_) => start_versions_clean(ctx, unexplained, total, report_due, gone),
             }
         },
         TidyState.SweepClearGone { err } => {
-            let _ = (status, body)
+            let _ = (outcome)
             (TidyState.Done, step_err(err))
         },
         TidyState.VersionsClean { ctx, unexplained, total, report_due, gone } => {
-            match cf.parse_ok("DB", status, body) {
+            match cf.parse_ok("DB", outcome) {
                 .Err(err) => (TidyState.Done, step_err(err)),
                 .Ok(_) => {
                     let (p, act) = tidy_pending_start()
@@ -381,7 +381,7 @@ pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, 
             }
         },
         TidyState.Pending2 { ctx, unexplained, total, report_due, gone, sub } => {
-            let (ns, res) = tidy_pending_step(move sub, status, body)
+            let (ns, res) = tidy_pending_step(move sub, outcome)
             match res {
                 TidyPendingStep.Call { action } => (TidyState.Pending2 { ctx, unexplained, total, report_due, gone, sub: ns }, step_call(action)),
                 TidyPendingStep.Err { err } => (TidyState.Done, step_err(err)),
@@ -392,7 +392,7 @@ pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, 
             }
         },
         TidyState.UploadsClean { ctx, unexplained, total, report_due, gone } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (TidyState.Done, step_err(err)),
                 .Ok(_) => {
                     let q = cf.d1_query(1u32, "DB", "SELECT unknown_checked_at FROM tidy_state WHERE id = 1 LIMIT 1", [])
@@ -401,7 +401,7 @@ pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, 
             }
         },
         TidyState.UnknownLast { ctx, unexplained, total, report_due, gone } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (TidyState.Done, step_err(err)),
                 .Ok(rows) => {
                     let last: i64 = if rows.len() > 0 { rows[0].int("unknown_checked_at") } else { 0 }
@@ -414,7 +414,7 @@ pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, 
             }
         },
         TidyState.UnknownList { ctx, unexplained, total, report_due, gone, prefix_idx, cursor, bucket_keys, old_keys } => {
-            match cf.parse_r2_list("FILES", status, body) {
+            match cf.parse_r2_list("FILES", outcome) {
                 .Err(err) => (TidyState.Done, step_err(err)),
                 .Ok(page) => {
                     let old_cut_ms = (ctx.now - 86400) * 1000
@@ -439,7 +439,7 @@ pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, 
             }
         },
         TidyState.UnknownKnown { ctx, unexplained, total, report_due, gone, bucket_keys, old_keys, unknown, at, chunk } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (TidyState.Done, step_err(err)),
                 .Ok(rows) => {
                     let known: Vec<str> = []
@@ -453,13 +453,13 @@ pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, 
         },
         TidyState.UnknownRefuseSave { ctx, count, checked } => {
             let _ = ctx
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (TidyState.Done, step_err(err)),
                 .Ok(_) => (TidyState.Done, step_reply(cf.Response.text(409, "clean-up would delete $count of $checked unknown objects, above 100 or 10%; refusing and reporting"))),
             }
         },
         TidyState.UnknownRecheckOne { ctx, unexplained, total, report_due, gone, unknown, idx, checked } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (TidyState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() == 0 {
@@ -477,7 +477,7 @@ pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, 
             }
         },
         TidyState.UnknownDeleteOne { ctx, unexplained, total, report_due, gone, unknown, idx, checked } => {
-            match cf.parse_ok("FILES", status, body) {
+            match cf.parse_ok("FILES", outcome) {
                 .Err(err) => (TidyState.Done, step_err(err)),
                 .Ok(_) => {
                     let next = idx + 1
@@ -491,13 +491,13 @@ pub fn tidy_step(move state: TidyState, status: u32, body: [u8]) -> (TidyState, 
             }
         },
         TidyState.UnknownDoneSave { ctx, unexplained, total, report_due, gone } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (TidyState.Done, step_err(err)),
                 .Ok(_) => finish_tidy(ctx, unexplained, total, report_due, gone),
             }
         },
         TidyState.DueReportSave { unexplained, total } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (TidyState.Done, step_err(err)),
                 .Ok(_) => (TidyState.Done, step_reply(cf.Response.text(409, "clean-up: $unexplained of $total objects became due without a project deletion or replaced version; reporting once a day"))),
             }

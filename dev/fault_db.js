@@ -20,6 +20,18 @@ function wrap(stmt, sql) {
 				if (f === "empty") return [["key"]];
 				return target.raw(...args);
 			};
+			if (prop === "all") return async (...args) => {
+				const f = fault(sql);
+				if (f === "error") throw new Error("forced D1 error for " + sql.slice(0, 60));
+				if (f === "empty") return { success: true, results: [], meta: { changes: 0, last_row_id: 0 } };
+				return target.all(...args);
+			};
+			if (prop === "first") return async (...args) => {
+				const f = fault(sql);
+				if (f === "error") throw new Error("forced D1 error for " + sql.slice(0, 60));
+				if (f === "empty") return null;
+				return target.first(...args);
+			};
 			if (prop === "run") return async (...args) => {
 				const f = fault(sql);
 				if (f === "error") throw new Error("forced D1 error for " + sql.slice(0, 60));

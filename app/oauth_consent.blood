@@ -113,11 +113,11 @@ priv fn decide_redirect(c: Ctx, ask: Ask, q_in: str) -> cf.Response {
     res
 }
 
-pub fn consent_step(move state: ConsentState, status: u32, body: [u8]) -> (ConsentState, Step) {
+pub fn consent_step(move state: ConsentState, outcome: web.worker.Outcome) -> (ConsentState, Step) {
     match move state {
         ConsentState.Done => (ConsentState.Done, step_reply(cf.Response.not_found())),
         ConsentState.LoadClient { ctx, one, is_decide } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ConsentState.Done, step_err(err)),
                 .Ok(rows) => {
                     let .Some(client) = client_from_rows(rows) else { return (ConsentState.Done, step_reply(wrong_res(ctx, "This app isn't known here, or not any more."))) }
@@ -132,7 +132,7 @@ pub fn consent_step(move state: ConsentState, status: u32, body: [u8]) -> (Conse
             }
         },
         ConsentState.DecideRand { ctx, ask } => {
-            match cf.parse_bytes("crypto", status, body) {
+            match cf.parse_bytes("crypto", outcome) {
                 .Err(err) => (ConsentState.Done, step_err(err)),
                 .Ok(b) => {
                     let code = b64(b[0..32])
@@ -143,7 +143,7 @@ pub fn consent_step(move state: ConsentState, status: u32, body: [u8]) -> (Conse
             }
         },
         ConsentState.DecideInsert { ctx, ask, code } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ConsentState.Done, step_err(err)),
                 .Ok(made) => {
                     if made.len() != 1 { return (ConsentState.Done, step_reply(wrong_res(ctx, "You were just signed out."))) }
@@ -153,7 +153,7 @@ pub fn consent_step(move state: ConsentState, status: u32, body: [u8]) -> (Conse
             }
         },
         ConsentState.DecideTouch { ctx, ask, code } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (ConsentState.Done, step_err(err)),
                 .Ok(_) => (ConsentState.Done, step_reply(decide_redirect(ctx, ask, "code=$code"))),
             }
@@ -165,7 +165,7 @@ pub fn consent_step(move state: ConsentState, status: u32, body: [u8]) -> (Conse
 
 pub struct LinkedApp { pub client: str, pub name: str, pub place: str, pub since: i64, pub used: i64 }
 
-pub fn linked_apps_query(c: Ctx) -> web.worker.Response {
+pub fn linked_apps_query(c: Ctx) -> web.worker.Step {
     cf.d1_query(1u32, "DB", "SELECT a.id, a.name, MIN(g.made_at) AS since, MAX(g.used_at) AS used, g.redirect FROM oauth_grants g JOIN oauth_clients a ON a.id = g.client WHERE g.person = ?1 AND g.ended = 0 AND EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.grant_id = g.id AND t.expires_at > ?2) GROUP BY a.id ORDER BY used DESC, a.id", [int(c.person.id), int(c.now)])
 }
 
@@ -177,6 +177,6 @@ pub fn linked_apps_from_rows(rows: Vec<cf.Row>) -> Vec<LinkedApp> {
     out
 }
 
-pub fn disconnect_app_query(c: Ctx, client: str) -> web.worker.Response {
+pub fn disconnect_app_query(c: Ctx, client: str) -> web.worker.Step {
     cf.d1_run(1u32, "DB", "UPDATE oauth_grants SET ended = 1 WHERE person = ? AND client = ? AND ended = 0", [int(c.person.id), text(client)])
 }

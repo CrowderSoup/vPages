@@ -30,11 +30,11 @@ pub fn project_get_start(c: Ctx) -> (ProjectPageState, Step) {
     (ProjectPageState.Desk { ctx: c.clone(), parts, sub }, step_call(act))
 }
 
-pub fn project_get_step(move state: ProjectPageState, status: u32, body: [u8]) -> (ProjectPageState, Step) {
+pub fn project_get_step(move state: ProjectPageState, outcome: web.worker.Outcome) -> (ProjectPageState, Step) {
     match move state {
         ProjectPageState.Done => (ProjectPageState.Done, step_reply(cf.Response.not_found())),
         ProjectPageState.Desk { ctx, parts, sub } => {
-            let (ns, st) = desk_step(move sub, status, body)
+            let (ns, st) = desk_step(move sub, outcome)
             match st {
                 DeskStep.Call { action } => (ProjectPageState.Desk { ctx, parts, sub: ns }, step_call(action)),
                 DeskStep.Err { err } => (ProjectPageState.Done, step_err(err)),
@@ -105,7 +105,7 @@ pub fn project_get_step(move state: ProjectPageState, status: u32, body: [u8]) -
         },
         ProjectPageState.FindMoved { ctx, parts, by_id } => {
             let _ = by_id
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectPageState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (ProjectPageState.Done, step_reply(missing_page(ctx))) }
@@ -117,21 +117,21 @@ pub fn project_get_step(move state: ProjectPageState, status: u32, body: [u8]) -
             }
         },
         ProjectPageState.Stats { sub } => {
-            let (ns, st) = stats_page_step(move sub, status, body)
+            let (ns, st) = stats_page_step(move sub, outcome)
             (ProjectPageState.Stats { sub: ns }, st)
         },
         ProjectPageState.History { sub } => {
-            let (ns, st) = history_get_step(move sub, status, body)
+            let (ns, st) = history_get_step(move sub, outcome)
             (ProjectPageState.History { sub: ns }, st)
         },
         ProjectPageState.PreviewPic { ctx, key } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectPageState.Done, step_err(err)),
                 .Ok(rows) => (ProjectPageState.Done, step_reply(picture_file(ctx, key, if rows.len() == 1 { rows[0].text("preview_type") } else { "" }))),
             }
         },
         ProjectPageState.DetailGrants { ctx, desk, p, tab } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectPageState.Done, step_err(err)),
                 .Ok(rows) => {
                     let emails: Vec<str> = []
@@ -142,7 +142,7 @@ pub fn project_get_step(move state: ProjectPageState, status: u32, body: [u8]) -
             }
         },
         ProjectPageState.DetailMore { ctx, desk, p, tab, emails } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectPageState.Done, step_err(err)),
                 .Ok(more) => {
                     if more.len() != 1 { return (ProjectPageState.Done, step_reply(missing_page(ctx))) }
@@ -165,7 +165,7 @@ pub fn project_get_step(move state: ProjectPageState, status: u32, body: [u8]) -
             }
         },
         ProjectPageState.DetailOvViews { ctx, desk, p, tab, emails, files, versions, former, s } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectPageState.Done, step_err(err)),
                 .Ok(rows) => {
                     let n = counted_from_rows(rows, s)
@@ -175,7 +175,7 @@ pub fn project_get_step(move state: ProjectPageState, status: u32, body: [u8]) -
             }
         },
         ProjectPageState.DetailOvPreview { ctx, desk, p, tab, emails, files, versions, former, n } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectPageState.Done, step_err(err)),
                 .Ok(rows) => {
                     let st = preview_state_from_rows(rows)
@@ -188,7 +188,7 @@ pub fn project_get_step(move state: ProjectPageState, status: u32, body: [u8]) -
             }
         },
         ProjectPageState.DetailFiles { ctx, desk, p, tab, emails, files, versions, former } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectPageState.Done, step_err(err)),
                 .Ok(rows) => {
                     let file_lines: Vec<FileLine> = []
@@ -198,7 +198,7 @@ pub fn project_get_step(move state: ProjectPageState, status: u32, body: [u8]) -
             }
         },
         ProjectPageState.DetailHistRows { ctx, desk, p, tab, emails, files, versions, former } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectPageState.Done, step_err(err)),
                 .Ok(vrows) => {
                     let q = stored_query(ctx.person)
@@ -207,7 +207,7 @@ pub fn project_get_step(move state: ProjectPageState, status: u32, body: [u8]) -
             }
         },
         ProjectPageState.DetailHistStored { ctx, desk, p, tab, emails, files, versions, former, vrows } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectPageState.Done, step_err(err)),
                 .Ok(rows) => {
                     let h = history_data_from_rows(p, vrows, rows[0].int("n"))
