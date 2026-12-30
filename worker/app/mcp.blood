@@ -31,9 +31,8 @@ priv fn no_token(c: Ctx) -> artery.Response {
 }
 
 pub fn mcp(c: Ctx) -> artery.Response needs { Db, Files, artery.RequestData, artery.Crypto, artery.Vars } fails { artery.BindingError } {
-    // Programs don't send this. A page on another site does, and has no business here.
-    let from = c.req.header("origin") ?? ""
-    if from.len() > 0 && from != c.origin { return rpc_error(403, "null", BAD_REQUEST, "Origin not allowed", "") }
+    // Any Origin is fine: Claude sends its own. Only the token counts here, never a cookie, so another site's page can do
+    // nothing with it that whoever holds the token can't do anyway.
     let given = c.req.header("authorization") ?? ""
     let raw: str = if lower(given[0..given.floor_char_boundary(if given.len() < 7 { given.len() } else { 7 })].clone()) == "bearer " { given[7..].trim() } else { "" }
     // Only here, never in the address, where it would end up in logs.

@@ -352,7 +352,8 @@ def check_protocol(ada):
     for name, r in {"no token": app.post(ping, authorization=None), "a wrong token": app.post(ping, "nope"), "an empty one": app.post(ping, authorization="Bearer "), "Basic": app.post(ping, authorization=f"Basic {app.token}"), "a token in the address": app.post(ping, path=f"/mcp?access_token={app.token}", authorization=None), "GET": send("GET", "/mcp"), "a session's cookie": ada.go("POST", "/mcp", json.dumps(ping), {"content-type": "application/json"})}.items():
         ok(f"401: {name}", r.status == 401 and r.json["error"] == "invalid_token" and f'resource_metadata="{ORIGIN}/.well-known/oauth-protected-resource/mcp"' in r.headers["www-authenticate"] and r.headers["www-authenticate"].startswith("Bearer "), (r, r.headers))
     ok("bearer, written small", app.post(ping, authorization=f"bearer {app.token}").status == 200)
-    ok("another site's page", app.post(ping, origin="https://evil.example").status == 403 and app.post(ping, origin=f"http://bob.{PAGES}").status == 403 and app.post(ping, origin="null").status == 403 and app.post(ping, origin=ORIGIN).status == 200)
+    ok("whatever site it comes from, only the token counts", all(app.post(ping, origin=o).status == 200 for o in ["https://claude.ai", "https://evil.example", f"http://bob.{PAGES}", "null", ORIGIN]))
+    ok("and never a cookie", all(ada.go("POST", "/mcp", json.dumps(ping), {"content-type": "application/json", "accept": "application/json, text/event-stream", "origin": o}).status == 401 for o in ["https://claude.ai", ORIGIN]))
     r = send("GET", "/mcp", headers={"authorization": f"Bearer {app.token}"}); ok("no stream", r.status == 405 and r.headers["allow"] == "POST", r)
     ok("other methods", [send(m, "/mcp", headers={"authorization": f"Bearer {app.token}"}).status for m in ["DELETE", "PUT", "OPTIONS"]] == [405] * 3)
     ok("/mcp/ too", app.post(ping, path="/mcp/").json == {"jsonrpc": "2.0", "id": 1, "result": {}})
