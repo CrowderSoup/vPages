@@ -122,6 +122,11 @@ export default {
 		}
 		// The dashboard used to be at the bare domain of people's pages. 307 and 308 keep the method and the body.
 		if (env.OLD_HOME && url.host === env.PAGES_DOMAIN && url.origin !== env.APP_ORIGIN) {
+			// Programs that still have the old MCP address are answered here: sent on to another host, they leave their token behind.
+			if (url.protocol === "https:" && /^\/mcp\/?$/.test(url.pathname)) {
+				const there = new URL(env.APP_ORIGIN + url.pathname + url.search);
+				return respond(new Request(there, request), env, ctx, there, true);
+			}
 			return new Response(null, { status: env.OLD_HOME === "permanent" ? 308 : 307, headers: { location: env.APP_ORIGIN + url.pathname + url.search, "cache-control": "no-store" } });
 		}
 		if (env.APP_ORIGIN.startsWith("https:") && url.protocol === "http:") {

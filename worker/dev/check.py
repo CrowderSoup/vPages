@@ -675,7 +675,13 @@ try:
     r = web("https://ada.pages.test/_auth/accept?token=" + token("handoff", u=who, p=pid2, h="ada", n="/priv2/", lasts=600)); ok("the cookie for private pages is Secure", "; Secure" in (r.headers["set-cookie"] or ""), r)
     ok("plain http goes to https", web("http://ada.pages.test/spot/?a=1").to == "https://ada.pages.test/spot/?a=1" and web("http://vpages.test/logout/", "POST", b"x").status == 403)
     ok("pages over https", web("https://ada.pages.test/spot/").body == "home" and web("https://vpages.test.evil.example/").status == 404)
-    for path in ["/", "/projects/a%20b/?x=1&y=%2F", "/mcp", "//evil.example/"]:
+    sql("INSERT INTO oauth_clients (id, name, redirects, method, made_at) VALUES ('old-mcp', 'Claude', '[]', 'none', 1)"); sql("INSERT INTO oauth_grants (id, client, person, code, redirect, challenge, code_until, resource, made_at, used_at) VALUES ('old-mcp', 'old-mcp', ?, 'old-mcp', '', '', 1, ?, 1, 1)", who, WEB + "/mcp")
+    sql("INSERT INTO oauth_tokens (hash, kind, grant_id, made_at, expires_at) VALUES (?, 'access', 'old-mcp', 1, 9999999999)", base64.urlsafe_b64encode(hashlib.sha256(b"old-mcp-token").digest()).decode().rstrip("="))
+    old_mcp = lambda url, **h: web(url, "POST", b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}', content_type="application/json", accept="application/json, text/event-stream", **h)
+    for at_ in [WEB, "https://pages.test"]: r = old_mcp(at_ + "/mcp", authorization="Bearer old-mcp-token"); ok(f"MCP answers at {at_} itself", r.status == 200 and '"tools"' in r.body, r)
+    r = old_mcp("https://pages.test/mcp"); ok("MCP at the old address asks for a token of the new one", r.status == 401 and f'resource_metadata="{WEB}/.well-known/oauth-protected-resource/mcp"' in (r.headers["www-authenticate"] or ""), r)
+    r = old_mcp("http://pages.test/mcp", authorization="Bearer old-mcp-token"); ok("but not over plain http", r.status == 307, r)
+    for path in ["/", "/projects/a%20b/?x=1&y=%2F", "/mcp/x", "//evil.example/"]:
         for scheme in ["https", "http"]:
             for method in ["GET", "POST"]: r = web(f"{scheme}://pages.test{path}", method, b"x" if method == "POST" else None); ok(f"the old address of the dashboard: {scheme} {method} {path}", r.status == 307 and r.to == WEB + path and not r.headers["set-cookie"], r)
     # And on this computer, but without DEV.
