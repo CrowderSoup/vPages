@@ -1,0 +1,48 @@
+/// Files that come one by one, before the publish that names them. The Worker takes the bytes, so that they don't pass
+/// through here: it asks `begin_upload` where to put them, and says with `end_upload` what it put there.
+namespace vpages
+
+const UPLOAD_SECONDS: i64 = 1200
+const MAX_OPEN: i64 = 40
+
+pub fn create_upload(c: Ctx) -> Obj needs { Db, cf.Crypto } fails { Refused, cf.BindingError } {
+    let raw = new_secret()?
+    let id = new_id()?
+    let made = Db.query("INSERT INTO uploads (id, person, hash, made_at, expires_at) SELECT ?1, id, ?3, ?4, ?4 + $UPLOAD_SECONDS FROM people WHERE id = ?2 AND off = 0 AND (SELECT COUNT(*) FROM uploads WHERE person = ?2 AND consumed_at = 0 AND expires_at > ?4) < $MAX_OPEN RETURNING id", [text(id), int(c.person.id), text(hash(raw)?), int(c.now)])?
+    if made.len() != 1 { fail Refused { why: "Too many unfinished uploads. Publish them or wait for them to expire." } }
+    let o = Obj.new()
+    o.text("id", id)
+    o.text("url", "${c.origin}/_upload/$raw")
+    o.text("method", "PUT")
+    o.int("expires_in", UPLOAD_SECONDS)
+    o.int("max_bytes", MAX_FILE)
+    o
+}
+
+pub fn begin_upload(c: Ctx) -> cf.Response needs { Db, cf.Crypto } fails { cf.BindingError } {
+    let rows = Db.query("SELECT u.id FROM uploads u JOIN people p ON p.id = u.person AND p.off = 0 WHERE u.hash = ? AND u.consumed_at = 0 AND u.expires_at > ?", [text(hash(c.req.text())?), int(c.now)])?
+    if rows.len() != 1 { return cf.Response.not_found() }
+    let key = "uploads/${rows[0].text("id")}/${new_id()?}"
+    let _ = Db.run("INSERT INTO objects (key, made_at, check_at) VALUES (?1, ?2, ?2 + 3600)", [text(key), int(c.now)])?
+    let o = Obj.new()
+    o.text("id", rows[0].text("id"))
+    o.text("key", key)
+    o.int("most", MAX_FILE)
+    cf.Response.json(200, o.done())
+}
+
+pub fn end_upload(c: Ctx) -> cf.Response needs { Db } fails { cf.BindingError } {
+    let v = parsed(c.req.text()) ?? std.json.Value.Null
+    let id = text_at(v, "id") ?? ""
+    let size = int_at(v, "size") ?? 0
+    let sha = text_at(v, "sha256") ?? ""
+    let done = Db.query("UPDATE uploads SET key = ?2, size = ?3, sha256 = ?4 WHERE id = ?1 AND consumed_at = 0 AND expires_at > ?5 RETURNING id", [text(id), text(text_at(v, "key") ?? ""), int(size), text(sha), int(c.now)])?
+    if done.len() != 1 { return cf.Response.not_found() }
+    let o = Obj.new()
+    o.text("id", id)
+    o.int("bytes", size)
+    o.text("sha256", sha)
+    let res = cf.Response.json(200, o.done())
+    no_store(mut res)
+    res
+}

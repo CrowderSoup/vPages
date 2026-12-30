@@ -1,0 +1,238 @@
+/// What the timer does every minute: it clears away what publishing, uploading and signing in leave behind.
+namespace vpages
+
+/// Objects deleted in one go. The rest waits for the next minute.
+const AT_ONCE: u64 = 200
+/// Only these prefixes belong to clean-up. Exports have their own retention and are never touched.
+const SWEEP_PREFIXES: str = "(key LIKE 'pages/%' OR key LIKE 'uploads/%' OR key LIKE 'profiles/%' OR key LIKE 'previews/%')"
+const USED: str = "(EXISTS (SELECT 1 FROM version_files WHERE key = objects.key) OR EXISTS (SELECT 1 FROM uploads WHERE key = objects.key) OR EXISTS (SELECT 1 FROM people WHERE picture_key = objects.key) OR EXISTS (SELECT 1 FROM projects WHERE preview_key = objects.key) OR EXISTS (SELECT 1 FROM versions WHERE picture_key = objects.key))"
+
+/// How long a version that newer ones pushed off the list can still come back by undoing a restore, and how long a publish
+/// may take before what it wrote counts as left behind.
+const LEFT_AFTER: i64 = 3600
+
+pub fn tidy(c: Ctx) -> cf.Response needs { Db, Files } fails { cf.BindingError } {
+    // Never before the load is finalized/opened, and never while closed before going back.
+    let g = Db.query("SELECT opened_at, closed_at FROM move_guard WHERE id = 1 LIMIT 1", [])?
+    if g.len() != 1 || g[0].text("opened_at").len() == 0 || g[0].text("closed_at").len() > 0 {
+        return cf.Response.text(200, "0")
+    }
+    // What has nothing to do with objects comes first, so that it goes on when the clean-up of objects refuses.
+    let _ = Db.run("DELETE FROM sessions WHERE expires_at < ?", [int(c.now)])?
+    let _ = Db.run("DELETE FROM waitlist_attempts WHERE at < ?", [int(c.now - 86400)])?
+    let _ = Db.run("DELETE FROM outbox WHERE made_at < ?", [int(c.now - 172800)])?
+    tidy_oauth(c)?
+    fold_days(c)?
+    tidy_finish_pending()?
+    // Unexplained rows that became due (not a project deletion or replaced version) are reported once
+    // a day, before their day of grace is over. Explained due objects stay out of this count.
+    // Freshly written bytes and previews start with check_at = made_at + 3600 (their own
+    // creation wait); only a later due time means a reference or row vanished.
+    let unexplained_rows = Db.query("/* tidy-unexplained */ SELECT COUNT(*) AS n FROM objects WHERE $SWEEP_PREFIXES AND check_at > made_at + 3600 AND check_at > 0 AND gone = 0 AND NOT $USED AND NOT EXISTS (SELECT 1 FROM tidy_explained WHERE key = objects.key AND at >= 0)", [])?
+    if unexplained_rows.len() != 1 || unexplained_rows[0].is_null("n") {
+        fail cf.BindingError { binding: "clean-up", reason: "the unexplained object count is missing or odd; refusing" }
+    }
+    let unexplained = unexplained_rows[0].int("n")
+    let total_rows = Db.query("/* tidy-total */ SELECT COUNT(*) AS n FROM objects WHERE $SWEEP_PREFIXES", [])?
+    if total_rows.len() != 1 || total_rows[0].is_null("n") {
+        fail cf.BindingError { binding: "clean-up", reason: "the object count is missing or odd; refusing" }
+    }
+    let total = total_rows[0].int("n")
+    if unexplained < 0 || total < 0 {
+        fail cf.BindingError { binding: "clean-up", reason: "the object count is negative; refusing" }
+    }
+    let mut_report_due = false
+    if unexplained > 100 || (total > 0 && unexplained * 10 > total) {
+        let state_rows = Db.query("SELECT due_alert_at FROM tidy_state WHERE id = 1 LIMIT 1", [])?
+        let last_alert: i64 = if state_rows.len() > 0 { state_rows[0].int("due_alert_at") } else { 0 }
+        if last_alert == 0 || c.now - last_alert >= 86400 { mut_report_due = true }
+    }
+    // Objects whose own row says why they go (a project deleted, a version replaced, an upload expired)
+    // go in bounded portions without the guard; each part is checked again right before deleting.
+    let gone = sweep(c)?
+    // Versions the app itself gives up (abandoned/failed draft, or an old version pushed off
+    // the list) are explained; a bad migration deleting rows directly is not.
+    let version_dies = "(number = 0 AND made_at < ?) OR (dropped_at > 0 AND dropped_at < ? AND kept = 0 AND id NOT IN (SELECT current FROM projects))"
+    let _ = Db.run("INSERT OR IGNORE INTO tidy_explained (key, at) SELECT DISTINCT key, -1 FROM version_files WHERE version IN (SELECT id FROM versions WHERE $version_dies)", [int(c.now - LEFT_AFTER), int(c.now - LEFT_AFTER)])?
+    let _ = Db.run("INSERT OR IGNORE INTO tidy_explained (key, at) SELECT DISTINCT picture_key, -1 FROM versions WHERE picture_key IS NOT NULL AND $version_dies", [int(c.now - LEFT_AFTER), int(c.now - LEFT_AFTER)])?
+    let _ = Db.run("DELETE FROM versions WHERE number = 0 AND made_at < ?", [int(c.now - LEFT_AFTER)])?
+    let _ = Db.run("DELETE FROM versions WHERE dropped_at > 0 AND dropped_at < ? AND kept = 0 AND id NOT IN (SELECT current FROM projects)", [int(c.now - LEFT_AFTER)])?
+    tidy_finish_pending()?
+    // Used ones stay a while so that sending to one again is refused, and not taken for a mistake in the address.
+    let _ = Db.run("DELETE FROM uploads WHERE expires_at < ?", [int(c.now)])?
+    // Objects nobody knows are found only by listing the bucket. They still have the guard, checked once a day;
+    // a refusal there is reported then and does not undo the work above or ring every minute.
+    match sweep_unknown(c)? {
+        .Some(refused) => return refused,
+        .None => {},
+    }
+    if mut_report_due {
+        let _ = Db.run("INSERT INTO tidy_state (id, due_alert_at, due_count, due_total) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET due_alert_at = excluded.due_alert_at, due_count = excluded.due_count, due_total = excluded.due_total", [int(c.now), int(unexplained), int(total)])?
+        return cf.Response.text(409, "clean-up: $unexplained of $total objects became due without a project deletion or replaced version; reporting once a day")
+    }
+    cf.Response.text(200, "$gone")
+}
+
+/// Finishes a deliberate version deletion: keys that became free get the explained grace
+/// (15 minutes); pending marks on still-used keys are dropped. Runs again each timer tick so a
+/// stopped trigger cannot leave a mark around.
+pub fn tidy_finish_pending() needs { Db } fails { cf.BindingError } {
+    let pending = Db.query("SELECT 1 AS y FROM tidy_explained WHERE at < 0 LIMIT 1", [])?
+    if pending.len() == 0 { return }
+    let _ = Db.run("UPDATE objects SET check_at = unixepoch() + 900 WHERE key IN (SELECT key FROM tidy_explained WHERE at < 0) AND NOT EXISTS (SELECT 1 FROM version_files WHERE key = objects.key) AND NOT EXISTS (SELECT 1 FROM uploads WHERE key = objects.key) AND NOT EXISTS (SELECT 1 FROM people WHERE picture_key = objects.key) AND NOT EXISTS (SELECT 1 FROM projects WHERE preview_key = objects.key) AND NOT EXISTS (SELECT 1 FROM versions WHERE picture_key = objects.key)", [])?
+    let _ = Db.run("UPDATE tidy_explained SET at = unixepoch() WHERE at < 0 AND NOT EXISTS (SELECT 1 FROM version_files WHERE key = tidy_explained.key) AND NOT EXISTS (SELECT 1 FROM uploads WHERE key = tidy_explained.key) AND NOT EXISTS (SELECT 1 FROM people WHERE picture_key = tidy_explained.key) AND NOT EXISTS (SELECT 1 FROM projects WHERE preview_key = tidy_explained.key) AND NOT EXISTS (SELECT 1 FROM versions WHERE picture_key = tidy_explained.key)", [])?
+    let _ = Db.run("DELETE FROM tidy_explained WHERE at < 0", [])?
+}
+
+priv fn clear_gone(keys_json: str) needs { Db } {
+    let _ = try {
+        let _ = Db.run("UPDATE objects SET gone = 0 WHERE gone = 1 AND key IN (SELECT value FROM json_each(?))", [text(keys_json)])?
+        true
+    } catch { cf.BindingError { .. } => false }
+}
+
+/// Deletes bytes named by object rows whose check_at came due and that no living row uses any more.
+/// Bounded to AT_ONCE per run, asked about again before marking and once more right before each R2
+/// delete pass. Any read error, odd answer or mismatch changes nothing. Only listed prefixes.
+priv fn sweep(c: Ctx) -> u64 needs { Db, Files } fails { cf.BindingError } {
+    // Nothing is deleted while it is younger than a day, even if its check_at came due.
+    let old_enough = c.now - 86400
+    let candidate_rows = Db.query("/* tidy-candidates */ SELECT key FROM objects WHERE $SWEEP_PREFIXES AND check_at > 0 AND check_at <= ? AND made_at <= ? AND gone = 0 AND NOT $USED ORDER BY key LIMIT ?", [int(c.now), int(old_enough), int(AT_ONCE.to_i64())])?
+    let keys: Vec<str> = []
+    for r in candidate_rows {
+        let k = r.text("key")
+        if k.len() == 0 {
+            fail cf.BindingError { binding: "clean-up", reason: "a candidate key is empty; refusing" }
+        }
+        keys.push(k)
+    }
+    let count = keys.len().to_i64()
+    if count == 0 {
+        // Used objects whose check_at came due are marked checked without touching bytes.
+        let _ = Db.run("UPDATE objects SET check_at = 0 WHERE $SWEEP_PREFIXES AND check_at > 0 AND check_at <= ? AND gone = 0 AND $USED", [int(c.now)])?
+        return 0
+    }
+    let keys_json = json_texts(keys.clone())
+    // Ask again right before marking: the exact same candidates must still be due and unreferenced.
+    let recheck_rows = Db.query("/* tidy-recheck */ SELECT key FROM objects WHERE key IN (SELECT value FROM json_each(?)) AND $SWEEP_PREFIXES AND check_at > 0 AND check_at <= ? AND made_at <= ? AND gone = 0 AND NOT $USED ORDER BY key", [text(keys_json.clone()), int(c.now), int(old_enough)])?
+    if recheck_rows.len().to_i64() != count {
+        fail cf.BindingError { binding: "clean-up", reason: "the recheck returned ${recheck_rows.len()} of $count candidates; refusing" }
+    }
+    for i in 0..keys.len() {
+        if recheck_rows[i].text("key") != keys[i] {
+            fail cf.BindingError { binding: "clean-up", reason: "the recheck no longer matches the candidates; refusing" }
+        }
+    }
+    let marked_rows = Db.query("UPDATE objects SET gone = 1 WHERE key IN (SELECT value FROM json_each(?)) AND $SWEEP_PREFIXES AND gone = 0 AND check_at > 0 AND check_at <= ? AND made_at <= ? AND NOT $USED RETURNING key", [text(keys_json.clone()), int(c.now), int(old_enough)])?
+    if marked_rows.len().to_i64() != count {
+        clear_gone(keys_json.clone())
+        fail cf.BindingError { binding: "clean-up", reason: "marking found ${marked_rows.len()} of $count candidates; refusing" }
+    }
+    for r in marked_rows {
+        if !keys.contains(r.text("key")) {
+            clear_gone(keys_json.clone())
+            fail cf.BindingError { binding: "clean-up", reason: "marking returned another key; refusing" }
+        }
+    }
+    // Last look before any bytes are deleted. A read error here clears the marks before failing.
+    let claimed_opt: Result<Vec<cf.Row>, cf.BindingError> = try {
+        .Ok(Db.query("/* tidy-claimed */ SELECT key FROM objects WHERE key IN (SELECT value FROM json_each(?)) AND $SWEEP_PREFIXES AND gone = 1 AND check_at > 0 AND check_at <= ? AND made_at <= ? AND NOT $USED ORDER BY key", [text(keys_json.clone()), int(c.now), int(old_enough)])?)
+    } catch { cf.BindingError { binding, reason } => {
+        clear_gone(keys_json.clone());
+        .Err(cf.BindingError { binding: binding, reason: reason })
+    } }
+    let claimed_rows = match claimed_opt {
+        .Ok(rows) => rows,
+        .Err(e) => fail e,
+    }
+    if claimed_rows.len().to_i64() != count {
+        clear_gone(keys_json.clone())
+        fail cf.BindingError { binding: "clean-up", reason: "the final claimed check returned ${claimed_rows.len()} of $count; refusing" }
+    }
+    for i in 0..keys.len() {
+        if claimed_rows[i].text("key") != keys[i] {
+            clear_gone(keys_json.clone())
+            fail cf.BindingError { binding: "clean-up", reason: "the final claimed check no longer matches the candidates; refusing" }
+        }
+    }
+    let removed: Result<u64, cf.BindingError> = try {
+        let n: u64 = 0
+        for k in keys.clone() {
+            Files.delete(k.clone())?
+            n += 1
+        }
+        .Ok(n)
+    } catch { cf.BindingError { binding, reason } => .Err(cf.BindingError { binding: binding, reason: reason }) }
+    match removed {
+        .Ok(n) => {
+            let _ = Db.run("DELETE FROM objects WHERE gone = 1 AND key IN (SELECT value FROM json_each(?))", [text(keys_json.clone())])?
+            let _ = Db.run("DELETE FROM tidy_explained WHERE key IN (SELECT value FROM json_each(?))", [text(keys_json.clone())])?
+            let _ = Db.run("UPDATE objects SET check_at = 0 WHERE $SWEEP_PREFIXES AND check_at > 0 AND check_at <= ? AND gone = 0 AND $USED", [int(c.now)])?
+            let _ = Db.run("DELETE FROM tidy_explained WHERE key IN (SELECT key FROM objects WHERE $USED)", [])?
+            n
+        },
+        .Err(e) => {
+            clear_gone(keys_json.clone());
+            fail e
+        },
+    }
+}
+
+/// Finds R2 objects in the cleanup prefixes that have no row in objects at all. Once a day: the
+/// guard (more than 100 or 10% of all checked) refuses them in one report, without touching them
+/// and without failing the timer every minute.
+priv fn sweep_unknown(c: Ctx) -> Option<cf.Response> needs { Db, Files } fails { cf.BindingError } {
+    let last_rows = Db.query("SELECT unknown_checked_at FROM tidy_state WHERE id = 1 LIMIT 1", [])?
+    let mut_last: i64 = 0
+    if last_rows.len() > 0 { mut_last = last_rows[0].int("unknown_checked_at") }
+    if mut_last > 0 && c.now - mut_last < 86400 { return .None }
+    let bucket_keys: Vec<str> = []
+    let old_keys: Vec<str> = []
+    let old_cut_ms = (c.now - 86400) * 1000
+    for prefix in ["pages/", "uploads/", "profiles/", "previews/"] {
+        let cursor = ""
+        let done = false
+        while !done {
+            let page = Files.list(cf.R2List { prefix: prefix.clone(), cursor: cursor.clone(), limit: 1000, delimiter: "" })?
+            for obj in page.objects {
+                let k = obj.key.clone()
+                bucket_keys.push(k.clone())
+                if obj.uploaded.to_i64() > 0 && obj.uploaded.to_i64() <= old_cut_ms {
+                    old_keys.push(k)
+                }
+            }
+            if page.truncated && page.cursor.len() > 0 && page.cursor != cursor {
+                cursor = page.cursor.clone()
+            } else { done = true }
+        }
+    }
+    let unknown: Vec<str> = []
+    let checked = bucket_keys.len().to_i64()
+    let at: u64 = 0
+    while at < bucket_keys.len() {
+        let end: u64 = if at + 100 > bucket_keys.len() { bucket_keys.len() } else { at + 100 }
+        let chunk: Vec<str> = []
+        let i = at
+        while i < end { chunk.push(bucket_keys[i].clone()); i += 1 }
+        let known_rows = Db.query("SELECT key FROM objects WHERE key IN (SELECT value FROM json_each(?))", [text(json_texts(chunk.clone()))])?
+        let known: Vec<str> = []
+        for r in known_rows { known.push(r.text("key")) }
+        for k in chunk {
+            if !known.contains(k.clone()) && old_keys.contains(k.clone()) { unknown.push(k.clone()) }
+        }
+        at = end
+    }
+    let count = unknown.len().to_i64()
+    if count > 100 || (checked > 0 && count * 10 > checked) {
+        let _ = Db.run("INSERT INTO tidy_state (id, unknown_checked_at, unknown_alert_at, unknown_count, unknown_total) VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET unknown_checked_at = excluded.unknown_checked_at, unknown_alert_at = excluded.unknown_alert_at, unknown_count = excluded.unknown_count, unknown_total = excluded.unknown_total", [int(c.now), int(c.now), int(count), int(checked)])?
+        let res = cf.Response.text(409, "clean-up would delete $count of $checked unknown objects, above 100 or 10%; refusing and reporting")
+        return .Some(res)
+    }
+    for k in unknown.clone() {
+        // Right before deleting, make sure no row has appeared for it.
+        let rows = Db.query("SELECT 1 AS y FROM objects WHERE key = ? LIMIT 1", [text(k.clone())])?
+        if rows.len() == 0 { Files.delete(k.clone())? }
+    }
+    let _ = Db.run("INSERT INTO tidy_state (id, unknown_checked_at, unknown_alert_at, unknown_count, unknown_total) VALUES (1, ?, 0, ?, ?) ON CONFLICT(id) DO UPDATE SET unknown_checked_at = excluded.unknown_checked_at, unknown_count = excluded.unknown_count, unknown_total = excluded.unknown_total", [int(c.now), int(count), int(checked)])?
+    .None
+}

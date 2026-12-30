@@ -1,0 +1,40 @@
+namespace vpages
+
+fn order_row(cols: Vec<str>, vals: Vec<cf.Value>) -> cf.Row { cf.Row.of(cols, vals) }
+
+test "project text ordering follows PostgreSQL en_US.UTF-8 (mixed case, accents, emoji)" {
+    let cols: Vec<str> = ["slug"]
+    let names: Vec<str> = ["Zebra", "apple", "Ábaco", "Apple", "alpha", "📚 Book List", "ABC", "ábc"]
+    let rows: Vec<cf.Row> = []
+    for n in names { rows.push(order_row(cols.clone(), [text(n)])) }
+    let got: Vec<str> = []
+    for r in rows_by_text(rows, "slug", "") { got.push(r.text("slug")) }
+    assert got == ["Ábaco", "ABC", "ábc", "alpha", "apple", "Apple", "📚 Book List", "Zebra"]
+    assert text_order("apple", "Apple") is .Less && text_order("Ábaco", "ABC") is .Less && text_order("📚 Book List", "alpha") is .Greater
+}
+
+test "shared project ordering follows owner handle then slug" {
+    let cols: Vec<str> = ["handle", "slug"]
+    let rows: Vec<cf.Row> = []
+    rows.push(order_row(cols.clone(), [text("zed"), text("a")]))
+    rows.push(order_row(cols.clone(), [text("Élodie"), text("z")]))
+    rows.push(order_row(cols.clone(), [text("alpha"), text("Zebra")]))
+    rows.push(order_row(cols.clone(), [text("alpha"), text("apple")]))
+    rows.push(order_row(cols.clone(), [text("alpha"), text("Ábaco")]))
+    let got: Vec<str> = []
+    for r in rows_by_text(rows, "handle", "slug") { got.push("${r.text("handle")}/${r.text("slug")}") }
+    assert got == ["alpha/Ábaco", "alpha/apple", "alpha/Zebra", "Élodie/z", "zed/a"]
+}
+
+test "recent project ordering keeps updated_at descending then en_US slug" {
+    let cols: Vec<str> = ["updated_at", "slug"]
+    let rows: Vec<cf.Row> = []
+    rows.push(order_row(cols.clone(), [int(10), text("zebra")]))
+    rows.push(order_row(cols.clone(), [int(20), text("apple")]))
+    rows.push(order_row(cols.clone(), [int(20), text("Apple")]))
+    rows.push(order_row(cols.clone(), [int(20), text("Ábaco")]))
+    rows.push(order_row(cols.clone(), [int(5), text("a")]))
+    let got: Vec<str> = []
+    for r in rows_by_recent_text(rows, "updated_at", "slug") { got.push(r.text("slug")) }
+    assert got == ["Ábaco", "apple", "Apple", "zebra", "a"]
+}

@@ -1,0 +1,354 @@
+/// The start page for people who aren't signed in, with the waitlist's form at its end.
+namespace vpages
+
+priv fn demo_of(name: str) -> str needs { cf.Vars } {
+    let base = cf.Vars.get("DEMO_URL") ?? ""
+    if base.len() == 0 { return "" }
+    for p in pairs_in(cf.Vars.get("DEMO_PAGES") ?? "") { if p.0 == name { return "$base${p.1}/" } }
+    ""
+}
+
+priv fn draw_example(pages: str, slug: str, private: bool, title: str, copy: str, demo: str, demo_label: str, mut v: web.View<()>) {
+    v.el("article", class: "card example-card") { v =>
+        v.div(class: "example-top") { v =>
+            v.code(class: "example-url") { v =>
+                v.text("you.$pages/")
+                v.el("b") { v => v.text(slug) }
+                v.text("/")
+            }
+            v.span(class: if private { "chip copper" } else { "chip" }) { v => v.text(if private { "Private" } else { "Public" }) }
+        }
+        v.h3 { v => v.text(title) }
+        v.p { v => v.text(copy) }
+        if demo.len() > 0 {
+            v.link(demo, class: "example-demo") { v =>
+                v.attr("target", "_blank"); v.attr("rel", "noopener")
+                v.text("$demo_label ")
+                svg_icon("i-external", "i sm", mut v)
+            }
+        }
+    }
+}
+
+/// `why` is what was wrong with the form, whose fields keep what was typed.
+pub fn landing(c: Ctx, why: str, username: str, email: str) -> cf.Response needs { cf.Vars } {
+    let image = c.asset("og-image.png")
+    let pages = c.pages.clone()
+    let head: Vec<web.Head.Tag> = [
+        web.Head.Tag.meta("description", "A drop-in home for everything your AI builds — without vendor lock-in. Connect vPages to Claude, ChatGPT, Cursor, or any MCP-ready AI and publish under your own subdomain in seconds."),
+        web.Head.Tag.meta("og:title", "vPages · Like Artifacts, without the vendor lock-in"),
+        web.Head.Tag.meta("og:description", "Connect vPages once, ask any MCP-ready AI to publish, and your page goes live at you.$pages — public or private, zero coding required."),
+        web.Head.Tag.meta("og:url", "${c.origin}/"),
+        web.Head.Tag.meta("og:type", "website"),
+        web.Head.Tag.meta("og:image", image),
+        web.Head.Tag.meta("og:image:width", "1200"),
+        web.Head.Tag.meta("og:image:height", "630"),
+        web.Head.Tag.meta("og:image:alt", "vPages — Like Artifacts, without the vendor lock-in. Publish anything your AI builds to you.$pages in seconds."),
+        web.Head.Tag.meta("twitter:card", "summary_large_image"),
+        web.Head.Tag.meta("twitter:title", "vPages · Like Artifacts, without the vendor lock-in"),
+        web.Head.Tag.meta("twitter:description", "Connect vPages once, ask any MCP-ready AI to publish, and your page goes live at you.$pages — public or private, zero coding required."),
+        web.Head.Tag.meta("twitter:image", image),
+    ]
+    let demo = cf.Vars.get("DEMO_URL") ?? ""
+    let strava = demo_of("strava")
+    let bingo = demo_of("nature-bingo")
+    let designs = demo_of("app-designs")
+    let wire = demo_of("local-wire")
+    let apps = pairs_in(cf.Vars.get("APPS") ?? "")
+    let shown = if username.len() > 0 { username.clone() } else { "your-handle" }
+    open_page(c, if why.len() > 0 { 400 } else { 200 }, "vPages · Like Artifacts, without the vendor lock-in", "home scene", move head) { v =>
+        draw_hills(mut v)
+        v.section(class: "landing-hero") { v =>
+            v.div(class: "hero-copy") { v =>
+                v.span(class: "chip") { v => v.text("Works with any AI · No code required") }
+                v.h1 { v => v.text("Like Artifacts, without the vendor lock-in.") }
+                v.p(class: "lede") { v => v.text("Claude Artifacts are great — until the games, trackers, and dashboards you made are trapped inside one AI app. Connect vPages once, tell Claude, ChatGPT, or any MCP-ready AI to publish, and your page goes live at your own address in seconds.") }
+                v.el("form", class: "hero-claim") { v =>
+                    v.attr("action", "#waitlist"); v.attr("data-hero-claim", "")
+                    v.label(class: "hero-claim-field") { v =>
+                        v.span(class: "visually-hidden") { v => v.text("Desired username") }
+                        v.el("input") { v => v.attr("type", "text"); v.attr("name", "handle"); v.attr("autocomplete", "off"); v.attr("autocapitalize", "none"); v.attr("spellcheck", "false"); v.attr("placeholder", "your-name"); v.attr("data-hero-claim-input", "") }
+                        v.span(class: "hero-claim-suffix") { v => v.attr("aria-hidden", "true"); v.text(".$pages") }
+                    }
+                    v.el("button", class: "btn") { v => v.attr("type", "submit"); v.text("Hold your name") }
+                }
+                v.div(class: "hero-subactions") { v =>
+                    v.link("#examples", class: "hero-link") { v => v.text("See what people publish") }
+                    if demo.len() > 0 {
+                        v.span(class: "hero-sep") { v => v.attr("aria-hidden", "true"); v.text("·") }
+                        v.link(demo, class: "hero-link") { v =>
+                            v.attr("target", "_blank"); v.attr("rel", "noopener")
+                            v.text("Explore a live profile ")
+                            svg_icon("i-external", "i sm", mut v)
+                        }
+                    }
+                }
+                v.p(class: "hero-note") { v => v.text("Zero coding or hosting setup · Free during early access") }
+            }
+            v.div(class: "showcase-card card") { v =>
+                v.attr("data-hero-domain", pages)
+                v.attr("aria-label", "Interactive examples of publishing to vPages from different AI apps")
+                v.div(class: "showcase-switcher") { v =>
+                    v.attr("role", "tablist"); v.attr("aria-label", "Example projects")
+                    v.el("button", class: "switcher-pill") { v => v.attr("type", "button"); v.attr("role", "tab"); v.attr("aria-selected", "true"); v.attr("data-hero-tab", "strava"); v.attr("data-demo", strava); v.text("Training Log") }
+                    v.el("button", class: "switcher-pill") { v => v.attr("type", "button"); v.attr("role", "tab"); v.attr("aria-selected", "false"); v.attr("data-hero-tab", "bingo"); v.attr("data-demo", bingo); v.text("Nature Bingo") }
+                    v.el("button", class: "switcher-pill") { v => v.attr("type", "button"); v.attr("role", "tab"); v.attr("aria-selected", "false"); v.attr("data-hero-tab", "finance"); v.text("Weekly Finance") }
+                }
+                v.div(class: "showcase-prompt") { v =>
+                    v.div(class: "showcase-bar") { v =>
+                        v.span(class: "showcase-badge") { v => v.attr("data-hero-app", ""); v.text("Claude · Connected via MCP") }
+                        v.span(class: "showcase-tool") { v => v.attr("data-hero-tool", ""); v.text("Published") }
+                    }
+                    v.p(class: "prompt-line") { v =>
+                        v.span(class: "prompt-who") { v => v.text("You") }
+                        v.text(" ")
+                        v.span { v => v.attr("data-hero-prompt", ""); v.text("“Update my Strava training log with this morning's 10K and publish it to vPages.”") }
+                    }
+                    v.div(class: "tool-reply") { v =>
+                        svg_icon("i-check", "i sm teal", mut v)
+                        v.span { v =>
+                            v.attr("data-hero-reply", "")
+                            v.text("Live at ")
+                            v.el("strong") { v => v.text("you.$pages/strava/") }
+                        }
+                    }
+                }
+                v.div(class: "showcase-browser") { v =>
+                    v.div(class: "browser-chrome") { v =>
+                        v.span(class: "browser-dots") { v => v.attr("aria-hidden", "true"); v.el("i") { _ => }; v.el("i") { _ => }; v.el("i") { _ => } }
+                        v.span(class: "browser-url") { v =>
+                            v.el("svg", class: "i sm") { v => v.attr("aria-hidden", "true"); v.attr("data-hero-lock", ""); v.attr("hidden", ""); v.el("use") { v => v.attr("href", "#i-lock") } }
+                            v.el("svg", class: "i sm") { v => v.attr("aria-hidden", "true"); v.attr("data-hero-globe", ""); v.el("use") { v => v.attr("href", "#i-globe") } }
+                            v.span(class: "url-text") { v =>
+                                v.el("b") { v => v.text("you") }
+                                v.text(".$pages/")
+                                v.el("b") { v => v.attr("data-hero-slug", ""); v.text("strava") }
+                                v.text("/")
+                            }
+                        }
+                        v.span(class: "chip") { v => v.attr("data-hero-badge", ""); v.text("Public") }
+                    }
+                    v.div(class: "browser-body") { v =>
+                        v.div(class: "mock-head") { v =>
+                            v.div { v =>
+                                v.p(class: "mock-kicker") { v => v.attr("data-hero-kicker", ""); v.text("Week 12 · Marathon Block") }
+                                v.p(class: "mock-title") { v => v.attr("data-hero-title", ""); v.text("Strava Training Log") }
+                            }
+                            v.span(class: "mock-stat") { v => v.attr("data-hero-stat", ""); v.text("48.2 mi") }
+                        }
+                        v.div(class: "mock-bars") { v =>
+                            v.attr("aria-hidden", "true"); v.attr("data-hero-visual", "bars")
+                            for cls in ["b1", "b2", "b3", "b4", "b5", "b6", "b7"] { v.span(class: cls) { _ => } }
+                        }
+                        v.div(class: "mock-bingo") { v =>
+                            v.attr("data-hero-visual", "bingo"); v.attr("hidden", "")
+                            for tile in [("Pinecone", true), ("Hawk", true), ("Mossy rock", false), ("Trail sign", true), ("Wildflower", true), ("Creek", false)] {
+                                v.el("button", class: if tile.1 { "bingo-tile found" } else { "bingo-tile" }) { v =>
+                                    v.attr("type", "button"); v.attr("aria-pressed", if tile.1 { "true" } else { "false" }); v.text(tile.0)
+                                }
+                            }
+                        }
+                        v.div(class: "mock-ledger") { v =>
+                            v.attr("aria-hidden", "true"); v.attr("data-hero-visual", "ledger"); v.attr("hidden", "")
+                            v.div(class: "ledger-row") { v => v.span { v => v.text("Groceries") }; v.el("b") { v => v.text("$184") } }
+                            v.div(class: "ledger-row") { v => v.span { v => v.text("Dining") }; v.el("b") { v => v.text("$62") } }
+                            v.div(class: "ledger-row") { v => v.span { v => v.text("Savings rate") }; v.el("b", class: "teal-num") { v => v.text("31%") } }
+                        }
+                        v.div(class: "mock-foot") { v =>
+                            v.span { v => v.attr("data-hero-foot-left", ""); v.text("Listed on you.$pages") }
+                            if strava.len() > 0 {
+                                v.link(strava, class: "mock-demo-link") { v =>
+                                    v.attr("target", "_blank"); v.attr("rel", "noopener"); v.attr("data-hero-demo-link", "")
+                                    v.text("Try real demo ")
+                                    svg_icon("i-external", "i sm", mut v)
+                                }
+                                v.span { v => v.attr("data-hero-foot-right", ""); v.attr("hidden", ""); v.text("Private link") }
+                            } else {
+                                v.link("/", class: "mock-demo-link") { v =>
+                                    v.attr("target", "_blank"); v.attr("rel", "noopener"); v.attr("data-hero-demo-link", ""); v.attr("hidden", "")
+                                    v.text("Try real demo ")
+                                    svg_icon("i-external", "i sm", mut v)
+                                }
+                                v.span { v => v.attr("data-hero-foot-right", ""); v.text("Built-in privacy-first stats") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.section(class: "compat-strip") { v =>
+            v.attr("aria-label", "Compatible AI clients")
+            v.span(class: "compat-label") { v => v.text("Works with") }
+            v.ul(class: "compat-list") { v =>
+                for client in ["Claude", "ChatGPT", "Cursor", "Goose", "Any MCP client"] { v.li { v => v.text(client) } }
+            }
+        }
+        v.section(class: "landing-section", id: "examples") { v =>
+            v.div(class: "section-intro") { v =>
+                v.p(class: "label") { v => v.text("What actually lives on vPages") }
+                v.h2 { v => v.text("Anything your AI can build, one sentence away.") }
+                v.p(class: "muted") { v => v.text("When publishing takes zero setup, you stop leaving your best creations buried in old chats — and start opening them on your phone or sharing real links with friends and family.") }
+            }
+            v.div(class: "example-grid") { v =>
+                draw_example(pages, "nature-bingo", false, "Playable games & family toys", "Road-trip trivia, backyard bingo for the kids, an Etch-a-Sketch, or a weekend arcade game — live on a real link anyone can play on their phone.", bingo, "Play Nature Bingo live", mut v)
+                draw_example(pages, "strava", false, "Personal trackers & wrap-ups", "Training logs, race-day planners, and year-in-review pages that your AI updates whenever you drop in new numbers.", strava, "Open live training log", mut v)
+                draw_example(pages, "weekly-finance", true, "Private family & money dashboards", "Weekly budget reports, shared trip costs, and personal notes locked down to just you and the specific emails you invite.", "", "", mut v)
+                draw_example(pages, "app-designs", false, "Clickable mockups & ideas", "Share an interactive first-pass design or product idea as a clean link instead of pasting static screenshots into chat.", designs, "View live UI mockup", mut v)
+                draw_example(pages, "local-wire", false, "Full multi-page sites & guides", "Local community pages, interactive guides, or full multi-page sites — updated just by asking your AI to make a change.", wire, "Browse it live", mut v)
+                draw_example(pages, "what-shipped", true, "Portable across every AI you use", "Start a page in Claude today, then have another AI read it, review it, or update it next week — your pages never get stuck in one app.", "", "", mut v)
+            }
+        }
+        v.section(class: "landing-section", id: "how-it-works") { v =>
+            v.div(class: "section-intro") { v =>
+                v.p(class: "label") { v => v.text("How it works") }
+                v.h2 { v => v.text("No GitHub. No deploy buttons. Just ask.") }
+                v.p(class: "muted") { v => v.text("You don't need to be a developer to put something on the web. If you can chat with an AI, you can publish to vPages.") }
+            }
+            v.el("ol", class: "steps") { v =>
+                v.li(class: "card step-card") { v =>
+                    v.span(class: "step-num") { v => v.text("01") }
+                    v.h3 { v => v.text("Connect vPages once") }
+                    v.p { v => v.text("Add vPages in your AI app's connectors — works with Claude, ChatGPT, Cursor, or any app that supports MCP. Sign in once and you're set.") }
+                }
+                v.li(class: "card step-card") { v =>
+                    v.span(class: "step-num") { v => v.text("02") }
+                    v.h3 { v => v.text("Say “publish this to vPages”") }
+                    v.p { v =>
+                        v.text("Create a game, tracker, or report like you already do, then ask your AI to put it online. It goes live at ")
+                        v.span(class: "url") { v => v.text("you.$pages/slug/") }
+                        v.text(" in seconds.")
+                    }
+                }
+                v.li(class: "card step-card") { v =>
+                    v.span(class: "step-num") { v => v.text("03") }
+                    v.h3 { v => v.text("Switch AIs anytime") }
+                    v.p { v => v.text("Your pages belong to your address, not a single AI company. Public pages appear on your profile; private ones stay between you and whoever you invite.") }
+                }
+            }
+        }
+        v.section(class: "landing-section") { v =>
+            v.attr("aria-label", "Why vPages")
+            v.div(class: "section-intro") { v =>
+                v.p(class: "label") { v => v.text("Why vPages") }
+                v.h2 { v => v.text("Everything you love about Artifacts — owned by you.") }
+            }
+            v.div(class: "feature-grid") { v =>
+                v.el("article", class: "card feature-card") { v =>
+                    v.span(class: "feature-icon") { v => svg_icon("i-code", "i", mut v) }
+                    v.h3 { v => v.text("Never locked into one AI vendor") }
+                    v.p { v => v.text("Build a page in Claude, refine it in ChatGPT, or let another assistant read and update it later. Your pages stay live at your own address no matter which AI you switch to.") }
+                }
+                v.el("article", class: "card feature-card") { v =>
+                    v.span(class: "feature-icon copper") { v => svg_icon("i-shield", "i", mut v) }
+                    v.h3 { v => v.text("Private for the people you choose") }
+                    v.p { v => v.text("Publish to the world or keep a page private for yourself and invited emails. Even private pages can be safely opened and updated by your connected AIs.") }
+                }
+                v.el("article", class: "card feature-card") { v =>
+                    v.span(class: "feature-icon") { v => svg_icon("i-chart", "i", mut v) }
+                    v.h3 { v => v.text("Simple, privacy-first stats") }
+                    v.p { v => v.text("See views, visits, top pages, and referrers right in your dashboard — or ask your AI how a page is doing. No cookie banners, no tracking scripts, no IP storage.") }
+                }
+                v.el("article", class: "card feature-card") { v =>
+                    v.span(class: "feature-icon copper") { v => svg_icon("i-globe", "i", mut v) }
+                    v.h3 { v => v.text("Your own corner of the web") }
+                    v.p { v =>
+                        v.span(class: "url") { v => v.text("you.$pages") }
+                        v.text(" doubles as a clean profile with your name, bio, and public pages. Rename a page anytime and old links keep redirecting automatically.")
+                    }
+                }
+            }
+        }
+        v.section(class: "landing-section", id: "faq") { v =>
+            v.attr("aria-label", "Frequently asked questions")
+            v.div(class: "section-intro") { v =>
+                v.p(class: "label") { v => v.text("FAQ") }
+                v.h2 { v => v.text("Common questions.") }
+            }
+            v.div(class: "faq-list") { v =>
+                v.el("details", class: "card faq-item") { v =>
+                    v.attr("open", "")
+                    v.el("summary") { v => v.text("Is vPages free?") }
+                    v.p { v => v.text("Yes — vPages is free during early access while we open invites in waves. Reserve your handle now and confirm your email to lock in "); v.code { v => v.text("you.$pages") }; v.text(".") }
+                }
+                v.el("details", class: "card faq-item") { v =>
+                    v.el("summary") { v => v.text("Which AI apps work with vPages?") }
+                    v.p { v => v.text("Any AI client that supports MCP (Model Context Protocol), including Claude (Desktop, Web, and Code), ChatGPT, Cursor, Goose, and more. Connect once and publish from any of them.") }
+                }
+                v.el("details", class: "card faq-item") { v =>
+                    v.el("summary") { v => v.text("Can I take my pages with me if I ever leave?") }
+                    v.p { v => v.text("Always. Every page you publish is plain HTML, CSS, and JavaScript — no proprietary runtime or walled garden. Your connected AIs can read back your files anytime, and you own everything you create.") }
+                }
+                v.el("details", class: "card faq-item") { v =>
+                    v.el("summary") { v => v.text("How do private pages work?") }
+                    v.p { v => v.text("Private pages are hidden from your public profile and search engines. Only you and the specific email addresses you invite (plus your authorized AI tools) can view or update them.") }
+                }
+            }
+        }
+        v.section(class: "offer card", id: "waitlist") { v =>
+            v.div(class: "offer-copy") { v =>
+                v.p(class: "label") { v => v.text("Early access waitlist") }
+                v.h2 { v => v.text("Hold your name before it's taken.") }
+                v.p(class: "muted") { v => v.text("We're opening invites in waves. Pick the handle you want now, confirm your email, and we'll hold that address exclusively for you until your invite lands.") }
+                v.ul(class: "offer-points") { v =>
+                    v.li { v => svg_icon("i-check", "i sm teal", mut v); v.span { v => v.text("Reserve "); v.el("strong") { v => v.text("you.$pages") }; v.text(" the moment you confirm your email") } }
+                    v.li { v => svg_icon("i-check", "i sm teal", mut v); v.span { v => v.text("Drop-in publishing for Claude, ChatGPT, Cursor & any MCP-ready AI") } }
+                    v.li { v => svg_icon("i-check", "i sm teal", mut v); v.span { v => v.text("Zero coding required — and no spam, ever") } }
+                }
+            }
+            v.el("form", class: "hold stack") { v =>
+                v.attr("method", "post"); v.attr("action", "/waitlist/")
+                v.div(class: "handle-preview") { v =>
+                    v.attr("aria-live", "polite")
+                    v.span(class: "handle-preview-label") { v => v.text("Your future address") }
+                    v.code(class: "handle-preview-url") { v =>
+                        v.text("https://")
+                        v.span { v => v.attr("data-handle-preview", ""); v.text(shown) }
+                        v.text(".$pages/")
+                    }
+                }
+                v.label(class: "field") { v =>
+                    v.span { v => v.text("Desired username") }
+                    v.el("input") { v => v.attr("name", "username"); v.attr("autocomplete", "off"); v.attr("required", ""); v.attr("value", username); v.attr("placeholder", "your-handle"); v.attr("data-handle-input", "") }
+                }
+                v.label(class: "field") { v =>
+                    v.span { v => v.text("Email") }
+                    v.el("input") { v => v.attr("name", "email"); v.attr("type", "email"); v.attr("autocomplete", "email"); v.attr("required", ""); v.attr("value", email); v.attr("placeholder", "you@example.com") }
+                }
+                v.div(class: "hp") { v =>
+                    v.attr("aria-hidden", "true")
+                    v.label { v =>
+                        v.text("Company ")
+                        v.el("input") { v => v.attr("name", "company"); v.attr("tabindex", "-1"); v.attr("autocomplete", "off") }
+                    }
+                }
+                if why.len() > 0 { v.p(class: "error") { v => v.text(why) } }
+                v.el("button", class: "btn wide") { v => v.attr("type", "submit"); v.text("Hold my name") }
+                v.p(class: "hint") { v => v.text("We'll send a confirmation link that expires in two days.") }
+            }
+        }
+        v.footer(class: "landing-footer") { v =>
+            v.div(class: "footer-brand") { v =>
+                v.p(class: "footer-title") { v =>
+                    v.el("strong") { v => v.text("vPages") }
+                    v.text(" · Part of the vSuite family")
+                    if apps.len() > 0 {
+                        v.text(" alongside ")
+                        for i in 0..apps.len() {
+                            if i > 0 { v.text(" and ") }
+                            v.link(apps[i].1) { v => v.attr("target", "_blank"); v.attr("rel", "noopener"); v.text(apps[i].0) }
+                        }
+                    }
+                    v.text(".")
+                }
+            }
+            v.nav(class: "footer-links") { v =>
+                v.attr("aria-label", "Footer")
+                v.link("#examples") { v => v.text("Examples") }
+                v.link("#how-it-works") { v => v.text("How it works") }
+                v.link("#faq") { v => v.text("FAQ") }
+                if demo.len() > 0 { v.link(demo) { v => v.attr("target", "_blank"); v.attr("rel", "noopener"); v.text("Live demo") } }
+                v.link("#waitlist") { v => v.text("Join waitlist") }
+            }
+        }
+    }
+}

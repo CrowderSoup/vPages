@@ -1,5 +1,0 @@
-/// vpages: publishes and serves people's static sites, with versions.
-Package {
-    name: "vpages"
-    deps: [Dep { name: "vsuite" }, Dep { name: "artery" }]
-}

@@ -1,0 +1,506 @@
+/// The stats pages: one project's, all of them, and the whole lists behind "All pages" and "All referrers".
+namespace vpages
+
+const TOP: i64 = 6
+const LIST_STEP: i64 = 50
+const LIST_MOST: i64 = 5000
+
+// --- What the pages share --------------------------------------------------------------------------------------------
+
+priv fn draw_about_numbers(mut v: web.View<()>) {
+    v.aside(class: "about-numbers") { v =>
+        svg_icon("i-shield", "i sm", mut v)
+        v.p { v =>
+            v.el("b") { v => v.text("How these are counted.") }
+            v.text(" vPages counts each HTML page it serves. Nothing is added to your pages: no script and no cookies. A visit is one browser on one day, recognised by a code that changes every midnight (UTC), so nobody is followed from one day to the next. Someone who reads five pages today is one visit. If they come back tomorrow, that's a second visit. IP addresses are never stored. Known bots, link previews and prefetches are left out. Your own visits count too.")
+        }
+    }
+}
+
+pub struct RangeLink { pub url: str, pub label: str, pub current: bool }
+
+priv fn draw_range_nav(all: Vec<RangeLink>, mut v: web.View<()>) {
+    v.nav(class: "range") { v =>
+        v.attr("aria-label", "Range")
+        for r in all {
+            v.link(r.url) { v =>
+                if r.current { v.attr("aria-current", "true") }
+                v.text(r.label)
+            }
+        }
+    }
+}
+
+pub struct Tiles { pub views: str, pub views_change: Change, pub visits: str, pub visits_change: Change, pub days: i64, pub busiest: str, pub busiest_words: str }
+
+priv fn draw_tiles(t: Tiles, mut v: web.View<()>) {
+    v.div(class: "tiles") { v =>
+        v.div(class: "card tile") { v =>
+            v.p(class: "label") { v => v.text("Views") }
+            v.div(class: "big") { v => v.text(t.views) }
+            v.div(class: "sub") { v => draw_change(t.views_change, mut v); v.text(" vs. prior ${t.days} days") }
+        }
+        v.div(class: "card tile") { v =>
+            v.p(class: "label") { v => v.text("Visits") }
+            v.div(class: "big") { v => v.text(t.visits) }
+            v.div(class: "sub") { v => draw_change(t.visits_change, mut v); v.text(" vs. prior ${t.days} days") }
+        }
+        v.div(class: "card tile") { v =>
+            v.p(class: "label") { v => v.text("Busiest day") }
+            v.div(class: "big small-big") { v => v.text(t.busiest) }
+            v.div(class: "sub") { v => v.text(t.busiest_words) }
+        }
+    }
+}
+
+pub struct ChartCard { pub any: bool, pub ticks: Vec<i64>, pub chart: DailyChart, pub week: bool, pub labels: Vec<str>, pub empty: str }
+
+priv fn draw_chart_card(ch: ChartCard, mut v: web.View<()>) {
+    v.section(class: "card chart-card") { v =>
+        v.div(class: "chart-head") { v =>
+            v.h2(class: "label") { v => v.text("Per day · UTC") }
+            v.div(class: "legend") { v =>
+                v.span { v => v.el("i") { _ => }; v.text("Views") }
+                v.span { v => v.el("i", class: "v") { _ => }; v.text("Visits") }
+            }
+        }
+        if ch.any {
+            v.div(class: "chart-body") { v =>
+                v.div(class: "y-axis") { v =>
+                    v.attr("aria-hidden", "true")
+                    for t in ch.ticks { v.span { v => v.text("$t") } }
+                }
+                v.div(class: "plot") { v =>
+                    draw_daily_chart(ch.chart, mut v)
+                    v.div(class: "tip") { v => v.attr("hidden", "") }
+                }
+                v.div(class: if ch.week { "x-axis slots" } else { "x-axis" }) { v =>
+                    v.attr("aria-hidden", "true")
+                    for l in ch.labels { v.span { v => v.text(l) } }
+                }
+            }
+        } else {
+            v.div(class: "empty-chart") { v =>
+                v.p { v =>
+                    v.el("b") { v => v.text("No visits yet") }
+                    v.text(ch.empty)
+                }
+            }
+        }
+    }
+}
+
+pub struct RankedRow { pub refs: bool, pub direct: bool, pub bar: RankBar, pub letter: str, pub what: str, pub site: bool, pub slug: str, pub n: str }
+
+pub struct RankedCard { pub title: str, pub unit: str, pub refs: bool, pub any: bool, pub rows: Vec<RankedRow>, pub more: bool, pub url: str, pub label: str, pub count: str }
+
+pub struct Split { pub any: bool, pub pages: RankedCard, pub refs: RankedCard }
+
+priv fn draw_ranked_card(card: RankedCard, mut v: web.View<()>) {
+    v.section(class: "card") { v =>
+        v.div(class: "ranked-head") { v =>
+            v.h2(class: "label") { v => v.text(card.title) }
+            v.span(class: "label") { v => v.text(card.unit) }
+        }
+        v.ul(class: if card.refs { "ranked refs" } else { "ranked" }) { v =>
+            if card.any {
+                for r in card.rows {
+                    if r.refs {
+                        if r.direct {
+                            v.li(class: "muted-row") { v =>
+                                draw_rank_bar(r.bar, mut v)
+                                v.span(class: "what") { v => v.span { v => v.text("Direct or unknown") } }
+                                v.span(class: "n") { v => v.text(r.n) }
+                            }
+                        } else {
+                            v.li { v =>
+                                draw_rank_bar(r.bar, mut v)
+                                v.span(class: "what") { v =>
+                                    v.span(class: "fav") { v => v.attr("aria-hidden", "true"); v.text(r.letter) }
+                                    v.span { v => v.text(r.what) }
+                                }
+                                v.span(class: "n") { v => v.text(r.n) }
+                            }
+                        }
+                    } else {
+                        v.li { v =>
+                            draw_rank_bar(r.bar, mut v)
+                            v.span(class: "what") { v =>
+                                v.code { v =>
+                                    if r.site { v.span(class: "proj") { v => v.text(r.slug) } }
+                                    v.text(r.what)
+                                }
+                            }
+                            v.span(class: "n") { v => v.text(r.n) }
+                        }
+                    }
+                }
+            } else {
+                v.li(class: "none-row") { v => v.text("Nothing yet.") }
+            }
+        }
+        if card.more {
+            v.p(class: "ranked-more") { v =>
+                v.link(card.url) { v => v.text("${card.label} (${card.count})") }
+            }
+        }
+    }
+}
+
+priv fn draw_split(sp: Split, mut v: web.View<()>) {
+    if !sp.any { return }
+    v.div(class: "split") { v =>
+        draw_ranked_card(sp.pages, mut v)
+        draw_ranked_card(sp.refs, mut v)
+    }
+}
+
+priv fn ranges(s: Span, url: (str) -> str) -> Vec<RangeLink> {
+    let all: Vec<RangeLink> = []
+    for k in ["7", "30", "90"] { all.push(RangeLink { url: url("${k}d"), label: "$k days", current: s.key == "${k}d" }) }
+    all
+}
+
+priv fn with_range(url: str, s: Span) -> str { if s.key == "30d" { url.clone() } else { "$url?range=${s.key}" } }
+
+priv fn tiles(n: Counted, s: Span, mostly: str) -> Tiles {
+    let busiest: str = "\u{2013}"
+    let words: str = "No views yet"
+    if busiest_of(n, s.today) is .Some(d) {
+        busiest = if d.at == s.today { "Today" } else { week_day(d.at * 86400) }
+        words = "${grouped(d.views)} ${plural(d.views, "view", "views")} · ${if mostly.len() > 0 { "mostly $mostly" } else { "${grouped(d.visits)} ${plural(d.visits, "visit", "visits")}" }}"
+    }
+    Tiles { views: grouped(n.views), views_change: change_words(n.views, n.views_before), visits: grouped(n.visits), visits_change: change_words(n.visits, n.visits_before), days: s.days, busiest, busiest_words: words }
+}
+
+priv fn chart_card(n: Counted, s: Span, what: str, empty: str) -> ChartCard {
+    let peak: i64 = 0
+    for d in n.days { if d.views > peak { peak = d.views } }
+    let top = nice_top(peak)
+    ChartCard { any: n.views > 0, ticks: [top, top / 2, 0], chart: daily_chart(n.days, s.today, "Views and visits per day for $what, the last ${s.days} days"), week: s.days <= 7, labels: day_labels(n.days, s.today), empty: empty.clone() }
+}
+
+priv fn split(c: Ctx, project: str, s: Span, base: str, any: bool) -> Split needs { Db } fails { cf.BindingError } {
+    let empty = RankedCard { title: "", unit: "", refs: false, any: false, rows: [], more: false, url: "", label: "", count: "" }
+    if !any { return Split { any, pages: empty.clone(), refs: empty } }
+    let cards: Vec<RankedCard> = []
+    for refs in [false, true] {
+        let found = ranking(c, project, s, refs, if refs { "visits" } else { "views" }, "", TOP)?
+        let rows: Vec<RankedRow> = []
+        for r in found.rows {
+            let n = if refs { r.visits } else { r.views }
+            rows.push(RankedRow { refs, direct: r.what.len() == 0, bar: rank_bar(n, found.peak), letter: initials(r.what, 1), what: r.what.clone(), site: project.len() == 0, slug: r.slug.clone(), n: grouped(n) })
+        }
+        cards.push(RankedCard { title: if refs { "Where visits came from" } else { "Top pages" }, unit: if refs { "Visits" } else { "Views" }, refs, any: rows.len() > 0, more: found.count > rows.len().to_i64(), rows, url: with_range("$base${if refs { "referrers" } else { "pages" }}${if project.len() > 0 { "/" } else { "" }}", s), label: if refs { "All referrers" } else { "All pages" }, count: grouped(found.count) })
+    }
+    Split { any, pages: cards[0].clone(), refs: cards[1].clone() }
+}
+
+// --- One project -----------------------------------------------------------------------------------------------------
+
+pub fn project_stats(c: Ctx, d: Desk, p: ProjectRow) -> cf.Response needs { Db, cf.Vars } fails { cf.BindingError } {
+    let s = asked_span(c)
+    let n = count_views(c, p.id, s)?
+    let shared = Db.query("SELECT COUNT(*) AS n FROM grants WHERE project = ?", [text(p.id)])?[0].int("n")
+    let name = p.name()
+    let bare_url = bare(p.url)
+    let url = p.url.clone()
+    let range = ranges(s) { k => "?range=$k" }
+    let others = if shared > 0 { " and the $shared ${plural(shared, "person", "people")} it's shared with" } else { "" }
+    let t = tiles(n, s, "")
+    let ch = chart_card(n, s, name, "Share the link and views will show up here as soon as someone opens it.")
+    let sp = split(c, p.id, s, "/projects/${p.slug}/stats/", n.views > 0)?
+    framed(c, d, PageLook { title: "$name · Stats · vPages", class: "dash stats-page" }) { v =>
+        v.link("/", class: "crumb") { v =>
+            svg_icon("i-chevron", "i sm", mut v)
+            v.text("Your pages")
+        }
+        v.header(class: "frame-head page-header") { v =>
+            v.div { v =>
+                v.h1(class: "frame-title") { v => v.text(name) }
+                v.p(class: "frame-kicker") { v => v.span(class: "stats-url") { v => v.text(bare_url) } }
+            }
+            v.div(class: "frame-actions") { v =>
+                draw_range_nav(range, mut v)
+                v.text(" ")
+                v.link(url, class: "btn quiet") { v =>
+                    v.attr("target", "_blank"); v.attr("rel", "noopener")
+                    svg_icon("i-external", "i sm", mut v)
+                    v.text("Open")
+                }
+            }
+        }
+        v.div(class: "stack stats") { v =>
+            if p.private {
+                v.div(class: "notice") { v =>
+                    svg_icon("i-lock", "i sm", mut v)
+                    v.p { v =>
+                        v.el("b") { v => v.text("Private project.") }
+                        v.text(" These visits are from you$others, so expect small numbers. Most will show as direct: the sign-in step hides where a visit came from.")
+                    }
+                }
+            }
+            draw_tiles(t, mut v)
+            draw_chart_card(ch, mut v)
+            draw_split(sp, mut v)
+            draw_about_numbers(mut v)
+        }
+    }
+}
+
+// --- All of them -----------------------------------------------------------------------------------------------------
+
+pub struct StatsRow { pub link: str, pub private: bool, pub name: str, pub slug: str, pub shared: str, pub any: bool, pub spark: Spark, pub views: str, pub visits: str, pub change: Change, pub days: i64 }
+
+priv struct Busy { p: ProjectRow, n: Counted }
+
+pub fn site_stats(c: Ctx) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails { cf.BindingError } {
+    let d = desk_of(c)?
+    let s = asked_span(c)
+    let n = count_views(c, "", s)?
+    let days = counts_by_project(c, s)?
+    let shares: Map<str, i64> = Map.new()
+    for r in Db.query("SELECT g.project, COUNT(*) AS n FROM grants g JOIN projects p ON p.id = g.project WHERE p.person = ? AND p.visibility = 'private' GROUP BY g.project", [int(c.person.id)])? { shares.insert(r.text("project"), r.int("n")) }
+    let all: Vec<Busy> = []
+    for p in d.shell.projects { all.push(Busy { p: p.clone(), n: project_count(days, p.id, s) }) }
+    all.sort_by { a, b => if a.n.views != b.n.views { b.n.views.cmp(a.n.views) } else if a.n.visits != b.n.visits { b.n.visits.cmp(a.n.visits) } else { a.p.slug.cmp(b.p.slug) } }
+    let mostly: str = ""
+    if busiest_of(n, s.today) is .Some(day) {
+        let most: i64 = 0
+        for b in all { let v = b.n.days[(day.at - s.start).to_u64()].views; if v > most { most = v; mostly = b.p.name() } }
+    }
+    let rows: Vec<StatsRow> = []
+    for b in all {
+        let with: i64 = shares.get(b.p.id) ?? 0
+        rows.push(StatsRow { link: with_range("/projects/${b.p.slug}/stats/", s), private: b.p.private, name: b.p.name(), slug: b.p.slug.clone(), shared: if with > 0 { " · shared with $with" } else { "" }, any: b.n.views > 0, spark: spark(b.n.days), views: grouped(b.n.views), visits: grouped(b.n.visits), change: change_words(b.n.views, b.n.views_before), days: s.days })
+    }
+    let host = "${c.person.handle}.${c.pages}"
+    let range = ranges(s) { k => "?range=$k" }
+    let t = tiles(n, s, mostly)
+    let ch = chart_card(n, s, "every project", "Share a link to one of your pages and views will show up here as soon as someone opens it.")
+    let sp = split(c, "", s, "/_stats/", n.views > 0)?
+    let count = rows.len()
+    framed(c, d, PageLook { title: "Stats · vPages", class: "dash stats-page" }) { v =>
+        v.header(class: "frame-head page-header") { v =>
+            v.div { v =>
+                v.h1(class: "frame-title") { v => v.text("Stats") }
+                v.p(class: "frame-kicker") { v =>
+                    v.text("Every project on ")
+                    v.span(class: "stats-url") { v => v.text(host) }
+                    v.text(", public and private.")
+                }
+            }
+            v.div(class: "frame-actions") { v => draw_range_nav(range, mut v) }
+        }
+        v.div(class: "stack stats") { v =>
+            draw_tiles(t, mut v)
+            draw_chart_card(ch, mut v)
+            v.section(class: "dash-section stats-projects") { v =>
+                v.div(class: "section-head") { v =>
+                    v.h2(class: "label") { v => v.text("Projects") }
+                    v.span(class: "chip plain") { v => v.text("$count") }
+                }
+                if count > 0 {
+                    v.div(class: "card proj-rows") { v =>
+                        v.div(class: "row-link cols") { v =>
+                            v.attr("aria-hidden", "true")
+                            v.span(class: "badge-space") { _ => }
+                            v.span(class: "label") { v => v.text("Project") }
+                            v.span(class: "label") { v => v.text("Last ${s.days} days") }
+                            v.span(class: "label n") { v => v.text("Views") }
+                            v.span(class: "label n") { v => v.text("Visits") }
+                            v.span(class: "label d") { v => v.text("Change") }
+                            v.span(class: "end-space") { _ => }
+                        }
+                        for r in rows {
+                            v.link(r.link, class: "row-link") { v =>
+                                if r.private {
+                                    v.span(class: "badge folder") { v => svg_icon("i-lock", "i sm", mut v) }
+                                } else {
+                                    v.span(class: "badge") { v => svg_icon("i-globe", "i sm", mut v) }
+                                }
+                                v.span(class: "text") { v =>
+                                    v.span(class: "title") { v => v.text(r.name) }
+                                    v.span(class: "meta") { v => v.text("${r.slug}${r.shared}") }
+                                }
+                                if r.any {
+                                    draw_spark(r.spark, mut v)
+                                    v.span(class: "n") { v => v.text(r.views) }
+                                    v.span(class: "n visits") { v => v.text(r.visits) }
+                                    v.span(class: "d") { v => draw_change(r.change, mut v) }
+                                } else {
+                                    v.span(class: "none") { v => v.text("No visits in the last ${r.days} days") }
+                                }
+                                v.span(class: "end") { v => svg_icon("i-chevron", "i sm", mut v) }
+                            }
+                        }
+                    }
+                } else {
+                    v.p(class: "empty") { v => v.text("Nothing published yet.") }
+                }
+            }
+            draw_split(sp, mut v)
+            draw_about_numbers(mut v)
+        }
+    }
+}
+
+// --- The whole lists -------------------------------------------------------------------------------------------------
+
+pub struct ListRow { pub rank: i64, pub page: bool, pub url: str, pub site: bool, pub slug: str, pub what: str, pub direct: bool, pub by_views: bool, pub views: str, pub visits: str, pub bar: RankBar, pub share: str }
+
+priv fn list_url(range: str, sort: str, usual: str, q: str, most: i64) -> str {
+    let out: Vec<str> = []
+    if range != "30d" { out.push("range=$range") }
+    if sort != usual { out.push("sort=$sort") }
+    if q.len() > 0 { out.push("q=${cf.url_encode(q)}") }
+    if most != LIST_STEP { out.push("limit=$most") }
+    "?${std.text.join(out, "&")}"
+}
+
+pub fn whole_list(c: Ctx, d: Desk, one: Option<ProjectRow>, refs: bool) -> cf.Response needs { Db, cf.Vars } fails { cf.BindingError } {
+    let s = asked_span(c)
+    let usual: str = if refs { "visits" } else { "views" }
+    let sort: str = c.req.query("sort") ?? ""
+    if sort != "views" && sort != "visits" { sort = usual.clone() }
+    let q: str = one_line(c.req.query("q") ?? "")
+    q = q[0..q.floor_char_boundary(if q.len() > 100 { 100 } else { q.len() })].clone()
+    let most = std.num.parse_i64(c.req.query("limit") ?? "") ?? LIST_STEP
+    if most < LIST_STEP { most = LIST_STEP }
+    if most > LIST_MOST { most = LIST_MOST }
+    let project: str = if one is .Some(p) { p.id.clone() } else { "" }
+    let found = ranking(c, project, s, refs, sort, q, most)?
+    let live: Map<str, str> = Map.new()
+    for p in d.shell.projects { live.insert(p.slug.clone(), p.url.clone()) }
+    let rows: Vec<ListRow> = []
+    for r in found.rows {
+        let n = if sort == "views" { r.views } else { r.visits }
+        let skip: u64 = if r.what.starts_with("/") { 1 } else { 0 }
+        let url: str = if refs { "" } else { "${live.get(r.slug) ?? c.root(c.person.handle)}${encoded_path(r.what[skip..].clone())}" }
+        rows.push(ListRow { rank: r.rank, page: !refs, url, site: one is .None, slug: r.slug.clone(), what: r.what.clone(), direct: r.what.len() == 0, by_views: sort == "views", views: grouped(r.views), visits: grouped(r.visits), bar: rank_bar(n, found.peak), share: share_words(n, found.total) })
+    }
+    let count = rows.len().to_i64()
+    let things: str = if refs { plural(found.count, "referrer", "referrers") } else { plural(found.count, "page", "pages") }
+    let status: str = if q.len() > 0 { "${grouped(found.matching)} of ${grouped(found.count)} $things ${plural(found.matching, "matches", "match")}" } else { "${grouped(found.count)} $things with a visit in the last ${s.days} days" }
+    let more = found.matching > count && most < LIST_MOST
+    let back: str = with_range(if one is .Some(p) { "/projects/${p.slug}/stats/" } else { "/_stats" }, s)
+    let back_label: str = if one is .Some(p) { p.name() } else { "Stats" }
+    let title: str = if refs { "All referrers" } else { "All pages" }
+    let left = found.matching - count
+    let is_site = one is .None
+    let host = if one is .Some(p) { bare(p.url) } else { "${c.person.handle}.${c.pages}" }
+    let range = ranges(s) { k => list_url(k, sort, usual, q, LIST_STEP) }
+    let by_views_url = list_url(s.key, "views", usual, q, LIST_STEP)
+    let by_visits_url = list_url(s.key, "visits", usual, q, LIST_STEP)
+    let none = if q.len() > 0 { "Nothing matches “$q”." } else { "No visits in the last ${s.days} days." }
+    let shown = if found.matching > count { "Showing ${grouped(count)} of ${grouped(found.matching)}" } else { "All ${grouped(count)} shown" }
+    let more_url = list_url(s.key, sort, usual, q, most + LIST_STEP)
+    let more_count = if left > LIST_STEP { LIST_STEP } else { left }
+    let all_shown = !more && count > LIST_STEP
+    framed(c, d, PageLook { title: "$title · $back_label · vPages", class: "dash stats-page" }) { v =>
+        v.link(back, class: "crumb") { v =>
+            svg_icon("i-chevron", "i sm", mut v)
+            v.text(back_label)
+        }
+        v.header(class: "frame-head page-header") { v =>
+            v.div { v =>
+                v.h1(class: "frame-title") { v => v.text(title) }
+                v.p(class: "frame-kicker") { v =>
+                    if is_site {
+                        v.text("Every project on ")
+                        v.span(class: "stats-url") { v => v.text(host) }
+                        v.text(".")
+                    } else {
+                        v.span(class: "stats-url") { v => v.text(host) }
+                    }
+                }
+            }
+            v.div(class: "frame-actions") { v => draw_range_nav(range, mut v) }
+        }
+        v.div(class: "stack stats") { v =>
+            v.el("form", class: "list-tools") { v =>
+                v.attr("method", "get"); v.attr("role", "search")
+                if s.key != "30d" { v.el("input") { v => v.attr("type", "hidden"); v.attr("name", "range"); v.attr("value", s.key) } }
+                if sort != usual { v.el("input") { v => v.attr("type", "hidden"); v.attr("name", "sort"); v.attr("value", sort) } }
+                v.label(class: "searchbox compact") { v =>
+                    v.span(class: "visually-hidden") { v => v.text("Filter") }
+                    v.el("input") { v => v.attr("type", "search"); v.attr("name", "q"); v.attr("value", q); v.attr("placeholder", "Filter"); v.attr("autocomplete", "off"); v.attr("spellcheck", "false"); v.attr("data-autosubmit", "") }
+                }
+                v.p(class: "hint") { v => v.attr("role", "status"); v.text(status) }
+            }
+            v.section(class: "card full-list") { v =>
+                v.div(class: "tablewrap") { v =>
+                    v.el("table") { v =>
+                        v.el("thead") { v =>
+                            v.el("tr") { v =>
+                                v.el("th", class: "rank") { v => v.text("#") }
+                                v.el("th") { v => v.text(if refs { "Referrer" } else { "Page" }) }
+                                v.el("th", class: "num") { v =>
+                                    v.link(by_views_url, class: "sort") { v =>
+                                        if sort == "views" { v.attr("aria-current", "true") }
+                                        v.text("Views")
+                                    }
+                                }
+                                v.el("th", class: "num") { v =>
+                                    v.link(by_visits_url, class: "sort") { v =>
+                                        if sort == "visits" { v.attr("aria-current", "true") }
+                                        v.text("Visits")
+                                    }
+                                }
+                                v.el("th", class: "share-col") { v => v.text("Share") }
+                            }
+                        }
+                        v.el("tbody") { v =>
+                            if count > 0 {
+                                for r in rows {
+                                    v.el("tr") { v =>
+                                        v.el("td", class: "rank") { v => v.text("${r.rank}") }
+                                        v.el("td", class: "what") { v =>
+                                            if r.page {
+                                                v.link(r.url) { v =>
+                                                    v.attr("target", "_blank"); v.attr("rel", "noopener"); v.attr("title", "Open")
+                                                    v.code { v =>
+                                                        if r.site { v.span(class: "proj") { v => v.text(r.slug) } }
+                                                        v.text(r.what)
+                                                    }
+                                                }
+                                            } else if r.direct {
+                                                v.span(class: "direct") { v => v.text("Direct or unknown") }
+                                            } else {
+                                                v.text(r.what)
+                                            }
+                                        }
+                                        v.el("td", class: if r.by_views { "num on" } else { "num" }) { v => v.text(r.views) }
+                                        v.el("td", class: if !r.by_views { "num on" } else { "num" }) { v => v.text(r.visits) }
+                                        v.el("td", class: "share-col") { v =>
+                                            v.span(class: "share-cell") { v =>
+                                                v.span(class: if !r.page { "share-bar refs" } else { "share-bar" }) { v => draw_rank_bar(r.bar, mut v) }
+                                                v.span(class: "pct") { v => v.text(r.share) }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                v.el("tr") { v =>
+                                    v.el("td", class: "none-row") { v => v.attr("colspan", "5"); v.text(none) }
+                                }
+                            }
+                        }
+                    }
+                }
+                if more {
+                    v.div(class: "list-foot") { v =>
+                        v.span(class: "hint") { v => v.text(shown) }
+                        v.link(more_url, class: "btn-sm quiet") { v => v.text("Show $more_count more") }
+                    }
+                }
+                if all_shown {
+                    v.div(class: "list-foot") { v =>
+                        v.span(class: "hint") { v => v.text(shown) }
+                    }
+                }
+            }
+            draw_about_numbers(mut v)
+        }
+    }
+}

@@ -1,0 +1,367 @@
+/// Nightly export in common/backup/FORMAT.md: one statement snapshots every exported table,
+/// bounded NDJSON pieces are written and read back, then the manifest and latest pointer are
+/// verified. Exports are outside clean-up and have their own 30-day + newest-three retention.
+namespace vpages
+
+const BACKUP_ROWS_PAGE: i64 = 100
+const BACKUP_PIECE: i64 = 1048576
+const BACKUP_TABLES: [str; 18] = ["move_guard", "people", "projects", "aliases", "versions", "version_files", "grants", "objects", "waitlist", "day_totals", "day_pages", "day_referrers", "hits", "oauth_clients", "oauth_grants", "oauth_tokens", "source_sequences", "sqlite_sequences"]
+
+const BACKUP_SNAP_SQL: str = """
+WITH snap(tbl, j) AS (VALUES
+  ('move_guard', (SELECT json_group_array(json_object('id', id, 'opened_at', opened_at, 'closed_at', closed_at)) FROM (SELECT * FROM move_guard ORDER BY id))),
+  ('people', (SELECT json_group_array(json_object('id', id, 'sub', sub, 'handle', handle, 'email', email, 'name', name, 'display_name', display_name, 'bio', bio, 'picture_key', picture_key, 'picture_type', picture_type, 'picture_size', picture_size, 'profile_project', profile_project, 'off', off, 'made_at', made_at, 'seen_at', seen_at, 'admin', admin, 'refresh_free_at', refresh_free_at)) FROM (SELECT * FROM people ORDER BY id))),
+  ('projects', (SELECT json_group_array(json_object('id', id, 'person', person, 'slug', slug, 'title', title, 'visibility', visibility, 'current', current, 'made_at', made_at, 'updated_at', updated_at, 'preview_key', preview_key, 'preview_type', preview_type, 'preview_at', preview_at, 'preview_due_at', preview_due_at, 'preview_tries', preview_tries, 'preview_free_at', preview_free_at)) FROM (SELECT * FROM projects ORDER BY id))),
+  ('aliases', (SELECT json_group_array(json_object('person', person, 'slug', slug, 'project', project)) FROM (SELECT * FROM aliases ORDER BY person, slug))),
+  ('versions', (SELECT json_group_array(json_object('id', id, 'project', project, 'person', person, 'number', number, 'made_at', made_at, 'dropped_at', dropped_at, 'client', client, 'restored_from', restored_from, 'restored_at', restored_at, 'files', files, 'bytes', bytes, 'changes', changes, 'kept', kept, 'name', name, 'picture_key', picture_key)) FROM (SELECT * FROM versions ORDER BY id))),
+  ('version_files', (SELECT json_group_array(json_object('version', version, 'path', path, 'key', key, 'size', size, 'sha256', sha256, 'type', type, 'upload', upload)) FROM (SELECT * FROM version_files ORDER BY version, path))),
+  ('grants', (SELECT json_group_array(json_object('project', project, 'email', email)) FROM (SELECT * FROM grants ORDER BY project, email))),
+  ('objects', (SELECT json_group_array(json_object('key', key, 'made_at', made_at, 'check_at', check_at, 'gone', gone)) FROM (SELECT * FROM objects ORDER BY key))),
+  ('waitlist', (SELECT json_group_array(json_object('id', id, 'email', email, 'username', username, 'provider', provider, 'hash', hash, 'made_at', made_at, 'confirmed_at', confirmed_at, 'confirm_by', confirm_by, 'invited_at', invited_at)) FROM (SELECT * FROM waitlist ORDER BY id))),
+  ('day_totals', (SELECT json_group_array(json_object('person', person, 'project', project, 'day', day, 'views', views, 'visits', visits)) FROM (SELECT * FROM day_totals ORDER BY person, project, day))),
+  ('day_pages', (SELECT json_group_array(json_object('project', project, 'day', day, 'path', path, 'views', views, 'visits', visits)) FROM (SELECT * FROM day_pages ORDER BY project, day, path))),
+  ('day_referrers', (SELECT json_group_array(json_object('person', person, 'project', project, 'day', day, 'host', host, 'views', views, 'visits', visits)) FROM (SELECT * FROM day_referrers ORDER BY person, project, day, host))),
+  ('hits', (SELECT json_group_array(json_object('id', id, 'person', person, 'project', project, 'day', day, 'path', path, 'visitor', visitor, 'referrer', referrer)) FROM (SELECT * FROM hits ORDER BY id))),
+  ('oauth_clients', (SELECT json_group_array(json_object('id', id, 'name', name, 'redirects', redirects, 'method', method, 'secret', secret, 'made_at', made_at, 'used_at', used_at)) FROM (SELECT * FROM oauth_clients ORDER BY id))),
+  ('oauth_grants', (SELECT json_group_array(json_object('id', id, 'client', client, 'person', person, 'code', code, 'redirect', redirect, 'challenge', challenge, 'code_until', code_until, 'code_used_at', code_used_at, 'resource', resource, 'made_at', made_at, 'used_at', used_at, 'ended', ended)) FROM (SELECT * FROM oauth_grants ORDER BY id))),
+  ('oauth_tokens', (SELECT json_group_array(json_object('hash', hash, 'kind', kind, 'grant_id', grant_id, 'made_at', made_at, 'expires_at', expires_at)) FROM (SELECT * FROM oauth_tokens ORDER BY hash))),
+  ('source_sequences', (SELECT json_group_array(json_object('name', name, 'table_name', table_name, 'last_value', last_value, 'is_called', is_called)) FROM (SELECT * FROM source_sequences ORDER BY name))),
+  ('sqlite_sequences', (SELECT json_group_array(json_object('name', name, 'seq', seq)) FROM (SELECT name, seq FROM sqlite_sequence ORDER BY name)))
+)
+INSERT INTO export_snapshot_rows (run, tbl, ord, row_json)
+SELECT ?, snap.tbl, CAST(e.key AS INTEGER) + 1, e.value FROM snap, json_each(snap.j) AS e
+"""
+
+struct BkpPiece { pub ok: bool = false, pub key: str = "", pub manifest: str = "", pub err: str = "" }
+
+fn bkp_stamp(at: i64) -> str { iso(at).replace("+00:00", "Z") }
+
+fn bkp_newlines(s: str) -> i64 {
+    let n: i64 = 0
+    for i in 0..s.len() { if s.byte(i) == 10 { n += 1 } }
+    n
+}
+
+fn bkp_list_keys(prefix: str) -> Vec<str> needs { Files } fails { cf.BindingError } {
+    let out: Vec<str> = []
+    let cursor = ""
+    let done = false
+    while !done {
+        let page = Files.list(cf.R2List { prefix: prefix.clone(), cursor: cursor.clone(), limit: 1000, delimiter: "" })?
+        for o in page.objects { out.push(o.key.clone()) }
+        if page.truncated && page.cursor.len() > 0 && page.cursor != cursor {
+            cursor = page.cursor.clone()
+        } else { done = true }
+    }
+    out
+}
+
+fn bkp_cleanup_run(run: str) needs { Files, Db } {
+    let keys: Vec<str> = []
+    let prefix = "exports/${run}/"
+    let cursor = ""
+    let done = false
+    while !done {
+        let page_opt: Option<cf.R2Page> = try { .Some(Files.list(cf.R2List { prefix: prefix.clone(), cursor: cursor.clone(), limit: 1000, delimiter: "" })?) } catch { cf.BindingError { .. } => .None }
+        match page_opt {
+            .Some(page) => {
+                for o in page.objects { keys.push(o.key.clone()) }
+                if page.truncated && page.cursor.len() > 0 && page.cursor != cursor { cursor = page.cursor.clone() } else { done = true }
+            },
+            .None => { done = true },
+        }
+    }
+    for k in keys {
+        let _ = try { Files.delete(k.clone())?; true } catch { cf.BindingError { .. } => false }
+    }
+    let _ = try { let _ = Db.run("DELETE FROM export_snapshot_rows WHERE run = ?", [text(run.clone())])?; true } catch { cf.BindingError { .. } => false }
+}
+
+fn bkp_put_piece(prefix: str, table: str, idx: u64, content: str, rows: i64) -> BkpPiece needs { Files, cf.Crypto } fails { cf.BindingError } {
+    let key = "${prefix}/${table}-${idx}.ndjson"
+    let bytes = std.bytes.of_str(content.clone())
+    let bytes_len = bytes.len().to_i64()
+    let sha = sha256_hex(bytes)?
+    let put_ok = try {
+        let _ = Files.put(key.clone(), std.bytes.of_str(content.clone()), "application/x-ndjson")?
+        true
+    } catch { cf.BindingError { .. } => false }
+    if !put_ok { return BkpPiece { ok: false, key: key.clone(), manifest: "", err: "piece put failed" } }
+    let got: Result<Option<cf.Object>, cf.BindingError> = try { .Ok(Files.get(key.clone())?) } catch { cf.BindingError { binding, reason } => .Err(cf.BindingError { binding: binding, reason: reason }) }
+    match got {
+        .Err(_) => return BkpPiece { ok: false, key: key.clone(), manifest: "", err: "piece read failed" },
+        .Ok(.None) => return BkpPiece { ok: false, key: key.clone(), manifest: "", err: "piece read missing" },
+        .Ok(.Some(obj)) => {
+            let back = std.text.from_utf8_lossy(obj.body.clone())
+            if obj.size.to_i64() != bytes_len || back != content || sha256_hex(obj.body.clone())? != sha {
+                return BkpPiece { ok: false, key: key.clone(), manifest: "", err: "piece readback mismatch" }
+            }
+            let p = Obj.new()
+            p.text("key", key.clone())
+            p.int("rows", rows)
+            p.int("bytes", bytes_len)
+            p.text("file_sha256", sha)
+            BkpPiece { ok: true, key: key.clone(), manifest: p.done(), err: "" }
+        },
+    }
+}
+
+fn bkp_write(c: Ctx, run: str) -> str needs { Db, Files, cf.Crypto } fails { cf.BindingError } {
+    let created_at = bkp_stamp(c.now)
+    let _ = Db.run("DELETE FROM export_snapshot_rows", [])?
+    let _ = Db.run(BACKUP_SNAP_SQL, [text(run.clone())])?
+    let prefix = "exports/${run}"
+    let manifest_parts: Vec<str> = []
+    let total_rows: i64 = 0
+    let total_pieces: i64 = 0
+    for table in BACKUP_TABLES {
+        let after: i64 = 0
+        let table_rows: i64 = 0
+        let piece = ""
+        let piece_rows: i64 = 0
+        let piece_idx: u64 = 0
+        let piece_parts: Vec<str> = []
+        let digest: Vec<u8> = cf.sha256_of(std.bytes.of_str("vPages rows v1\n"))?
+        let done = false
+        while !done {
+            let rows = Db.query("SELECT ord, row_json FROM export_snapshot_rows WHERE run = ? AND tbl = ? AND ord > ? ORDER BY ord LIMIT ?", [text(run.clone()), text(table.clone()), int(after), int(BACKUP_ROWS_PAGE)])?
+            if rows.len() == 0 { done = true; break }
+            let page_text = ""
+            for r in rows {
+                after = r.int("ord")
+                let line = "${r.text("row_json")}\n"
+                page_text.push(line.clone())
+                if piece.len() > 0 && piece.len().to_i64() + line.len().to_i64() > BACKUP_PIECE {
+                    let pr = bkp_put_piece(prefix.clone(), table.clone(), piece_idx, piece.clone(), piece_rows)?
+                    if !pr.ok { fail cf.BindingError { binding: "backup", reason: "piece write ${table} failed: ${pr.err}" } }
+                    total_pieces += 1
+                    piece_parts.push(pr.manifest)
+                    piece = ""
+                    piece_rows = 0
+                    piece_idx += 1
+                }
+                piece.push(line)
+                piece_rows += 1
+                table_rows += 1
+            }
+            let combined: Vec<u8> = []
+            for b in digest { combined.push(b) }
+            for b in std.bytes.of_str(page_text) { combined.push(b) }
+            digest = cf.sha256_of(combined)?
+        }
+        if piece.len() > 0 {
+            let pr = bkp_put_piece(prefix.clone(), table.clone(), piece_idx, piece.clone(), piece_rows)?
+            if !pr.ok { fail cf.BindingError { binding: "backup", reason: "piece write ${table} failed: ${pr.err}" } }
+            total_pieces += 1
+            piece_parts.push(pr.manifest)
+        }
+        let row_digest = hex(digest)
+        let t = Obj.new()
+        t.text("table", table.clone())
+        t.int("rows", table_rows)
+        t.text("row_digest", row_digest)
+        t.raw("pieces", "[${std.text.join(piece_parts, ",")}]")
+        manifest_parts.push(t.done())
+        total_rows += table_rows
+    }
+    let _ = Db.run("DELETE FROM export_snapshot_rows WHERE run = ?", [text(run.clone())])?
+    let mo = Obj.new()
+    mo.int("version", 2)
+    mo.text("run", run.clone())
+    mo.text("created_at", created_at.clone())
+    mo.int("rows", total_rows)
+    mo.raw("tables", "[${std.text.join(manifest_parts, ",")}]")
+    let manifest = mo.done()
+    let mkey = "${prefix}/manifest.json"
+    let mhash = sha256_hex(std.bytes.of_str(manifest.clone()))?
+    let mlen = manifest.len().to_i64()
+    let _ = Files.put(mkey.clone(), std.bytes.of_str(manifest.clone()), "application/json")?
+    let mback_opt = Files.get(mkey.clone())?
+    let .Some(mback) = mback_opt else { fail cf.BindingError { binding: "backup", reason: "manifest readback missing" } }
+    if mback.size.to_i64() != mlen || std.text.from_utf8_lossy(mback.body.clone()) != manifest {
+        fail cf.BindingError { binding: "backup", reason: "manifest readback mismatch" }
+    }
+    let lo = Obj.new()
+    lo.int("version", 1)
+    lo.text("run", run.clone())
+    lo.text("manifest", mkey.clone())
+    lo.text("manifest_sha256", mhash)
+    lo.text("created_at", created_at)
+    let latest = lo.done()
+    let prev_opt = Files.get("exports/latest.json")?
+    let _ = Files.put("exports/latest.json", std.bytes.of_str(latest.clone()), "application/json")?
+    let lback_opt = Files.get("exports/latest.json")?
+    let bad = false
+    match lback_opt {
+        .None => { bad = true },
+        .Some(lb) => { if std.text.from_utf8_lossy(lb.body.clone()) != latest { bad = true } },
+    }
+    if bad {
+        match prev_opt {
+            .Some(prev) => { let _ = try { let _ = Files.put("exports/latest.json", prev.body, "application/json")?; true } catch { cf.BindingError { .. } => false } },
+            .None => { let _ = try { Files.delete("exports/latest.json")?; true } catch { cf.BindingError { .. } => false } },
+        }
+        fail cf.BindingError { binding: "backup", reason: "latest readback mismatch" }
+    }
+    let out = Obj.new()
+    out.bool("exported", true)
+    out.text("run", run)
+    out.int("rows", total_rows)
+    out.int("pieces", total_pieces)
+    out.text("manifest", mkey)
+    out.text("manifest_sha256", mhash)
+    out.done()
+}
+
+fn bkp_verify_run(run: str, mkey: str) -> Option<str> needs { Files, cf.Crypto } fails { cf.BindingError } {
+    let mobj_opt = Files.get(mkey.clone())?
+    let .Some(mobj) = mobj_opt else { return .None }
+    let Some(v) = parsed(std.text.from_utf8_lossy(mobj.body.clone())) else { return .None }
+    if int_at(v.clone(), "version") != .Some(2) { return .None }
+    if text_at(v.clone(), "run") != .Some(run.clone()) { return .None }
+    let Some(created) = text_at(v.clone(), "created_at") else { return .None }
+    let Some(tables) = list_at(v.clone(), "tables") else { return .None }
+    let total: i64 = 0
+    for t in tables {
+        if !(t is .Object { .. }) { return .None }
+        let Some(trows) = int_at(t.clone(), "rows") else { return .None }
+        if trows < 0 { return .None }
+        let Some(pieces) = list_at(t.clone(), "pieces") else { return .None }
+        let sum: i64 = 0
+        for p in pieces {
+            let Some(pk) = text_at(p.clone(), "key") else { return .None }
+            if !pk.starts_with("exports/${run}/") { return .None }
+            let Some(prol) = int_at(p.clone(), "rows") else { return .None }
+            let Some(pbytes) = int_at(p.clone(), "bytes") else { return .None }
+            let Some(psha) = text_at(p.clone(), "file_sha256") else { return .None }
+            let pobj_opt = Files.get(pk.clone())?
+            let .Some(pobj) = pobj_opt else { return .None }
+            if pobj.size.to_i64() != pbytes { return .None }
+            let ptext = std.text.from_utf8_lossy(pobj.body.clone())
+            if bkp_newlines(ptext) != prol { return .None }
+            if sha256_hex(pobj.body.clone())? != psha { return .None }
+            sum += prol
+        }
+        if sum != trows { return .None }
+        total += trows
+    }
+    if int_at(v.clone(), "rows") is .Some(rows) {
+        if rows != total { return .None }
+    }
+    .Some(created)
+}
+
+fn bkp_prune(now: i64) -> i64 needs { Files, cf.Crypto } fails { cf.BindingError } {
+    let keys = bkp_list_keys("exports/")?
+    let runs: Vec<str> = []
+    let run_keys: Vec<Vec<str>> = []
+    for key in keys {
+        if key == "exports/latest.json" { continue }
+        let rest = key[8..]
+        let slash = rest.find("/") ?? rest.len()
+        if slash >= rest.len() { continue }
+        let run = rest[0..slash]
+        let found: i64 = -1
+        for i in 0..runs.len() { if runs[i] == run { found = i.to_i64() } }
+        if found < 0 {
+            runs.push(run.clone())
+            let ks: Vec<str> = [key.clone()]
+            run_keys.push(ks)
+        } else { run_keys[found.to_u64()].push(key.clone()) }
+    }
+    let valid_runs: Vec<str> = []
+    let times: Vec<str> = []
+    let cutoff = bkp_stamp(now - 30 * 86400)
+    let keep: Vec<str> = []
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        let mkey = "exports/${run}/manifest.json"
+        let verified = bkp_verify_run(run.clone(), mkey.clone())?
+        if verified is .Some(created) {
+            valid_runs.push(run.clone())
+            times.push(created.clone())
+            if created >= cutoff { keep.push(run.clone()) }
+        }
+    }
+    // Newest three valid runs by created_at descending.
+    let order: Vec<u64> = []
+    for i in 0..valid_runs.len() { order.push(i) }
+    let i: u64 = 1
+    while i < order.len() {
+        let cur = order[i]
+        let j: i64 = i.to_i64() - 1
+        while j >= 0 && times[order[j.to_u64()]] < times[cur] {
+            order[(j + 1).to_u64()] = order[j.to_u64()]
+            j -= 1
+        }
+        order[(j + 1).to_u64()] = cur
+        i += 1
+    }
+    let top: u64 = if valid_runs.len() < 3 { valid_runs.len() } else { 3 }
+    for k in 0..top {
+        let run = valid_runs[order[k]].clone()
+        if !keep.contains(run.clone()) { keep.push(run) }
+    }
+    let deleted: i64 = 0
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if keep.contains(run.clone()) { continue }
+        // Delete only runs whose manifest is old or was not valid. Never touch latest.json.
+        let mut_old = false
+        let mkey = "exports/${run}/manifest.json"
+        for k in run_keys[i].clone() {
+            if k == mkey {
+                let mobj_opt = Files.get(k.clone())?
+                match mobj_opt {
+                    .Some(mobj) => {
+                        if parsed(std.text.from_utf8_lossy(mobj.body)) is .Some(mv) {
+                            if text_at(mv, "created_at") is .Some(cs) {
+                                if cs < cutoff { mut_old = true }
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        if !mut_old { continue }
+        for k in run_keys[i].clone() {
+            Files.delete(k.clone())?
+            deleted += 1
+        }
+    }
+    deleted
+}
+
+pub fn backup_run(c: Ctx) -> cf.Response needs { Db, Files, cf.Crypto } fails { cf.BindingError } {
+    let g = Db.query("SELECT opened_at, closed_at FROM move_guard WHERE id = 1 LIMIT 1", [])?
+    if g.len() != 1 || g[0].text("opened_at").len() == 0 || g[0].text("closed_at").len() > 0 {
+        let o = Obj.new()
+        o.bool("exported", false)
+        o.text("reason", "not-open")
+        return cf.Response.json(200, o.done())
+    }
+    let uid = new_id()?
+    let run = "export-${c.now}-${uid[0..8]}"
+    let result: Result<str, cf.BindingError> = try {
+        .Ok(bkp_write(c, run.clone())?)
+    } catch { cf.BindingError { binding, reason } => .Err(cf.BindingError { binding: binding, reason: reason }) }
+    let summary = match result {
+        .Ok(s) => s,
+        .Err(e) => {
+            bkp_cleanup_run(run.clone())
+            fail e
+        },
+    }
+    let pruned: Result<i64, cf.BindingError> = try {
+        .Ok(bkp_prune(c.now)?)
+    } catch { cf.BindingError { binding, reason } => .Err(cf.BindingError { binding: binding, reason: reason }) }
+    match pruned {
+        .Ok(n) => {
+            let res = cf.Response.json(200, summary)
+            res.log = "backup: exported $run, retention deleted $n objects"
+            res
+        },
+        .Err(e) => fail e,
+    }
+}

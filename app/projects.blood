@@ -1,0 +1,343 @@
+/// A person's projects: finding, naming, sharing, reading and deleting them. The dashboard and MCP both call this.
+namespace vpages
+
+const MAX_GRANTS: u64 = 50
+const DELETE_SECONDS: i64 = 600
+const DOWNLOAD_SECONDS: i64 = 120
+const VIEW_SECONDS: i64 = 120
+/// A published page is drawn again this long after the last change.
+pub const PREVIEW_WAIT: i64 = 30
+
+pub struct Project {
+    pub id: str
+    pub person: i64
+    pub handle: str
+    pub slug: str
+    pub title: str
+    pub private: bool
+    pub current: i64
+    pub updated_at: i64
+    /// Shown at the root of its owner's address.
+    pub is_root: bool
+}
+
+const COLUMNS: str = "p.id, p.person, o.handle, p.slug, p.title, p.visibility, p.current, p.updated_at, (o.profile_project = p.id AND p.visibility = 'public' AND o.off = 0) AS is_root"
+
+priv fn project_of(r: cf.Row) -> Project {
+    Project { id: r.text("id"), person: r.int("person"), handle: r.text("handle"), slug: r.text("slug"), title: r.text("title"), private: r.text("visibility") == "private", current: r.int("current"), updated_at: r.int("updated_at"), is_root: r.int("is_root") == 1 }
+}
+
+/// Whether person ?1 may see project `p`, as SQL. The email is the one their sign-in server vouched for.
+pub const MAY_SEE: str = "EXISTS (SELECT 1 FROM people w WHERE w.id = ?1 AND w.off = 0 AND (w.id = p.person OR p.visibility = 'public' OR (w.email != '' AND EXISTS (SELECT 1 FROM grants g WHERE g.project = p.id AND g.email = lower(w.email)))))"
+
+pub fn check_title(raw: str) -> str fails { Refused } {
+    let t = one_line(raw)
+    if has_controls(t) { fail Refused { why: "A title has to be one line." } }
+    if letters(t) > 80 { fail Refused { why: "A title has to be 80 characters or fewer." } }
+    t
+}
+
+pub fn check_visibility(v: str) -> str fails { Refused } {
+    if v != "public" && v != "private" { fail Refused { why: "visibility must be 'public' or 'private'." } }
+    v.clone()
+}
+
+/// The project for an id, a slug or a former slug. None means the name is free. An unknown id is refused, so that no
+/// project is ever made whose address is an id.
+pub fn find_project(who: Person, ref: str) -> Option<Project> needs { Db } fails { Refused, cf.BindingError } {
+    if as_id(ref) is .Some(id) {
+        let rows = Db.query("SELECT $COLUMNS FROM projects p JOIN people o ON o.id = p.person WHERE p.id = ? AND p.person = ?", [text(id), int(who.id)])?
+        if rows.len() != 1 { fail Refused { why: "No project with that id." } }
+        return .Some(project_of(rows[0]))
+    }
+    let slug = check_slug(ref)?
+    let rows = Db.query("SELECT $COLUMNS FROM projects p JOIN people o ON o.id = p.person WHERE p.person = ?1 AND (p.slug = ?2 OR p.id = (SELECT project FROM aliases WHERE person = ?1 AND slug = ?2)) ORDER BY p.slug = ?2 DESC LIMIT 1", [int(who.id), text(slug)])?
+    if rows.len() == 1 { .Some(project_of(rows[0])) } else { .None }
+}
+
+pub fn owned(who: Person, ref: str) -> Project needs { Db } fails { Refused, cf.BindingError } {
+    let .Some(p) = find_project(who, ref)? else { fail Refused { why: "No project named ${shown(to_label(ref))}." } }
+    p
+}
+
+/// Any project this person may see: their own, one shared with them, or a public one by owner/slug.
+pub fn viewable(who: Person, ref: str, owner: str) -> Project needs { Db } fails { Refused, cf.BindingError } {
+    let raw: str = ref.trim()
+    if raw.len() == 0 { fail Refused { why: "Pass a project id, slug, or owner/slug." } }
+    if as_id(raw) is .Some(id) {
+        let rows = Db.query("SELECT $COLUMNS FROM projects p JOIN people o ON o.id = p.person WHERE p.id = ?2 AND o.off = 0 AND $MAY_SEE", [int(who.id), text(id)])?
+        if rows.len() != 1 { fail Refused { why: "No project with that id." } }
+        return project_of(rows[0])
+    }
+    let handle = to_label(owner)
+    let slug: str = raw.clone()
+    let name: str = "$owner/$raw"
+    if raw.contains("/") {
+        let parts = parts_of(raw)
+        if parts.len() != 2 { fail Refused { why: "Use owner/slug to refer to someone else's project." } }
+        if handle.len() > 0 && handle != to_label(parts[0]) { fail Refused { why: "owner does not match the handle in project." } }
+        handle = to_label(parts[0])
+        slug = parts[1].clone()
+        name = shown(raw)
+    }
+    if handle.len() > 0 {
+        let rows = Db.query("SELECT $COLUMNS FROM projects p JOIN people o ON o.id = p.person WHERE o.handle = ?2 AND o.off = 0 AND (p.slug = ?3 OR p.id = (SELECT project FROM aliases WHERE person = o.id AND slug = ?3)) AND $MAY_SEE ORDER BY p.slug = ?3 DESC LIMIT 1", [int(who.id), text(handle), text(to_label(slug))])?
+        if rows.len() != 1 { fail Refused { why: "No project named $name." } }
+        return project_of(rows[0])
+    }
+    if find_project(who, raw)? is .Some(p) { return p }
+    slug = to_label(raw)
+    let rows = Db.query("SELECT $COLUMNS, p.slug = ?2 AS now_so FROM projects p JOIN people o ON o.id = p.person WHERE p.id IN (SELECT g.project FROM grants g JOIN people w ON w.id = ?1 AND w.off = 0 AND w.email != '' AND g.email = lower(w.email)) AND p.visibility = 'private' AND p.person != ?1 AND o.off = 0 AND (p.slug = ?2 OR p.id IN (SELECT project FROM aliases WHERE slug = ?2)) ORDER BY o.handle, p.slug", [int(who.id), text(slug)])?
+    let found: Vec<Project> = []
+    for r in rows { if r.int("now_so") == 1 { found.push(project_of(r)) } }
+    if found.len() == 0 { for r in rows { found.push(project_of(r)) } }
+    if found.len() == 0 { fail Refused { why: "No project named ${shown(slug)}." } }
+    if found.len() > 1 {
+        let names: Vec<str> = []
+        for p in found { names.push("${p.handle}/${p.slug}") }
+        fail Refused { why: "More than one shared project uses ${shown(slug)}: ${std.text.join(names, ", ")}. Pass id or owner/slug." }
+    }
+    found[0].clone()
+}
+
+pub fn Ctx.url_of(c: Ctx, p: Project) -> str { if p.is_root { c.root(p.handle) } else { "${c.root(p.handle)}${p.slug}/" } }
+
+const SUMMARY: str = "(SELECT json_group_array(slug) FROM (SELECT slug FROM aliases WHERE project = p.id ORDER BY slug)) AS former, (SELECT json_group_array(email) FROM (SELECT email FROM grants WHERE project = p.id ORDER BY email)) AS emails, (SELECT json_group_array(json_object('path', path, 'bytes', size, 'sha256', sha256)) FROM (SELECT path, size, sha256 FROM version_files WHERE version = p.current ORDER BY path)) AS files, (SELECT bytes FROM versions WHERE id = p.current) AS bytes"
+
+priv fn summary_of(c: Ctx, r: cf.Row, mine: bool) -> Obj {
+    let p = project_of(r)
+    let o = Obj.new()
+    o.text("id", p.id)
+    o.text("owner", p.handle)
+    o.text("project", p.slug)
+    o.text("title", p.title)
+    o.text("slug", p.slug)
+    o.raw("former_slugs", r.text("former"))
+    o.text("url", c.url_of(p))
+    o.text("visibility", if p.private { "private" } else { "public" })
+    o.bool("is_profile", p.is_root)
+    o.int("bytes", r.int("bytes"))
+    o.raw("files", r.text("files"))
+    o.text("updated_at", iso(p.updated_at))
+    if mine { o.raw("allowlist", r.text("emails")) }
+    o
+}
+
+/// What the owner of a project gets to know about it.
+pub fn summary(c: Ctx, id: str) -> Obj needs { Db } fails { Refused, cf.BindingError } {
+    let rows = Db.query("SELECT $COLUMNS, $SUMMARY FROM projects p JOIN people o ON o.id = p.person WHERE p.id = ? AND p.person = ?", [text(id), int(c.person.id)])?
+    if rows.len() != 1 { fail Refused { why: "No project with that id." } }
+    summary_of(c, rows[0], true)
+}
+
+/// `projects` are their own, `shared` those of others that are private and shared with them.
+pub fn list_projects(c: Ctx) -> str needs { Db } fails { cf.BindingError } {
+    let mine: Vec<str> = []
+    for r in rows_by_text(Db.query("SELECT $COLUMNS, $SUMMARY FROM projects p JOIN people o ON o.id = p.person WHERE p.person = ?", [int(c.person.id)])?, "slug", "") { mine.push(summary_of(c, r, true).done()) }
+    let shared: Vec<str> = []
+    for r in rows_by_text(Db.query("SELECT $COLUMNS, $SUMMARY FROM projects p JOIN people o ON o.id = p.person WHERE p.id IN (SELECT g.project FROM grants g JOIN people w ON w.id = ?1 AND w.email != '' AND g.email = lower(w.email)) AND p.visibility = 'private' AND p.person != ?1 AND o.off = 0", [int(c.person.id)])?, "handle", "slug") { shared.push(summary_of(c, r, false).done()) }
+    let o = Obj.new()
+    o.raw("projects", json_list(mine))
+    o.raw("shared", json_list(shared))
+    o.done()
+}
+
+/// Why a project can't have this address, or nothing.
+pub fn check_free(who: Person, p: Project, slug: str) needs { Db } fails { Refused, cf.BindingError } {
+    let rows = Db.query("SELECT EXISTS (SELECT 1 FROM projects WHERE person = ?1 AND slug = ?2 AND id != ?3) AS taken, EXISTS (SELECT 1 FROM aliases WHERE person = ?1 AND slug = ?2 AND project != ?3) AS led", [int(who.id), text(slug), text(p.id)])?
+    if rows[0].int("taken") == 1 { fail Refused { why: "$slug is already a project." } }
+    if rows[0].int("led") == 1 { fail Refused { why: "$slug still opens another project." } }
+}
+
+/// The address `?1 slug` is free for project ?2 of person ?3, as SQL.
+pub const SLUG_FREE: str = "(?1 IS NULL OR (NOT EXISTS (SELECT 1 FROM projects x WHERE x.person = ?3 AND x.slug = ?1 AND x.id != ?2) AND NOT EXISTS (SELECT 1 FROM aliases a WHERE a.person = ?3 AND a.slug = ?1 AND a.project != ?2)))"
+
+/// Changes the title, the address, or both. The id stays, and the old address leads to the new one.
+pub fn set_project(c: Ctx, ref: str, title: Option<str>, slug: Option<str>) -> Obj needs { Db } fails { Refused, cf.BindingError } {
+    if title is .None && slug is .None { fail Refused { why: "Pass a title, a slug, or both." } }
+    let p = owned(c.person, ref)?
+    let to: Option<str> = if slug is .Some(s) { .Some(check_slug(s)?) } else { .None }
+    let called: Option<str> = if title is .Some(t) { .Some(check_title(t)?) } else { .None }
+    let done = Db.query("UPDATE OR IGNORE projects SET slug = COALESCE(?1, slug), title = COALESCE(?4, title), updated_at = ?5 WHERE id = ?2 AND person = ?3 AND $SLUG_FREE RETURNING id", [maybe(to), text(p.id), int(c.person.id), maybe(called), int(c.now)])?
+    if done.len() != 1 {
+        if to is .Some(s) { check_free(c.person, p, s)? }
+        fail Refused { why: "That project was just deleted." }
+    }
+    summary(c, p.id)?
+}
+
+/// Emails as they are kept: small letters, each once, without the owner's own.
+pub fn check_emails(raw: Vec<str>, owner: str) -> Vec<str> fails { Refused } {
+    if raw.len() > MAX_GRANTS { fail Refused { why: "A project can be shared with at most $MAX_GRANTS people." } }
+    let out: Vec<str> = []
+    for r in raw {
+        let e = lower(r.trim())
+        if !is_email(e) { fail Refused { why: "${shown(r)} is not an email address." } }
+        if e != lower(owner) && !out.contains(e) { out.push(e) }
+    }
+    out
+}
+
+/// Makes it public or private. Who it is shared with stays, for when it is private again.
+pub fn switch_visibility(c: Ctx, p: Project, visibility: str) needs { Db } fails { Refused, cf.BindingError } {
+    let to = check_visibility(visibility)?
+    let _ = Db.run("UPDATE projects SET visibility = ?1, updated_at = ?2, preview_due_at = CASE WHEN ?3 = 1 THEN ?2 + $PREVIEW_WAIT ELSE preview_due_at END WHERE id = ?4 AND person = ?5", [text(to), int(c.now), int(if p.is_root && to == "private" { 1 } else { 0 }), text(p.id), int(c.person.id)])?
+}
+
+/// Sets who may see it: everyone, or the owner and `emails`.
+pub fn set_visibility(c: Ctx, ref: str, visibility: str, emails: Vec<str>) -> Obj needs { Db } fails { Refused, cf.BindingError } {
+    let p = owned(c.person, ref)?
+    let to = check_visibility(visibility)?
+    let list = check_emails(emails, c.person.email)?
+    // One INSERT statement does the project, profile root and allowlist together in its trigger.
+    let done = Db.query("INSERT INTO visibility_changes (project, visibility, emails, changed_at) SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM projects WHERE id = ?1 AND person = ?5) RETURNING id", [text(p.id), text(to), text(json_texts(list)), int(c.now), int(c.person.id)])?
+    if done.len() != 1 { fail Refused { why: "That project was just deleted." } }
+    let o = summary(c, p.id)?
+    if p.is_root && to == "private" { o.bool("profile_page_cleared", true) }
+    o
+}
+
+pub fn add_grant(c: Ctx, ref: str, email: str) -> Obj needs { Db } fails { Refused, cf.BindingError } {
+    let p = owned(c.person, ref)?
+    let list = check_emails([email.clone()], c.person.email)?
+    if list.len() != 1 { fail Refused { why: "Enter the email address of the person you want to share with." } }
+    let _ = Db.run("INSERT OR IGNORE INTO grants (project, email) SELECT id, ?2 FROM projects WHERE id = ?1 AND (SELECT COUNT(*) FROM grants WHERE project = ?1) < $MAX_GRANTS", [text(p.id), text(list[0])])?
+    let there = Db.query("SELECT 1 AS yes FROM grants WHERE project = ? AND email = ?", [text(p.id), text(list[0])])?
+    if there.len() != 1 { fail Refused { why: "A project can be shared with at most $MAX_GRANTS people." } }
+    summary(c, p.id)?
+}
+
+pub fn remove_grant(c: Ctx, ref: str, email: str) -> Obj needs { Db } fails { Refused, cf.BindingError } {
+    let p = owned(c.person, ref)?
+    let _ = Db.run("DELETE FROM grants WHERE project = ? AND email = ?", [text(p.id), text(lower(email.trim()))])?
+    summary(c, p.id)?
+}
+
+/// Deleting takes two steps: this first.
+pub fn delete_token(c: Ctx, ref: str) -> str needs { Db, cf.Crypto, cf.Vars } fails { Refused, cf.BindingError } {
+    let p = owned(c.person, ref)?
+    let o = Obj.new()
+    o.int("u", c.person.id)
+    o.text("p", p.id)
+    sign_token("delete", o, c.now + DELETE_SECONDS)?
+}
+
+pub fn delete_project(c: Ctx, ref: str, token: str) -> Obj needs { Db, cf.Crypto, cf.Vars } fails { Refused, cf.BindingError } {
+    let p = owned(c.person, ref)?
+    let good = false
+    if open_token("delete", token, c.now)? is .Some(v) { good = int_at(v, "u") == .Some(c.person.id) && text_at(v, "p") == .Some(p.id.clone()) }
+    if !good { fail Refused { why: "confirm_token is expired or doesn't match this project. Ask again to get a fresh one." } }
+    let o = summary(c, p.id)?
+    let _ = Db.run("DELETE FROM projects WHERE id = ? AND person = ?", [text(p.id), int(c.person.id)])?
+    o.bool("deleted", true)
+    o
+}
+
+/// A path someone gave for a file of a project, as an address there: "" is its start.
+pub fn view_path(slug: str, raw: str) -> str fails { Refused } {
+    let start: str = "/$slug/"
+    let asked: str = raw.trim()
+    if asked.len() == 0 || asked == "/$slug" { return start }
+    let bare = asked.clone()
+    while bare.starts_with("/") { bare = bare[1..].clone() }
+    let path: str = if asked.starts_with(start) { asked } else { "$start$bare" }
+    if safe_next(slug, path) != path { fail Refused { why: "${shown(raw)} is not a safe path inside $slug." } }
+    path
+}
+
+/// An address to open a project at. For a private one it lets whoever has it in, as `c.person`, for an hour, if it is
+/// opened within `seconds`.
+pub fn view_link(c: Ctx, ref: str, owner: str, path: str, seconds: Option<i64>) -> Obj needs { Db, cf.Crypto, cf.Vars } fails { Refused, cf.BindingError } {
+    let p = viewable(c.person, ref, owner)?
+    let wait = seconds ?? VIEW_SECONDS
+    if wait < 10 || wait > 600 { fail Refused { why: "expires_in must be between 10 and 600 seconds." } }
+    let next = view_path(p.slug, path)?
+    let target: str = if p.is_root { "${c.root(p.handle)}${next[p.slug.len() + 2..]}" } else { "${c.root(p.handle)}${next[1..]}" }
+    let o = Obj.new()
+    o.text("id", p.id)
+    o.text("owner", p.handle)
+    o.text("slug", p.slug)
+    o.text("title", p.title)
+    o.text("visibility", if p.private { "private" } else { "public" })
+    o.text("url", if p.private { handoff(c, p.id, p.handle, p.slug, next, wait, 3600)? } else { target.clone() })
+    o.text("target_url", target)
+    o.bool("requires_auth", p.private)
+    o.raw("expires_in", if p.private { "$wait" } else { "null" })
+    o.raw("session_seconds", if p.private { "3600" } else { "null" })
+    o
+}
+
+/// Whether a browser or an agent can read this as text.
+pub fn is_text(kind: str) -> bool {
+    let mime: str = kind[0..(kind.find(";") ?? kind.len())].trim()
+    mime.starts_with("text/") || ["application/json", "application/xml", "application/toml", "application/manifest+json", "application/javascript", "image/svg+xml"].to_vec().contains(mime)
+}
+
+pub fn download_link(c: Ctx, p: Project, path: str) -> str needs { cf.Crypto, cf.Vars } fails { cf.BindingError } {
+    let o = Obj.new()
+    o.int("u", c.person.id)
+    o.text("p", p.id)
+    o.text("f", path)
+    "${c.origin}/_download/${sign_token("download", o, c.now + DOWNLOAD_SECONDS)?}"
+}
+
+/// A file of any project this person may see. Text comes along up to `most` bytes; for the rest there is a link that
+/// works for two minutes.
+pub fn read_file(c: Ctx, ref: str, owner: str, path: str, most: i64, base64: bool) -> Obj needs { Db, Files, cf.Crypto, cf.Vars } fails { Refused, cf.BindingError } {
+    let p = viewable(c.person, ref, owner)?
+    let asked: str = path.trim()
+    while asked.starts_with("/") { asked = asked[1..].clone() }
+    let want: str = if asked.len() == 0 { "index.html" } else { clean_path(asked)? }
+    let rows = Db.query("SELECT path, key, size, sha256, type FROM version_files WHERE version = ?1 AND path IN (?2, ?3) ORDER BY path = ?2 DESC LIMIT 1", [int(p.current), text(want), text("$want/index.html")])?
+    if rows.len() != 1 {
+        let some: Vec<str> = []
+        for r in Db.query("SELECT path FROM version_files WHERE version = ? ORDER BY path LIMIT 12", [int(p.current)])? { some.push(r.text("path")) }
+        fail Refused { why: "No file ${shown(want)} in ${p.handle}/${p.slug}.${if some.len() > 0 { " Available: ${std.text.join(some, ", ")}." } else { "" }}" }
+    }
+    let r = rows[0].clone()
+    let o = Obj.new()
+    o.text("id", p.id)
+    o.text("owner", p.handle)
+    o.text("slug", p.slug)
+    o.text("path", r.text("path"))
+    o.text("content_type", r.text("type"))
+    o.int("bytes", r.int("size"))
+    o.text("sha256", r.text("sha256"))
+    let limit: i64 = if most < 1 { 1 } else if most > 512000 { 512000 } else { most }
+    let fits = r.int("size") <= limit
+    let texty = is_text(r.text("type"))
+    if texty || (base64 && fits) {
+        let .Some(found) = Files.get(r.text("key"))? else { fail cf.BindingError { binding: "FILES", reason: "${r.text("key")} is missing" } }
+        if texty {
+            if (try std.text.from_utf8_slice(found.body)).ok() is .Some(whole) {
+                o.text("encoding", "utf-8")
+                o.text("text", if fits { whole.clone() } else { whole[0..whole.floor_char_boundary(limit.to_u64())].clone() })
+                o.bool("truncated", !fits)
+                if fits { return o }
+                o.text("download_url", download_link(c, p, r.text("path"))?)
+                o.int("download_expires_in", DOWNLOAD_SECONDS)
+                return o
+            }
+        }
+        if base64 && fits {
+            o.text("encoding", "base64")
+            o.text("content_base64", std.enc.base64_str(found.body, .Standard))
+            o.bool("truncated", false)
+            return o
+        }
+    }
+    o.text("encoding", "binary")
+    o.raw("text", "null")
+    o.bool("truncated", !fits)
+    o.text("download_url", download_link(c, p, r.text("path"))?)
+    o.int("download_expires_in", DOWNLOAD_SECONDS)
+    o
+}
+
+/// What a person sees of a folder of their profile page that another project's address hides.
+pub fn hidden_by(c: Ctx, id: str) -> Vec<str> needs { Db } fails { cf.BindingError } {
+    let rows = Db.query("WITH root AS (SELECT p.id, p.current FROM people o JOIN projects p ON p.id = o.profile_project AND p.visibility = 'public' WHERE o.id = ?1), tops AS (SELECT DISTINCT CASE instr(f.path, '/') WHEN 0 THEN f.path ELSE substr(f.path, 1, instr(f.path, '/') - 1) END AS name FROM root JOIN version_files f ON f.version = root.current), names AS (SELECT slug, id AS project FROM projects WHERE person = ?1 UNION SELECT slug, project FROM aliases WHERE person = ?1) SELECT DISTINCT tops.name FROM tops JOIN names ON names.slug = tops.name, root WHERE names.project != root.id AND (names.project = ?2 OR root.id = ?2) ORDER BY tops.name", [int(c.person.id), text(id)])?
+    let out: Vec<str> = []
+    for r in rows { let n = r.text("name"); out.push("/$n/ on your profile page is hidden by the project at /$n/. Rename one of them to reach both.") }
+    out
+}

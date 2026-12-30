@@ -1,0 +1,296 @@
+/// The waitlist: asking for a username, holding it once the email is confirmed, and the admins' list.
+namespace vpages
+
+const IP_TRIES: i64 = 8
+const EMAIL_TRIES: i64 = 3
+const CONFIRM_SECONDS: i64 = 172800
+
+priv fn provider_of(email: str) -> str {
+    match email[(email.find("@") ?? 0) + 1..].clone() {
+        "gmail.com" | "googlemail.com" => "google",
+        "outlook.com" | "hotmail.com" | "live.com" | "msn.com" => "microsoft",
+        "icloud.com" | "me.com" | "mac.com" => "apple",
+        _ => "other",
+    }
+}
+
+priv fn may_try(c: Ctx, email: str) -> bool needs { Db, cf.Crypto, cf.Vars } fails { cf.BindingError } {
+    let ip = hidden("waitlist-ip", c.req.header("cf-connecting-ip") ?? "")?
+    Db.query("INSERT INTO waitlist_attempts (ip, email, at) SELECT ?1, ?2, ?3 WHERE (SELECT COUNT(*) FROM waitlist_attempts WHERE ip = ?1 AND at > ?3 - 3600) < $IP_TRIES AND (?2 = '' OR (SELECT COUNT(*) FROM waitlist_attempts WHERE email = ?2 AND at > ?3 - 86400) < $EMAIL_TRIES) RETURNING id", [text(ip), text(email), int(c.now)])?.len() == 1
+}
+
+/// Asks for a username. True when a letter is on its way, false when they are on the list already.
+pub fn join_waitlist(c: Ctx, username: str, raw_email: str) -> bool needs { Db, cf.Crypto, cf.Vars } fails { Refused, cf.BindingError } {
+    let email = lower(raw_email.trim())
+    if !is_email(email) { fail Refused { why: "Enter an email address." } }
+    if !may_try(c, email)? { fail Refused { why: "Too many attempts from here. Try again later." } }
+    let name = to_label(username)
+    if !is_label(name) || is_reserved(name) { fail Refused { why: "Usernames are one label: lowercase letters, digits, and hyphens, and not a reserved name like www, api, or mail." } }
+    let held = Db.query("SELECT EXISTS (SELECT 1 FROM people WHERE handle = ?1) AS used, EXISTS (SELECT 1 FROM waitlist WHERE username = ?1 AND confirmed_at > 0 AND email != ?2) AS held", [text(name), text(email)])?[0].clone()
+    if held.int("used") == 1 { fail Refused { why: "$name is already in use." } }
+    if held.int("held") == 1 { fail Refused { why: "$name is already held." } }
+    let key = new_secret()?
+    let made = Db.query("INSERT INTO waitlist (email, username, provider, hash, made_at, confirm_by) VALUES (?1, ?2, ?3, ?4, ?5, ?5 + $CONFIRM_SECONDS) ON CONFLICT (email) DO UPDATE SET username = excluded.username, provider = excluded.provider, hash = excluded.hash, confirm_by = excluded.confirm_by WHERE waitlist.confirmed_at = 0 RETURNING id", [text(email), text(name), text(provider_of(email)), text(hash(key)?), int(c.now)])?
+    if made.len() != 1 { return false }
+    post_letter(c, Letter { to: email, subject: "Confirm your vPages waitlist spot", body: "Someone asked for the vPages username $name with this email address.\n\nConfirm it: ${c.origin}/waitlist/confirm/$key/\n\nThe link expires in two days. Confirming holds this username for you. It does not create an account or a site.\n" })?
+    true
+}
+
+/// What the link in the letter does. The row that is confirmed, now or before.
+pub fn confirm_waitlist(c: Ctx, key: str) -> cf.Row needs { Db, cf.Crypto } fails { Refused, cf.BindingError } {
+    let h = hash(key)?
+    let done = Db.query("UPDATE OR IGNORE waitlist SET confirmed_at = ?2 WHERE hash = ?1 AND confirmed_at = 0 AND confirm_by >= ?2 RETURNING email, username, confirmed_at", [text(h), int(c.now)])?
+    if done.len() == 1 { return done[0].clone() }
+    let rows = Db.query("SELECT email, username, confirmed_at, confirm_by FROM waitlist WHERE hash = ?", [text(h)])?
+    if rows.len() != 1 { fail Refused { why: "This confirmation link doesn't work. Join the list again." } }
+    if rows[0].int("confirmed_at") > 0 { return rows[0].clone() }
+    if rows[0].int("confirm_by") < c.now { fail Refused { why: "That link has expired. Join the list again." } }
+    fail Refused { why: "${rows[0].text("username")} is already held. Join the list again with a different username." }
+}
+
+// --- The pages everyone sees -----------------------------------------------------------------------------------------
+
+priv fn waitlist_page(c: Ctx, status: u16, title: str, words: str) -> cf.Response {
+    let res = solo_page(c, status, "Waitlist · vPages", { v =>
+        v.h1 { v => v.text(title) }
+        if status == 200 && words.len() > 0 { v.p(class: "muted") { v => v.text(words) } }
+        if status != 200 { v.p(class: "error") { v => v.text(words) } }
+        v.link("/", class: "btn quiet wide") { v => v.text("Back to vPages") }
+    }, { _ => })
+    res.headers.set("referrer-policy", "no-referrer")
+    res
+}
+
+pub fn waitlist_post(c: Ctx, f: Form) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails { cf.BindingError } {
+    let sent = waitlist_page(c, 200, "Check your email.", "Open the confirmation link and that username is held for you. The link expires in two days.")
+    if f.get("company").len() > 0 { let _ = may_try(c, "")?; return sent }
+    let joined = join_waitlist(c, f.get("username"), f.get("email")) catch {
+        Refused { why } => return landing(c, why, f.get("username"), f.get("email")),
+        cf.BindingError { binding, reason } => fail cf.BindingError { binding: binding.clone(), reason: reason.clone() },
+    }
+    if !joined { return waitlist_page(c, 200, "You're already on the list.", "") }
+    with_mail(mut sent)
+    sent
+}
+
+pub fn waitlist_get(c: Ctx, key: str) -> cf.Response needs { Db, cf.Crypto } fails { cf.BindingError } {
+    if c.req.method != "GET" { return missing_page(c) }
+    let row = confirm_waitlist(c, key) catch {
+        Refused { why } => return waitlist_page(c, 400, "That link didn't work.", why),
+        cf.BindingError { binding, reason } => fail cf.BindingError { binding: binding.clone(), reason: reason.clone() },
+    }
+    waitlist_page(c, 200, "You're on the list.", "${row.text("username")} is held for ${row.text("email")}. It does not create a site yet.")
+}
+
+// --- The admins' list ------------------------------------------------------------------------------------------------
+
+pub fn is_admin(c: Ctx) -> bool needs { Db } fails { cf.BindingError } { c.signed_in() && Db.query("SELECT 1 AS yes FROM people WHERE id = ? AND admin = 1 AND off = 0", [int(c.person.id)])?.len() == 1 }
+
+const LISTED: str = "SELECT w.id, w.email, w.username, w.provider, w.confirmed_at, w.confirm_by, w.invited_at, COUNT(p.id) AS accounts, MIN(p.id) AS account, COALESCE(MAX(p.off), 0) AS off, COALESCE(MAX(p.admin), 0) AS admin, COALESCE(MIN(p.handle), '') AS handle, EXISTS (SELECT 1 FROM people o WHERE o.handle = w.username AND lower(o.email) != w.email) AS taken FROM waitlist w LEFT JOIN people p ON p.email != '' AND lower(p.email) = w.email"
+
+pub fn stage_of(r: cf.Row, now: i64) -> str {
+    if r.int("confirmed_at") == 0 { return if r.int("confirm_by") >= now { "pending" } else { "expired" } }
+    if r.int("accounts") > 1 { return "ambiguous" }
+    let invited = r.int("invited_at") > 0
+    if r.int("accounts") == 1 { return if r.int("off") == 1 { "locked" } else if invited { "signed-in" } else { "member" } }
+    if invited { "invited" } else { "confirmed" }
+}
+
+pub struct Pick { pub url: str, pub label: str, pub current: bool }
+
+pub struct WaitRow { pub username: str, pub email: str, pub provider: str, pub status: str, pub collision: bool, pub acts: bool, pub id: i64, pub act: str, pub q: str, pub filter: str, pub revoke: bool, pub label: str }
+
+const PICKS: [str; 6] = ["", "confirmed", "waiting", "invited", "signed-in", "collision"]
+
+priv fn admin_url(q: str, status: str) -> str {
+    let out: Vec<str> = []
+    if status.len() > 0 && PICKS.to_vec().contains(status) { out.push("status=$status") }
+    if q.len() > 0 { out.push("q=${cf.url_encode(q)}") }
+    if out.len() == 0 { "/_admin" } else { "/_admin?${std.text.join(out, "&")}" }
+}
+
+priv fn short_query(raw: str) -> str { let q: str = one_line(raw); q[0..q.floor_char_boundary(if q.len() > 80 { 80 } else { q.len() })].clone() }
+
+pub fn admin_page(c: Ctx) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails { cf.BindingError } {
+    if !is_admin(c)? { return missing_page(c) }
+    let q = short_query(c.req.query("q") ?? "")
+    let status: str = c.req.query("status") ?? ""
+    if !PICKS.to_vec().contains(status) { status = "" }
+    let rows: Vec<WaitRow> = []
+    let pending: Vec<str> = []
+    for r in Db.query("$LISTED WHERE ?1 = '' OR instr(w.username, ?1) > 0 OR instr(w.email, ?1) > 0 GROUP BY w.id ORDER BY w.confirmed_at DESC, w.made_at DESC", [text(lower(q))])? {
+        let stage = stage_of(r, c.now)
+        if stage == "expired" { continue }
+        if stage == "pending" { if status == "" || status == "waiting" { pending.push("${r.text("username")} · ${r.text("email")} · ${r.text("provider")}") }; continue }
+        let collision = r.int("accounts") > 1 || r.int("taken") == 1
+        let signed_in = stage == "signed-in" || stage == "member"
+        if status == "waiting" || (status == "invited" && stage != "invited") || (status == "signed-in" && !signed_in) || (status == "collision" && !collision) { continue }
+        let revoke = stage == "invited" || (stage == "signed-in" && r.int("admin") == 0)
+        let invite = stage == "confirmed" || stage == "locked"
+        let words: str = match stage { "ambiguous" => "two accounts", "signed-in" | "member" => "signed in as ${r.text("handle")}", "confirmed" => "", _ => stage.clone() }
+        rows.push(WaitRow { username: r.text("username"), email: r.text("email"), provider: r.text("provider"), status: words, collision, acts: revoke || invite, id: r.int("id"), act: if revoke { "revoke" } else { "invite" }, q: q.clone(), filter: status.clone(), revoke, label: if stage == "locked" { "Invite again" } else { "Invite" } })
+    }
+    let picks: Vec<Pick> = []
+    let labels: [str; 6] = ["All", "Confirmed", "Waiting on confirmation", "Invited", "Signed in", "Collision"]
+    for i in 0..6 { picks.push(Pick { url: admin_url(q, PICKS[i]), label: labels[i].clone(), current: PICKS[i] == status }) }
+    let invite_url = cf.Vars.get("INVITE_URL") ?? ""
+    let nobody = rows.len() + pending.len() == 0
+    let none = if q.len() > 0 || status.len() > 0 { "No one matches." } else { "No one is waiting." }
+    settings_page(c, desk_of(c)?, "admin", "Admin") { v =>
+        v.section(class: "frame-settings-section") { v =>
+            v.div(class: "frame-settings-section-head") { v =>
+                v.h2 { v => v.text("Waitlist") }
+                v.p { v => v.text("Signed in means that email already has an account. A collision means the username belongs to someone else, or two accounts share that email.") }
+                v.p { v =>
+                    v.text("Inviting someone here only marks them. The invitation itself is made ")
+                    if invite_url.len() > 0 {
+                        v.link(invite_url) { v => v.attr("target", "_blank"); v.attr("rel", "noopener"); v.text("at the sign-in server") }
+                    } else {
+                        v.text("at the sign-in server")
+                    }
+                    v.text(".")
+                }
+            }
+            v.div(class: "frame-settings-card") { v =>
+                v.div(class: "frame-settings-row-stack") { v =>
+                    v.el("form", class: "queue") { v =>
+                        v.attr("method", "get"); v.attr("action", "/_admin")
+                        v.label(class: "field") { v =>
+                            v.span { v => v.text("Username or email") }
+                            v.el("input") { v => v.attr("type", "text"); v.attr("name", "q"); v.attr("value", q); v.attr("maxlength", "80"); v.attr("autocomplete", "off"); v.attr("placeholder", "Search waitlist…") }
+                        }
+                        if status.len() > 0 { v.el("input") { v => v.attr("type", "hidden"); v.attr("name", "status"); v.attr("value", status) } }
+                        v.el("button", class: "btn settings-btn") { v => v.attr("type", "submit"); v.text("Search") }
+                    }
+                    v.nav(class: "filters") { v =>
+                        v.attr("aria-label", "Waitlist status")
+                        for p in picks {
+                            v.link(p.url, class: if p.current { "chip pick on" } else { "chip pick" }) { v =>
+                                if p.current { v.attr("aria-current", "page") }
+                                v.text(p.label)
+                            }
+                        }
+                    }
+                }
+                if nobody {
+                    v.div(class: "frame-settings-row") { v =>
+                        v.div(class: "frame-settings-row-copy") { v => v.p(class: "frame-settings-row-desc") { v => v.text(none) } }
+                    }
+                }
+                if rows.len() > 0 {
+                    v.div(class: "frame-settings-row-stack") { v =>
+                        v.div(class: "tablewrap") { v =>
+                            v.el("table") { v =>
+                                v.el("thead") { v =>
+                                    v.el("tr") { v =>
+                                        v.el("th") { v => v.text("Username") }
+                                        v.el("th") { v => v.text("Email") }
+                                        v.el("th") { v => v.text("Sign-in") }
+                                        v.el("th") { v => v.text("Status") }
+                                        v.el("th") { _ => }
+                                    }
+                                }
+                                v.el("tbody") { v =>
+                                    for r in rows {
+                                        v.el("tr") { v =>
+                                            v.el("td") { v => v.code { v => v.text(r.username) } }
+                                            v.el("td") { v => v.text(r.email) }
+                                            v.el("td") { v => v.span(class: "chip plain") { v => v.text(r.provider) } }
+                                            v.el("td") { v =>
+                                                v.text(r.status)
+                                                if r.collision { v.text(" "); v.span(class: "error") { v => v.text("collision") } }
+                                            }
+                                            v.el("td", class: "row-actions") { v =>
+                                                if r.acts {
+                                                    v.el("form") { v =>
+                                                        v.attr("method", "post"); v.attr("action", "/_admin/waitlist/${r.id}/${r.act}/")
+                                                        v.el("input") { v => v.attr("type", "hidden"); v.attr("name", "q"); v.attr("value", r.q) }
+                                                        v.el("input") { v => v.attr("type", "hidden"); v.attr("name", "status"); v.attr("value", r.filter) }
+                                                        if r.revoke {
+                                                            v.el("button", class: "btn-sm danger") { v => v.attr("type", "submit"); v.text("Revoke") }
+                                                        } else {
+                                                            v.el("button", class: "btn-sm") { v => v.attr("type", "submit"); v.text(r.label) }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if pending.len() > 0 {
+            v.section(class: "frame-settings-section") { v =>
+                v.div(class: "frame-settings-section-head") { v => v.h2 { v => v.text("Waiting on confirmation") } }
+                v.div(class: "frame-settings-card") { v =>
+                    v.div(class: "frame-settings-row-stack") { v =>
+                        v.ul(class: "chips pending-list") { v =>
+                            for item in pending { v.li { v => v.span(class: "chip plain") { v => v.text(item) } } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn listed(c: Ctx, id: i64) -> cf.Row needs { Db } fails { Refused, cf.BindingError } {
+    let _ = c
+    let rows = Db.query("$LISTED WHERE w.id = ? GROUP BY w.id", [int(id)])?
+    if rows.len() != 1 { fail Refused { why: "That waitlist row is gone." } }
+    rows[0].clone()
+}
+
+priv fn invite(c: Ctx, id: i64) -> Note needs { Db, cf.Vars } fails { Refused, cf.BindingError } {
+    let r = listed(c, id)?
+    let email = r.text("email")
+    match stage_of(r, c.now) {
+        "confirmed" | "invited" => {}
+        "locked" => {
+            let _ = Db.run("UPDATE people SET off = 0 WHERE id = ?", [int(r.int("account"))])?
+            let _ = Db.run("UPDATE waitlist SET invited_at = ? WHERE id = ?", [int(c.now), int(id)])?
+            return Note { words: "Invited $email again. Their account is open." }
+        }
+        "pending" | "expired" => fail Refused { why: "Confirm the email before inviting." },
+        "ambiguous" => fail Refused { why: "More than one account uses $email." },
+        _ => fail Refused { why: "$email is already signed in." },
+    }
+    let _ = Db.run("UPDATE waitlist SET invited_at = ? WHERE id = ?", [int(c.now), int(id)])?
+    let url = cf.Vars.get("INVITE_URL") ?? ""
+    Note { words: "Marked $email as invited. Now make the invitation at the sign-in server, with the username ${r.text("username")}.", href: url.clone(), label: if url.len() > 0 { "Open it" } else { "" } }
+}
+
+priv fn revoke(c: Ctx, id: i64) -> Note needs { Db } fails { Refused, cf.BindingError } {
+    let r = listed(c, id)?
+    match stage_of(r, c.now) {
+        "invited" => {
+            let _ = Db.run("UPDATE waitlist SET invited_at = 0 WHERE id = ?", [int(id)])?
+            Note { words: "Took back the invite for ${r.text("email")}. If you invited them at the sign-in server too, take that back there." }
+        }
+        "signed-in" => {
+            let done = Db.query("UPDATE people SET off = 1 WHERE id = ? AND admin = 0 RETURNING handle", [int(r.int("account"))])?
+            if done.len() != 1 { fail Refused { why: "${r.text("handle")} is an admin. That is changed on the command line first." } }
+            let _ = Db.run("DELETE FROM sessions WHERE person = ?", [int(r.int("account"))])?
+            Note { words: "Locked ${done[0].text("handle")}." }
+        }
+        "member" => fail Refused { why: "This person was not invited from the list." },
+        "locked" => fail Refused { why: "This account is already locked." },
+        "ambiguous" => fail Refused { why: "More than one account uses ${r.text("email")}." },
+        _ => fail Refused { why: "There is no invite to take back." },
+    }
+}
+
+pub fn admin_post(c: Ctx, f: Form, id: i64, what: str) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails { cf.BindingError } {
+    if !is_admin(c)? || (what != "invite" && what != "revoke") { return missing_page(c) }
+    let note = (if what == "invite" { invite(c, id)? } else { revoke(c, id)? }) catch {
+        Refused { why } => Note { level: "error", words: why.clone() },
+        cf.BindingError { binding, reason } => fail cf.BindingError { binding: binding.clone(), reason: reason.clone() },
+    }
+    let res = go(admin_url(short_query(f.get("q")), f.get("status")))
+    say_next(c, mut res, [note], "")?
+    res
+}

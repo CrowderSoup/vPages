@@ -1,22 +1,11 @@
 name: worker
 
-# The app itself (worker/), on Cloudflare: built and tested on every pull request that touches it.
-# A merge to main then deploys it.
+# Built and tested on every pull request; a merge to main deploys it to Cloudflare.
 on:
   push:
     branches: [main]
-    paths:
-      - "worker/**"
-      - ".forgejo/workflows/worker.yml"
   pull_request:
-    paths:
-      - "worker/**"
-      - ".forgejo/workflows/worker.yml"
   workflow_dispatch:
-
-defaults:
-  run:
-    working-directory: worker
 
 jobs:
   test:

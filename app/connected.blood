@@ -1,0 +1,110 @@
+/// The settings page for agents that connect over MCP. The button of each posts to
+/// /_settings/mcp/oauth/<id>/revoke/.
+namespace vpages
+
+pub struct ConnectedApp { pub id: str, pub name: str, pub about: str }
+
+/// `about` is like "Connected Dec 3, 2026 · Last active Dec 21".
+pub fn connected_apps(c: Ctx) -> Vec<ConnectedApp> needs { Db } fails { cf.BindingError } {
+    let out: Vec<ConnectedApp> = []
+    for a in linked_apps(c)? { out.push(ConnectedApp { id: a.client.clone(), name: a.name.clone(), about: "Connected ${short_day(a.since)}, ${day_of(a.since)[0..4]} · Last active ${short_day(a.used)}" }) }
+    out
+}
+
+priv fn draw_connect_steps(handle: str, mut v: web.View<()>) {
+    v.el("ol") { v =>
+        v.li { v =>
+            v.text("In your MCP client (such as ")
+            v.link("https://claude.ai/customize/connectors") { v => v.attr("target", "_blank"); v.attr("rel", "noopener"); v.text("Claude Connectors") }
+            v.text(", Cursor, Grok, Claude Code, or VS Code), add a new remote MCP server using the URL above.")
+        }
+        v.li { v =>
+            v.text("Choose ")
+            v.el("strong") { v => v.text("Sign in / OAuth") }
+            v.text(" with automatic dynamic registration (leave any client fields blank).")
+        }
+        v.li { v =>
+            v.text("Approve access on the vPages consent screen to sign the agent in as ")
+            v.code { v => v.text(handle) }
+            v.text(".")
+        }
+        v.li { v => v.text("Ask your agent to publish a page, read a file from a private page, or open a private page in a browser.") }
+    }
+    v.p(class: "hint") { v => v.text("Supports OAuth 2.1 + PKCE with dynamic client registration (RFC 7591) for hosted clients, desktop apps, and local loopback agents.") }
+}
+
+pub fn connected_page(c: Ctx) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails { cf.BindingError } {
+    let apps = connected_apps(c)?
+    let url = "${c.origin}/mcp"
+    let any = apps.len() > 0
+    let handle = c.person.handle.clone()
+    settings_page(c, desk_of(c)?, "mcp", "MCP & Agents") { v =>
+        v.section(class: "frame-settings-section", id: "connect") { v =>
+            v.div(class: "frame-settings-section-head") { v =>
+                v.h2 { v => v.text("Connect an agent (MCP)") }
+                v.p { v => v.text("Add vPages as a remote MCP server in any OAuth-capable client — Claude, Claude Code, Cursor, Grok, ChatGPT, VS Code, Windsurf, or your own agent.") }
+            }
+            v.div(class: "frame-settings-card") { v =>
+                v.div(class: "frame-settings-row") { v =>
+                    v.div(class: "frame-settings-row-copy") { v =>
+                        v.div(class: "frame-settings-row-label") { v =>
+                            v.code(class: "frame-settings-code") { v => v.text(url) }
+                            if any {
+                                v.text(" ")
+                                v.span(class: "frame-settings-pill frame-settings-pill-success") { v => v.text("Connected") }
+                            }
+                        }
+                        v.p(class: "frame-settings-row-desc") { v =>
+                            if any { v.text("Connected agents can publish pages, read files directly, and open private pages via short-lived links.") }
+                            else { v.text("Supports OAuth 2.1 + PKCE with dynamic client registration (RFC 7591).") }
+                        }
+                    }
+                    v.div(class: "frame-settings-row-control") { v =>
+                        v.el("button", class: "btn-sm quiet") { v => v.attr("type", "button"); v.attr("data-copy", url); v.text("Copy") }
+                    }
+                }
+                v.div(class: "frame-settings-row-stack") { v =>
+                    v.el("details", class: "mcp-steps") { v =>
+                        if !any { v.attr("open", "") }
+                        v.el("summary") { v => v.text("How to connect") }
+                        draw_connect_steps(handle, mut v)
+                    }
+                }
+            }
+        }
+        v.section(class: "frame-settings-section") { v =>
+            v.div(class: "frame-settings-section-head") { v =>
+                v.h2 { v => v.text("Connected clients") }
+                v.p { v =>
+                    v.text("OAuth and MCP agents currently authorized as ")
+                    v.code { v => v.text(handle) }
+                    v.text(". Revoking access disconnects the agent immediately.")
+                }
+            }
+            v.div(class: "frame-settings-card") { v =>
+                if any {
+                    for a in apps {
+                        v.div(class: "frame-settings-row") { v =>
+                            v.div(class: "frame-settings-row-copy") { v =>
+                                v.div(class: "frame-settings-row-label") { v => v.text(a.name) }
+                                v.p(class: "frame-settings-row-desc") { v => v.text(a.about) }
+                            }
+                            v.div(class: "frame-settings-row-control") { v =>
+                                v.el("form") { v =>
+                                    v.attr("method", "post"); v.attr("action", "/_settings/mcp/oauth/${a.id}/revoke/")
+                                    v.el("button", class: "btn-sm danger") { v => v.attr("type", "submit"); v.text("Revoke") }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    v.div(class: "frame-settings-row") { v =>
+                        v.div(class: "frame-settings-row-copy") { v =>
+                            v.p(class: "frame-settings-row-desc") { v => v.text("No connected MCP clients yet.") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
