@@ -5,7 +5,7 @@
 //   npm run admin -- link <handle> <sub>  links an account (for example one with no email) to a sign-in
 // It writes to the database of VPAGES_D1_ID, with your own Cloudflare sign-in. --local is for development.
 import { spawnSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 
 const local = process.argv.includes("--local");
 const [what, handle, ...rest] = process.argv.slice(2).filter((a) => a !== "--local");
@@ -18,7 +18,9 @@ async function ask(sql) {
 	if (local) {
 		// cf has no local query, so this opens the file it keeps.
 		const { DatabaseSync } = await import("node:sqlite");
-		const dir = ".cloudflare/state/v3/d1/miniflare-D1DatabaseObject";
+		const dir = existsSync("d1/miniflare-D1DatabaseObject")
+			? "d1/miniflare-D1DatabaseObject"
+			: ".cloudflare/state/v3/d1/miniflare-D1DatabaseObject";
 		const file = readdirSync(dir).find((f) => f.endsWith(".sqlite") && f !== "metadata.sqlite");
 		const db = new DatabaseSync(`${dir}/${file}`, { timeout: 5000 });
 		try { return db.prepare(sql).all(); } finally { db.close(); }

@@ -2,42 +2,26 @@
 /// one can't be used as another, and every one says when it ends.
 namespace vpages
 
-priv fn signing_key() -> Vec<u8> needs { cf.Vars } fails { cf.BindingError } {
-    let k = (try std.enc.base64_decode_vec(cf.Vars.get("SIGNING_KEY") ?? "", .Standard)).ok() ?? []
-    if k.len() < 32 { fail cf.BindingError { binding: "SIGNING_KEY", reason: "it has to be 32 bytes or more, in base64" } }
-    k
-}
-
 /// `kind` is what it is for: "handoff", "view", "download", "version" or "delete".
-pub fn sign_token(kind: str, move says: Obj, until: i64) -> str needs { cf.Crypto, cf.Vars } fails { cf.BindingError } {
+pub fn sign_token(key: [u8], kind: str, move says: Obj, until: i64) -> str {
     says.int("exp", until)
     let body = b64(std.bytes.of_str(says.done()))
-    "$body.${b64(cf.hmac_of(signing_key()?, std.bytes.of_str("vpages.$kind\n$body"))?)}"
+    "$body.${b64(hmac_sha256(key, std.bytes.of_str("vpages.$kind\n$body")))}"
 }
 
 /// What a token of this kind says, if we signed it and it hasn't ended.
-pub fn open_token(kind: str, raw: str, now: i64) -> Option<std.json.Value> needs { cf.Crypto, cf.Vars } fails { cf.BindingError } {
+pub fn open_token(key: [u8], kind: str, raw: str, now: i64) -> Option<std.json.Value> {
     let parts = raw.split(".")
     if parts.len() != 2 || raw.len() > 4000 { return .None }
     let .Some(mac) = unb64(parts[1]) else { return .None }
-    if !cf.hmac_ok(signing_key()?, mac, std.bytes.of_str("vpages.$kind\n${parts[0]}"))? { return .None }
+    if !hmac_sha256_ok(key, mac, std.bytes.of_str("vpages.$kind\n${parts[0]}")) { return .None }
     let .Some(v) = parsed(std.text.from_utf8_lossy(unb64(parts[0]) ?? [])) else { return .None }
     if (int_at(v, "exp") ?? 0) <= now { return .None }
     .Some(v)
 }
 
 /// For what the browser keeps for us but shouldn't read. The key is made from the signing key, for this alone.
-priv fn sealing_key() -> Vec<u8> needs { cf.Crypto, cf.Vars } fails { cf.BindingError } { cf.hmac_of(signing_key()?, std.bytes.of_str("vpages.sealing"))? }
-
-pub fn sealed(about: str, plain: str) -> str needs { cf.Crypto, cf.Vars } fails { cf.BindingError } { b64(cf.seal(sealing_key()?, std.bytes.of_str(about), std.bytes.of_str(plain))?) }
-
-/// Nothing when it was sealed by someone else, for something else, or changed since.
-pub fn unsealed(about: str, s: str) -> Option<str> needs { cf.Crypto, cf.Vars } fails { cf.BindingError } {
-    let raw = unb64(s) ?? []
-    if raw.len() < 28 { return .None }
-    let key = sealing_key()?
-    try { .Some(std.text.from_utf8_lossy(cf.unseal(key, std.bytes.of_str(about), raw)?)) } catch { cf.BindingError { .. } => .None }
-}
+pub fn sealing_key_of(key: [u8]) -> Vec<u8> { hmac_sha256(key, std.bytes.of_str("vpages.sealing")) }
 
 /// Something to recognize again without keeping it as it is.
-pub fn hidden(about: str, what: str) -> str needs { cf.Crypto, cf.Vars } fails { cf.BindingError } { b64(cf.hmac_of(signing_key()?, std.bytes.of_str("vpages.$about\n$what"))?) }
+pub fn hidden_of(key: [u8], about: str, what: str) -> str { b64(hmac_sha256(key, std.bytes.of_str("vpages.$about\n$what"))) }

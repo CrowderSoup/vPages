@@ -6,47 +6,216 @@ pub struct FileLine { pub path: str, pub kind: str, pub size: str, pub sha: str 
 priv fn files_words(n: i64) -> str { "$n ${plural(n, "file", "files")}" }
 
 /// Everything under /projects/<slug>/ that is looked at. A former slug leads to the one it has now.
-pub fn project_get(c: Ctx) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails { Refused, cf.BindingError } {
+pub enum ProjectPageState {
+    Done,
+    Desk { ctx: Ctx, parts: Vec<str>, sub: DeskState },
+    FindMoved { ctx: Ctx, parts: Vec<str>, by_id: bool },
+    Stats { sub: StatsPageState },
+    History { sub: HistoryGetState },
+    PreviewPic { ctx: Ctx, key: str },
+    DetailGrants { ctx: Ctx, desk: Desk, p: ProjectRow, tab: str },
+    DetailMore { ctx: Ctx, desk: Desk, p: ProjectRow, tab: str, emails: Vec<str> },
+    DetailOvViews { ctx: Ctx, desk: Desk, p: ProjectRow, tab: str, emails: Vec<str>, files: i64, versions: i64, former: str, s: Span },
+    DetailOvPreview { ctx: Ctx, desk: Desk, p: ProjectRow, tab: str, emails: Vec<str>, files: i64, versions: i64, former: str, n: Counted },
+    DetailFiles { ctx: Ctx, desk: Desk, p: ProjectRow, tab: str, emails: Vec<str>, files: i64, versions: i64, former: str },
+    DetailHistRows { ctx: Ctx, desk: Desk, p: ProjectRow, tab: str, emails: Vec<str>, files: i64, versions: i64, former: str },
+    DetailHistStored { ctx: Ctx, desk: Desk, p: ProjectRow, tab: str, emails: Vec<str>, files: i64, versions: i64, former: str, vrows: Vec<cf.Row> },
+}
+
+pub fn project_get_start(c: Ctx) -> (ProjectPageState, Step) {
     let parts = parts_of(cf.url_decode(c.req.path(), false))
-    if parts.len() < 2 { return missing_page(c) }
-    if !c.req.path().ends_with("/") { return go("${encoded_path(c.req.path())}/") }
-    let d = desk_of(c)?
-    let one: Option<ProjectRow> = .None
-    for p in d.shell.projects { if p.slug == parts[1] { one = .Some(p.clone()) } }
-    let .Some(p) = one else {
-        let .Some(moved) = find_project(c.person, parts[1])? else { return missing_page(c) }
-        let query = c.req.query_string()
-        let rest: str = std.text.join(parts.slice(2, parts.len()), "/")
-        return go("/projects/${moved.slug}/${encoded_path(rest)}${if rest.len() > 0 { "/" } else { "" }}${if query.len() > 0 { "?$query" } else { "" }}")
-    }
-    let rest: str = std.text.join(parts.slice(2, parts.len()), "/")
-    match rest {
-        "" => return project_page(c, d, p)?,
-        "stats" => return project_stats(c, d, p)?,
-        "stats/pages" => return whole_list(c, d, .Some(p), false)?,
-        "stats/referrers" => return whole_list(c, d, .Some(p), true)?,
-        "preview" => return preview_picture(c, p)?,
-        "delete" => {
-            let name = p.name()
-            let slug = p.slug.clone()
-            let token = delete_token(c, p.id)?
-            return framed(c, d, PageLook { title: "Delete $slug · vPages" }) { v =>
-                v.section(class: "card panel narrow") { v =>
-                    v.h1 { v => v.text("Delete $name?") }
-                    v.p(class: "muted") { v => v.text("This removes the files and the URL. Publishing it again creates a new project.") }
-                    v.el("form", class: "actions") { v =>
-                        v.attr("method", "post"); v.attr("action", "/projects/$slug/delete/")
-                        v.el("input") { v => v.attr("type", "hidden"); v.attr("name", "confirm_token"); v.attr("value", token) }
-                        v.el("button", class: "btn solid-danger") { v => v.attr("type", "submit"); v.text("Delete $name") }
-                        v.link("/", class: "btn quiet") { v => v.text("Cancel") }
+    if parts.len() < 2 { return (ProjectPageState.Done, step_reply(missing_page(c))) }
+    if !c.req.path().ends_with("/") { return (ProjectPageState.Done, step_reply(go("${encoded_path(c.req.path())}/"))) }
+    let (sub, act) = desk_start(c.clone())
+    (ProjectPageState.Desk { ctx: c.clone(), parts, sub }, step_call(act))
+}
+
+pub fn project_get_step(move state: ProjectPageState, status: u32, body: [u8]) -> (ProjectPageState, Step) {
+    match move state {
+        ProjectPageState.Done => (ProjectPageState.Done, step_reply(cf.Response.not_found())),
+        ProjectPageState.Desk { ctx, parts, sub } => {
+            let (ns, st) = desk_step(move sub, status, body)
+            match st {
+                DeskStep.Call { action } => (ProjectPageState.Desk { ctx, parts, sub: ns }, step_call(action)),
+                DeskStep.Err { err } => (ProjectPageState.Done, step_err(err)),
+                DeskStep.Done { desk } => {
+                    let one: Option<ProjectRow> = .None
+                    for p in desk.shell.projects { if p.slug == parts[1] { one = .Some(p.clone()) } }
+                    let .Some(p) = one else {
+                        let (by_id, q) = match try find_project_query(ctx.person, parts[1]) {
+                            .Ok(pair) => pair,
+                            .Err(Refused { .. }) => return (ProjectPageState.Done, step_reply(missing_page(ctx))),
+                        }
+                        return (ProjectPageState.FindMoved { ctx, parts, by_id }, step_call(q))
                     }
-                }
+                    let rest: str = std.text.join(parts.slice(2, parts.len()), "/")
+                    match rest {
+                        "" => {
+                            let tab: str = ctx.req.query("tab") ?? ""
+                            if !["access", "files", "history", "settings"].to_vec().contains(tab) { tab = "overview" }
+                            let q = cf.d1_query(1u32, "DB", "SELECT email FROM grants WHERE project = ? ORDER BY email", [text(p.id.clone())])
+                            return (ProjectPageState.DetailGrants { ctx, desk, p, tab }, step_call(q))
+                        },
+                        "stats" => {
+                            let (ss, st2) = project_stats_start(ctx, desk, p)
+                            return (ProjectPageState.Stats { sub: ss }, st2)
+                        },
+                        "stats/pages" => {
+                            let (ss, st2) = whole_list_start(ctx, desk, .Some(p), false)
+                            return (ProjectPageState.Stats { sub: ss }, st2)
+                        },
+                        "stats/referrers" => {
+                            let (ss, st2) = whole_list_start(ctx, desk, .Some(p), true)
+                            return (ProjectPageState.Stats { sub: ss }, st2)
+                        },
+                        "preview" => {
+                            if p.preview_key.len() == 0 { return (ProjectPageState.Done, step_reply(missing_page(ctx))) }
+                            let q = cf.d1_query(1u32, "DB", "SELECT preview_type FROM projects WHERE id = ?", [text(p.id)])
+                            return (ProjectPageState.PreviewPic { ctx, key: p.preview_key }, step_call(q))
+                        },
+                        "delete" => {
+                            let name = p.name()
+                            let slug = p.slug.clone()
+                            let o = Obj.new()
+                            o.int("u", ctx.person.id)
+                            o.text("p", p.id)
+                            let token = ctx.sign_token("delete", o, ctx.now + DELETE_SECONDS)
+                            return (ProjectPageState.Done, step_reply(framed(ctx, desk, PageLook { title: "Delete $slug · vPages" }) { v =>
+                                v.section(class: "card panel narrow") { v =>
+                                    v.h1 { v => v.text("Delete $name?") }
+                                    v.p(class: "muted") { v => v.text("This removes the files and the URL. Publishing it again creates a new project.") }
+                                    v.el("form", class: "actions") { v =>
+                                        v.attr("method", "post"); v.attr("action", "/projects/$slug/delete/")
+                                        v.el("input") { v => v.attr("type", "hidden"); v.attr("name", "confirm_token"); v.attr("value", token) }
+                                        v.el("button", class: "btn solid-danger") { v => v.attr("type", "submit"); v.text("Delete $name") }
+                                        v.link("/", class: "btn quiet") { v => v.text("Cancel") }
+                                    }
+                                }
+                            }))
+                        },
+                        _ => {},
+                    }
+                    if parts.len() >= 4 && parts.len() <= 5 && parts[2] == "history" {
+                        let (hs, st2) = history_get_start(ctx, desk, p, std.num.parse_i64(parts[3]) ?? 0, if parts.len() == 5 { parts[4].clone() } else { "" })
+                        return (ProjectPageState.History { sub: hs }, st2)
+                    }
+                    (ProjectPageState.Done, step_reply(missing_page(ctx)))
+                },
             }
-        }
-        _ => {}
+        },
+        ProjectPageState.FindMoved { ctx, parts, by_id } => {
+            let _ = by_id
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ProjectPageState.Done, step_err(err)),
+                .Ok(rows) => {
+                    if rows.len() != 1 { return (ProjectPageState.Done, step_reply(missing_page(ctx))) }
+                    let moved = project_of(rows[0])
+                    let query = ctx.req.query_string()
+                    let rest: str = std.text.join(parts.slice(2, parts.len()), "/")
+                    (ProjectPageState.Done, step_reply(go("/projects/${moved.slug}/${encoded_path(rest)}${if rest.len() > 0 { "/" } else { "" }}${if query.len() > 0 { "?$query" } else { "" }}")))
+                },
+            }
+        },
+        ProjectPageState.Stats { sub } => {
+            let (ns, st) = stats_page_step(move sub, status, body)
+            (ProjectPageState.Stats { sub: ns }, st)
+        },
+        ProjectPageState.History { sub } => {
+            let (ns, st) = history_get_step(move sub, status, body)
+            (ProjectPageState.History { sub: ns }, st)
+        },
+        ProjectPageState.PreviewPic { ctx, key } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ProjectPageState.Done, step_err(err)),
+                .Ok(rows) => (ProjectPageState.Done, step_reply(picture_file(ctx, key, if rows.len() == 1 { rows[0].text("preview_type") } else { "" }))),
+            }
+        },
+        ProjectPageState.DetailGrants { ctx, desk, p, tab } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ProjectPageState.Done, step_err(err)),
+                .Ok(rows) => {
+                    let emails: Vec<str> = []
+                    for r in rows { emails.push(r.text("email")) }
+                    let q = cf.d1_query(1u32, "DB", "SELECT v.files, (SELECT COUNT(*) FROM versions w WHERE w.project = p.id AND w.number > 0 AND w.dropped_at = 0) AS versions, (SELECT group_concat(slug, ', ') FROM (SELECT slug FROM aliases WHERE project = p.id ORDER BY slug)) AS former FROM projects p JOIN versions v ON v.id = p.current WHERE p.id = ?", [text(p.id.clone())])
+                    (ProjectPageState.DetailMore { ctx, desk, p, tab, emails }, step_call(q))
+                },
+            }
+        },
+        ProjectPageState.DetailMore { ctx, desk, p, tab, emails } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ProjectPageState.Done, step_err(err)),
+                .Ok(more) => {
+                    if more.len() != 1 { return (ProjectPageState.Done, step_reply(missing_page(ctx))) }
+                    let files = more[0].int("files")
+                    let versions = more[0].int("versions")
+                    let former = more[0].text("former")
+                    if tab == "overview" {
+                        let s = span_of(ctx, 30)
+                        let q = count_views_query(ctx, p.id.clone(), s)
+                        return (ProjectPageState.DetailOvViews { ctx, desk, p, tab, emails, files, versions, former, s }, step_call(q))
+                    } else if tab == "files" {
+                        let q = cf.d1_query(1u32, "DB", "SELECT f.path, f.type, f.size, f.sha256 FROM projects p JOIN version_files f ON f.version = p.current WHERE p.id = ? ORDER BY f.path", [text(p.id.clone())])
+                        return (ProjectPageState.DetailFiles { ctx, desk, p, tab, emails, files, versions, former }, step_call(q))
+                    } else if tab == "history" {
+                        let q = version_rows_query(p.id.clone())
+                        return (ProjectPageState.DetailHistRows { ctx, desk, p, tab, emails, files, versions, former }, step_call(q))
+                    }
+                    (ProjectPageState.Done, step_reply(render_project_page(ctx, desk, p, tab, emails, files, versions, former, .None, [], .None)))
+                },
+            }
+        },
+        ProjectPageState.DetailOvViews { ctx, desk, p, tab, emails, files, versions, former, s } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ProjectPageState.Done, step_err(err)),
+                .Ok(rows) => {
+                    let n = counted_from_rows(rows, s)
+                    let q = preview_state_query(ctx, p.id.clone())
+                    (ProjectPageState.DetailOvPreview { ctx, desk, p, tab, emails, files, versions, former, n }, step_call(q))
+                },
+            }
+        },
+        ProjectPageState.DetailOvPreview { ctx, desk, p, tab, emails, files, versions, former, n } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ProjectPageState.Done, step_err(err)),
+                .Ok(rows) => {
+                    let st = preview_state_from_rows(rows)
+                    let waits = st.0 && st.1
+                    let note: str = if waits { "This page is published often, so it gets a new screenshot every few hours. Refresh takes one now." } else if st.0 { "Preview capture queued. It shows up here once recent edits settle." } else if p.preview_key.len() == 0 { "No screenshot captured yet. Refresh takes one." } else { "" }
+                    let people = emails.len().to_i64()
+                    let ov = OverviewData { views: grouped(n.views), seen: n.views > 0, change: change_words(n.views, n.views_before), visits: grouped(n.visits), size: file_size(p.bytes), files: files_words(files), bare: bare(p.url), refresh: if st.0 && !waits { "Queued" } else { "Refresh" }, note, thumb: thumb_of(p), slug: p.slug.clone(), spark: spark(n.days), private: p.private, who: if people > 0 { "Shared with $people ${plural(people, "person", "people")}." } else { "Only you (and your MCP agents)." }, is_root: p.is_root, listed: !p.private && !p.is_root, url: p.url.clone() }
+                    (ProjectPageState.Done, step_reply(render_project_page(ctx, desk, p, tab, emails, files, versions, former, .Some(ov), [], .None)))
+                },
+            }
+        },
+        ProjectPageState.DetailFiles { ctx, desk, p, tab, emails, files, versions, former } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ProjectPageState.Done, step_err(err)),
+                .Ok(rows) => {
+                    let file_lines: Vec<FileLine> = []
+                    for r in rows { file_lines.push(FileLine { path: r.text("path"), kind: r.text("type"), size: file_size(r.int("size")), sha: r.text("sha256")[0..8].clone() }) }
+                    (ProjectPageState.Done, step_reply(render_project_page(ctx, desk, p, tab, emails, files, versions, former, .None, file_lines, .None)))
+                },
+            }
+        },
+        ProjectPageState.DetailHistRows { ctx, desk, p, tab, emails, files, versions, former } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ProjectPageState.Done, step_err(err)),
+                .Ok(vrows) => {
+                    let q = stored_query(ctx.person)
+                    (ProjectPageState.DetailHistStored { ctx, desk, p, tab, emails, files, versions, former, vrows }, step_call(q))
+                },
+            }
+        },
+        ProjectPageState.DetailHistStored { ctx, desk, p, tab, emails, files, versions, former, vrows } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ProjectPageState.Done, step_err(err)),
+                .Ok(rows) => {
+                    let h = history_data_from_rows(p, vrows, rows[0].int("n"))
+                    (ProjectPageState.Done, step_reply(render_project_page(ctx, desk, p, tab, emails, files, versions, former, .None, [], .Some(h))))
+                },
+            }
+        },
     }
-    if parts.len() >= 4 && parts.len() <= 5 && parts[2] == "history" { return history_get(c, d, p, std.num.parse_i64(parts[3]) ?? 0, if parts.len() == 5 { parts[4].clone() } else { "" })? }
-    missing_page(c)
 }
 
 priv struct OverviewData { pub views: str, pub seen: bool, pub change: Change, pub visits: str, pub size: str, pub files: str, pub bare: str, pub refresh: str, pub note: str, pub thumb: Thumb, pub slug: str, pub spark: Spark, pub private: bool, pub who: str, pub is_root: bool, pub listed: bool, pub url: str }
@@ -297,37 +466,8 @@ priv fn draw_project_settings(slug: str, title: str, former: str, files: str, mu
     }
 }
 
-priv fn project_page(c: Ctx, d: Desk, p: ProjectRow) -> cf.Response needs { Db, cf.Vars } fails { cf.BindingError } {
-    let tab: str = c.req.query("tab") ?? ""
-    if !["access", "files", "history", "settings"].to_vec().contains(tab) { tab = "overview" }
-    let emails: Vec<str> = []
-    for r in Db.query("SELECT email FROM grants WHERE project = ? ORDER BY email", [text(p.id)])? { emails.push(r.text("email")) }
-    let more = Db.query("SELECT v.files, (SELECT COUNT(*) FROM versions w WHERE w.project = p.id AND w.number > 0 AND w.dropped_at = 0) AS versions, (SELECT group_concat(slug, ', ') FROM (SELECT slug FROM aliases WHERE project = p.id ORDER BY slug)) AS former FROM projects p JOIN versions v ON v.id = p.current WHERE p.id = ?", [text(p.id)])?
-    if more.len() != 1 { return missing_page(c) }
-    let files = more[0].int("files")
-    let versions = more[0].int("versions")
-    let former = more[0].text("former")
+priv fn render_project_page(c: Ctx, d: Desk, p: ProjectRow, tab: str, emails: Vec<str>, files: i64, versions: i64, former: str, ov: Option<OverviewData>, file_lines: Vec<FileLine>, hist: Option<HistoryData>) -> cf.Response {
     let people = emails.len().to_i64()
-
-    let ov: Option<OverviewData> = .None
-    let file_lines: Vec<FileLine> = []
-    let hist: Option<HistoryData> = .None
-
-    if tab == "overview" {
-        let s = span_of(c, 30)
-        let n = count_views(c, p.id, s)?
-        let state = preview_state(c, p.id)?
-        let waits = state.0 && state.1
-        let note: str = if waits { "This page is published often, so it gets a new screenshot every few hours. Refresh takes one now." } else if state.0 { "Preview capture queued. It shows up here once recent edits settle." } else if p.preview_key.len() == 0 { "No screenshot captured yet. Refresh takes one." } else { "" }
-        ov = .Some(OverviewData { views: grouped(n.views), seen: n.views > 0, change: change_words(n.views, n.views_before), visits: grouped(n.visits), size: file_size(p.bytes), files: files_words(files), bare: bare(p.url), refresh: if state.0 && !waits { "Queued" } else { "Refresh" }, note, thumb: thumb_of(p), slug: p.slug.clone(), spark: spark(n.days), private: p.private, who: if people > 0 { "Shared with $people ${plural(people, "person", "people")}." } else { "Only you (and your MCP agents)." }, is_root: p.is_root, listed: !p.private && !p.is_root, url: p.url.clone() })
-    } else if tab == "files" {
-        for r in Db.query("SELECT f.path, f.type, f.size, f.sha256 FROM projects p JOIN version_files f ON f.version = p.current WHERE p.id = ? ORDER BY f.path", [text(p.id)])? {
-            file_lines.push(FileLine { path: r.text("path"), kind: r.text("type"), size: file_size(r.int("size")), sha: r.text("sha256")[0..8].clone() })
-        }
-    } else if tab == "history" {
-        hist = .Some(history_data(c, p)?)
-    }
-
     let slug = p.slug.clone()
     let name = p.name()
     let url = p.url.clone()
@@ -427,10 +567,4 @@ priv fn project_page(c: Ctx, d: Desk, p: ProjectRow) -> cf.Response needs { Db, 
             else { draw_project_settings(slug, p.title, former, files_words(files), mut v) }
         }
     }
-}
-
-priv fn preview_picture(c: Ctx, p: ProjectRow) -> cf.Response needs { Db } fails { cf.BindingError } {
-    if p.preview_key.len() == 0 { return missing_page(c) }
-    let kind = Db.query("SELECT preview_type FROM projects WHERE id = ?", [text(p.id)])?
-    picture_file(c, p.preview_key, if kind.len() == 1 { kind[0].text("preview_type") } else { "" })
 }

@@ -100,11 +100,11 @@ pub fn change_summary(first: bool, changed: u64, added: u64, removed: u64) -> st
 
 pub struct HistoryData { pub single: bool, pub recent: Vec<VersionRow>, pub old: Vec<VersionRow>, pub any_kept: bool, pub used: str, pub most: str }
 
-pub fn history_data(c: Ctx, p: ProjectRow) -> HistoryData needs { Db } fails { cf.BindingError } {
+pub fn history_data_from_rows(p: ProjectRow, rows: Vec<cf.Row>, used_bytes: i64) -> HistoryData {
     let recent: Vec<VersionRow> = []
     let old: Vec<VersionRow> = []
     let any_kept = false
-    for r in version_rows(p.id)? {
+    for r in rows {
         let v = parsed(r.text("changes")) ?? std.json.Value.Null
         let changed = names_at(v, "changed")
         let added = names_at(v, "added")
@@ -120,7 +120,7 @@ pub fn history_data(c: Ctx, p: ProjectRow) -> HistoryData needs { Db } fails { c
         let row = VersionRow { id: r.int("id"), slug: p.slug.clone(), iso: iso(at), date: long_date(at), time: moment(at, if !is_recent && name.len() == 0 { "small" } else { "big" }), live, live_word: if live { "1" } else { "" }, thumb, by_name: !is_recent, title: if name.len() > 0 { name.clone() } else { "Version from " }, unnamed: name.len() == 0, marked: kept && is_recent, named: name.len() > 0, name, size: file_size(r.int("bytes")), restored: !r.is_null("restored_from"), from: moment(r.int("restored_at"), "small"), moved, by: if r.text("client").len() > 0 { r.text("client") } else { "you" }, what: if moved { files_words(r.int("files")) } else { change_summary(r.int("number") == 1, changed.len(), added.len(), removed.len()) }, none: changed.len() + added.len() + removed.len() == 0, changed, added, removed, last: recent.len() == 4 && !kept, kept }
         if is_recent { recent.push(row) } else { old.push(row) }
     }
-    HistoryData { single: recent.len() + old.len() == 1, recent, old, any_kept, used: file_size(stored(c.person)?), most: file_size(MAX_PERSON) }
+    HistoryData { single: recent.len() + old.len() == 1, recent, old, any_kept, used: file_size(used_bytes), most: file_size(MAX_PERSON) }
 }
 
 pub fn draw_history_tab(h: HistoryData, mut v: web.View<()>) {
@@ -210,73 +210,109 @@ pub fn draw_history_tab(h: HistoryData, mut v: web.View<()>) {
 }
 
 /// /projects/<slug>/history/<id>/ shows a version, .../picture/ is what it looked like, .../keep/ and .../drop/ ask before they do it.
-pub fn history_get(c: Ctx, d: Desk, p: ProjectRow, id: i64, what: str) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails { Refused, cf.BindingError } {
-    let rows = Db.query("SELECT made_at, picture_key FROM versions WHERE id = ? AND project = ? AND number > 0 AND dropped_at = 0", [int(id), text(p.id)])?
-    if rows.len() != 1 { return missing_page(c) }
-    let slug = p.slug.clone()
-    match what {
-        "keep" => return framed(c, d, PageLook { title: "Keep a version · vPages" }) { v =>
-            v.section(class: "card panel narrow") { v =>
-                v.h1 { v => v.text("Keep this version") }
-                v.p(class: "muted") { v => v.text("It stays until you say otherwise, however often the page is published.") }
-                v.el("form", class: "stack") { v =>
-                    v.attr("method", "post"); v.attr("action", "/projects/$slug/history/$id/keep/")
-                    v.label(class: "field") { v =>
-                        v.span { v => v.text("Name, if you like") }
-                        v.el("input") { v => v.attr("name", "name"); v.attr("maxlength", "60"); v.attr("placeholder", "Before the redesign"); v.attr("autocomplete", "off") }
+pub enum HistoryGetState {
+    Done,
+    QueryVer { ctx: Ctx, desk: Desk, p: ProjectRow, id: i64, what: str },
+    QueryLive { ctx: Ctx, p: ProjectRow, made_at: i64, url: str },
+}
+
+pub fn history_get_start(c: Ctx, d: Desk, p: ProjectRow, id: i64, what: str) -> (HistoryGetState, Step) {
+    let q = cf.d1_query(1u32, "DB", "SELECT made_at, picture_key FROM versions WHERE id = ? AND project = ? AND number > 0 AND dropped_at = 0", [int(id), text(p.id.clone())])
+    (HistoryGetState.QueryVer { ctx: c.clone(), desk: d.clone(), p: p.clone(), id, what: what.clone() }, step_call(q))
+}
+
+pub fn history_get_step(move state: HistoryGetState, status: u32, body: [u8]) -> (HistoryGetState, Step) {
+    match move state {
+        HistoryGetState.Done => (HistoryGetState.Done, step_reply(cf.Response.not_found())),
+        HistoryGetState.QueryVer { ctx, desk, p, id, what } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (HistoryGetState.Done, step_err(err)),
+                .Ok(rows) => {
+                    if rows.len() != 1 { return (HistoryGetState.Done, step_reply(missing_page(ctx))) }
+                    let slug = p.slug.clone()
+                    match what {
+                        "keep" => return (HistoryGetState.Done, step_reply(framed(ctx, desk, PageLook { title: "Keep a version · vPages" }) { v =>
+                            v.section(class: "card panel narrow") { v =>
+                                v.h1 { v => v.text("Keep this version") }
+                                v.p(class: "muted") { v => v.text("It stays until you say otherwise, however often the page is published.") }
+                                v.el("form", class: "stack") { v =>
+                                    v.attr("method", "post"); v.attr("action", "/projects/$slug/history/$id/keep/")
+                                    v.label(class: "field") { v =>
+                                        v.span { v => v.text("Name, if you like") }
+                                        v.el("input") { v => v.attr("name", "name"); v.attr("maxlength", "60"); v.attr("placeholder", "Before the redesign"); v.attr("autocomplete", "off") }
+                                    }
+                                    v.div(class: "actions") { v =>
+                                        v.el("button", class: "btn") { v => v.attr("type", "submit"); v.text("Keep") }
+                                        v.link("/projects/$slug/?tab=history", class: "btn quiet") { v => v.text("Cancel") }
+                                    }
+                                }
+                            }
+                        })),
+                        "drop" => return (HistoryGetState.Done, step_reply(framed(ctx, desk, PageLook { title: "Delete a version · vPages" }) { v =>
+                            v.section(class: "card panel narrow") { v =>
+                                v.h1 { v => v.text("Delete this version?") }
+                                v.p(class: "muted") { v => v.text("It isn't one of the last five, so it goes away for good when you stop keeping it.") }
+                                v.el("form", class: "actions") { v =>
+                                    v.attr("method", "post"); v.attr("action", "/projects/$slug/history/$id/drop/")
+                                    v.el("button", class: "btn solid-danger") { v => v.attr("type", "submit"); v.text("Delete it") }
+                                    v.link("/projects/$slug/?tab=history", class: "btn quiet") { v => v.text("Cancel") }
+                                }
+                            }
+                        })),
+                        "picture" => return (HistoryGetState.Done, step_reply(if rows[0].is_null("picture_key") { missing_page(ctx) } else { picture_file(ctx, rows[0].text("picture_key"), "image/jpeg") })),
+                        "" => {},
+                        _ => return (HistoryGetState.Done, step_reply(missing_page(ctx))),
                     }
-                    v.div(class: "actions") { v =>
-                        v.el("button", class: "btn") { v => v.attr("type", "submit"); v.text("Keep") }
-                        v.link("/projects/$slug/?tab=history", class: "btn quiet") { v => v.text("Cancel") }
+                    let o = Obj.new()
+                    o.int("u", ctx.person.id)
+                    o.text("p", p.id)
+                    o.int("v", id)
+                    let url = "${ctx.root(ctx.person.handle)}_version/${ctx.sign_token("version", o, ctx.now + VERSION_SECONDS)}/"
+                    if (ctx.req.header("accept") ?? "").contains("application/json") {
+                        let out = Obj.new()
+                        out.text("url", url)
+                        let res = cf.Response.json(200, out.done())
+                        no_store(mut res)
+                        return (HistoryGetState.Done, step_reply(res))
                     }
-                }
+                    let q = cf.d1_query(1u32, "DB", "SELECT 1 AS yes FROM projects WHERE id = ? AND current = ?", [text(p.id.clone()), int(id)])
+                    (HistoryGetState.QueryLive { ctx, p, made_at: rows[0].int("made_at"), url }, step_call(q))
+                },
             }
         },
-        "drop" => return framed(c, d, PageLook { title: "Delete a version · vPages" }) { v =>
-            v.section(class: "card panel narrow") { v =>
-                v.h1 { v => v.text("Delete this version?") }
-                v.p(class: "muted") { v => v.text("It isn't one of the last five, so it goes away for good when you stop keeping it.") }
-                v.el("form", class: "actions") { v =>
-                    v.attr("method", "post"); v.attr("action", "/projects/$slug/history/$id/drop/")
-                    v.el("button", class: "btn solid-danger") { v => v.attr("type", "submit"); v.text("Delete it") }
-                    v.link("/projects/$slug/?tab=history", class: "btn quiet") { v => v.text("Cancel") }
-                }
-            }
-        },
-        "picture" => return if rows[0].is_null("picture_key") { missing_page(c) } else { picture_file(c, rows[0].text("picture_key"), "image/jpeg") },
-        "" => {}
-        _ => return missing_page(c),
-    }
-    let url = version_link(c, p.id, id)?
-    if (c.req.header("accept") ?? "").contains("application/json") {
-        let o = Obj.new()
-        o.text("url", url)
-        let res = cf.Response.json(200, o.done())
-        no_store(mut res)
-        return res
-    }
-    let live = Db.query("SELECT 1 AS yes FROM projects WHERE id = ? AND current = ?", [text(p.id), int(id)])?.len() == 1
-    let time = moment(rows[0].int("made_at"), "big")
-    let words = look_words(live)
-    look_page(c) { v =>
-        v.div(class: "look-page") { v =>
-            v.div(class: "look-bar") { v =>
-                v.div { v =>
-                    v.el("b") { v => draw_moment(time, mut v) }
-                    v.span { v => v.text(words) }
-                }
-                v.div(class: "look-acts") { v =>
-                    v.link("/projects/$slug/?tab=history", class: "btn quiet") { v => v.text("Close") }
-                    if !live {
-                        v.el("form") { v =>
-                            v.attr("method", "post"); v.attr("action", "/projects/$slug/history/$id/restore/")
-                            v.el("button", class: "btn") { v => v.attr("type", "submit"); v.text("Restore") }
+        HistoryGetState.QueryLive { ctx, p, made_at, url } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (HistoryGetState.Done, step_err(err)),
+                .Ok(rows) => {
+                    let live = rows.len() == 1
+                    let slug = p.slug.clone()
+                    let time = moment(made_at, "big")
+                    let words = look_words(live)
+                    let id_str = parts_of(cf.url_decode(ctx.req.path(), false))[3].clone()
+                    let res = look_page(ctx) { v =>
+                        v.div(class: "look-page") { v =>
+                            v.div(class: "look-bar") { v =>
+                                v.div { v =>
+                                    v.el("b") { v => draw_moment(time, mut v) }
+                                    v.span { v => v.text(words) }
+                                }
+                                v.div(class: "look-acts") { v =>
+                                    v.link("/projects/$slug/?tab=history", class: "btn quiet") { v => v.text("Close") }
+                                    if !live {
+                                        v.el("form") { v =>
+                                            v.attr("method", "post"); v.attr("action", "/projects/$slug/history/$id_str/restore/")
+                                            v.el("button", class: "btn") { v => v.attr("type", "submit"); v.text("Restore") }
+                                        }
+                                    }
+                                }
+                            }
+                            v.el("iframe") { v => v.attr("src", url); v.attr("sandbox", "allow-scripts allow-forms allow-popups allow-modals"); v.attr("title", "The page") }
                         }
                     }
-                }
+                    (HistoryGetState.Done, step_reply(res))
+                },
             }
-            v.el("iframe") { v => v.attr("src", url); v.attr("sandbox", "allow-scripts allow-forms allow-popups allow-modals"); v.attr("title", "The page") }
-        }
+        },
     }
 }
 

@@ -9,9 +9,10 @@ STATE = tempfile.mkdtemp(prefix="vpages-check-", dir="/tmp/opencode" if os.path.
 D1 = "00000000-0000-4000-8000-000000000000"
 KEY = base64.b64decode("ZGV2ZWxvcG1lbnQtb25seS1rZXktMzItYnl0ZXMhISE=")
 CHROME = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/140 Safari/537.36"
-# The local database and bucket live beside the project, so these get a folder of their own.
-for name in ["build", "dev", "worker.js", "previews.js", "cloudflare.config.ts", "migrations", "node_modules", "package.json"]: os.symlink(f"{ROOT}/{name}", f"{STATE}/{name}")
+# Miniflare persists local D1 and R2 under STATE.
 failed = []
+S3_ACCESS = "test-access"
+S3_SECRET = "test-secret"
 
 
 class R:
@@ -32,7 +33,10 @@ class R:
 
 def send(method, path, body=None, headers=None, host=PAGES):
     c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
-    c.request(method, path, body=body, headers={"host": host, **(headers or {})})
+    try:
+        c.request(method, path, body=body, headers={"host": host, **(headers or {})})
+    except BrokenPipeError:
+        pass
     try: return R(c.getresponse())
     finally: c.close()
 
@@ -89,8 +93,56 @@ class Person(Browser):
 
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("VPAGES_")}; ENV.pop("CLOUDFLARE_API_TOKEN", None)
 ENV |= {"VPAGES_ORIGIN": ORIGIN, "VPAGES_PAGES_DOMAIN": PAGES, "VPAGES_ISSUER": f"http://localhost:{IDP}"}
-def cf(*args): return subprocess.run(["npx", "--no-install", "cf", *args], cwd=STATE, env={**ENV, "VPAGES_DEV": "1"}, capture_output=True, text=True)
-def files(kind): return [p for p in glob.glob(f"{STATE}/.cloudflare/**/miniflare-{kind}/*.sqlite", recursive=True) if "metadata" not in p]
+def _s3_request(method, bucket_name, key, body=b""):
+    def enc(v): return quote(str(v), safe="-_.~")
+    path = "/cdn-cgi/local/r2/s3/" + enc(bucket_name) + "/" + "/".join(enc(s) for s in key.split("/"))
+    now = time.gmtime(); amz_date = time.strftime("%Y%m%dT%H%M%SZ", now); date = amz_date[:8]
+    ph = hashlib.sha256(body).hexdigest()
+    hdrs = {"host": f"127.0.0.1:{PORT}", "x-amz-content-sha256": ph, "x-amz-date": amz_date}
+    names = sorted(hdrs)
+    canon_headers = "".join(f"{k}:{hdrs[k].strip()}\n" for k in names)
+    signed = ";".join(names)
+    canon = "\n".join([method, path, "", canon_headers, signed, ph])
+    scope = f"{date}/auto/s3/aws4_request"
+    sts = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canon.encode()).hexdigest()])
+    k = hmac.new(("AWS4" + S3_SECRET).encode(), date.encode(), hashlib.sha256).digest()
+    for part in ("auto", "s3", "aws4_request"): k = hmac.new(k, part.encode(), hashlib.sha256).digest()
+    sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
+    hdrs["Authorization"] = f"AWS4-HMAC-SHA256 Credential={S3_ACCESS}/{scope}, SignedHeaders={signed}, Signature={sig}"
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
+    c.request(method, path, body=body if method == "PUT" else None, headers=hdrs)
+    r = c.getresponse(); raw = r.read(); st = r.status; c.close()
+    return subprocess.CompletedProcess(["s3", method, key], 0 if 200 <= st < 300 else 1, raw.decode("utf-8", "replace"), "" if 200 <= st < 300 else f"{st} {raw.decode('utf-8', 'replace')}")
+
+def _write_cfg(env_map):
+    cfg = {"root": ROOT, "state": STATE, "port": PORT, "d1Id": D1, "bucket": "vpages-files",
+           "accessKey": S3_ACCESS, "secretKey": S3_SECRET, "entry": env_map.get("VPAGES_ENTRY", "./worker.js"), "env": env_map}
+    cfgpath = os.path.join(STATE, f"worker-config-{PORT}.json")
+    open(cfgpath, "w").write(json.dumps(cfg))
+    return cfgpath
+
+def cf(*args):
+    if args[:3] == ("d1", "migrations", "apply"):
+        cfgpath = _write_cfg({**ENV, "VPAGES_DEV": "1"})
+        return subprocess.run(["node", f"{ROOT}/dev/serve.mjs", cfgpath, "--migrate"], cwd=ROOT, capture_output=True, text=True)
+    if args[:3] == ("r2", "objects", "put"):
+        key = args[3]; bucket_name = "vpages-files"; body = b""
+        i = 4
+        while i < len(args):
+            if args[i] == "--bucket-name": bucket_name = args[i + 1]; i += 2
+            elif args[i] == "--body": body = args[i + 1].encode() if isinstance(args[i + 1], str) else args[i + 1]; i += 2
+            else: i += 1
+        return _s3_request("PUT", bucket_name, key, body)
+    if args[:3] == ("r2", "objects", "delete"):
+        key = args[3]; bucket_name = "vpages-files"
+        i = 4
+        while i < len(args):
+            if args[i] == "--bucket-name": bucket_name = args[i + 1]; i += 2
+            else: i += 1
+        return _s3_request("DELETE", bucket_name, key)
+    raise RuntimeError(f"unsupported cf call: {args}")
+
+def files(kind): return [p for p in glob.glob(f"{STATE}/**/miniflare-{kind}/*.sqlite", recursive=True) if "metadata" not in p]
 def sql(text, *p, kind="D1DatabaseObject"):
     c = sqlite3.connect(files(kind)[0], timeout=30, isolation_level=None); c.row_factory = sqlite3.Row
     try: return [dict(r) for r in c.execute(text, p).fetchall()]
@@ -133,14 +185,19 @@ def open_guard():
 server = None
 def start(**env):
     global server
-    server = subprocess.Popen(["npx", "--no-install", "cf", "dev", "--port", str(PORT)], cwd=STATE, env={**ENV, **env}, stdout=open(f"{STATE}/log", "a"), stderr=subprocess.STDOUT, start_new_session=True)
-    for _ in range(120):
-        try:
-            # A closed app answers 503, which still means the server is up.
-            send("GET", "/robots.txt", headers={"check-url": f"{env.get('VPAGES_ORIGIN', ORIGIN)}/robots.txt"})
-            return
-        except OSError: pass
-        time.sleep(0.5)
+    try: os.unlink(f"{STATE}/ready")
+    except FileNotFoundError: pass
+    cfgpath = _write_cfg({**ENV, **env})
+    server = subprocess.Popen(["node", f"{ROOT}/dev/serve.mjs", cfgpath], cwd=ROOT, stdout=open(f"{STATE}/log", "a"), stderr=subprocess.STDOUT, start_new_session=True)
+    for _ in range(240):
+        if os.path.exists(f"{STATE}/ready"):
+            try:
+                # A closed app answers 503, which still means the server is up.
+                send("GET", "/robots.txt", headers={"check-url": f"{env.get('VPAGES_ORIGIN', ORIGIN)}/robots.txt"})
+                return
+            except OSError: pass
+        if server.poll() is not None: break
+        time.sleep(0.25)
     sys.exit("it didn't start:\n" + log())
 def stop():
     if server and server.poll() is None:

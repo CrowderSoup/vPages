@@ -1,10 +1,9 @@
 /// The start page for people who aren't signed in, with the waitlist's form at its end.
 namespace vpages
 
-priv fn demo_of(name: str) -> str needs { cf.Vars } {
-    let base = cf.Vars.get("DEMO_URL") ?? ""
+priv fn demo_of(base: str, demo_pages: str, name: str) -> str {
     if base.len() == 0 { return "" }
-    for p in pairs_in(cf.Vars.get("DEMO_PAGES") ?? "") { if p.0 == name { return "$base${p.1}/" } }
+    for p in pairs_in(demo_pages) { if p.0 == name { return "$base${p.1}/" } }
     ""
 }
 
@@ -31,7 +30,7 @@ priv fn draw_example(pages: str, slug: str, private: bool, title: str, copy: str
 }
 
 /// `why` is what was wrong with the form, whose fields keep what was typed.
-pub fn landing(c: Ctx, why: str, username: str, email: str) -> cf.Response needs { cf.Vars } {
+pub fn landing_render(c: Ctx, demo: str, demo_pages: str, apps_raw: str, why: str, username: str, email: str) -> cf.Response {
     let image = c.asset("og-image.png")
     let pages = c.pages.clone()
     let head: Vec<web.Head.Tag> = [
@@ -49,12 +48,11 @@ pub fn landing(c: Ctx, why: str, username: str, email: str) -> cf.Response needs
         web.Head.Tag.meta("twitter:description", "Connect vPages once, ask any MCP-ready AI to publish, and your page goes live at you.$pages — public or private, zero coding required."),
         web.Head.Tag.meta("twitter:image", image),
     ]
-    let demo = cf.Vars.get("DEMO_URL") ?? ""
-    let strava = demo_of("strava")
-    let bingo = demo_of("nature-bingo")
-    let designs = demo_of("app-designs")
-    let wire = demo_of("local-wire")
-    let apps = pairs_in(cf.Vars.get("APPS") ?? "")
+    let strava = demo_of(demo, demo_pages, "strava")
+    let bingo = demo_of(demo, demo_pages, "nature-bingo")
+    let designs = demo_of(demo, demo_pages, "app-designs")
+    let wire = demo_of(demo, demo_pages, "local-wire")
+    let apps = pairs_in(apps_raw)
     let shown = if username.len() > 0 { username.clone() } else { "your-handle" }
     open_page(c, if why.len() > 0 { 400 } else { 200 }, "vPages · Like Artifacts, without the vendor lock-in", "home scene", move head) { v =>
         draw_hills(mut v)

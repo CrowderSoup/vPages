@@ -1,87 +1,157 @@
-/// The routes. Everything goes through one place, so nothing can be reached without a `Ctx`, which knows at which kind of
-/// address it is.
+/// vPages Worker entry: zero-import step-based request machine.
+/// Every request opens its `Ctx` via `OpenState` and delegates to one per-domain sub-machine.
 namespace vpages
 
-/// Entry point called by `vpages_worker` (`packages/worker/worker.blood`).
-pub fn answer_request(req: cf.Request) -> cf.Response needs { Db, Files, cf.Crypto, cf.Vars, cf.Fetch } {
-    respond(req)
+pub enum RouteState {
+    Init { req: cf.Request },
+    Done,
+    Open { sub: OpenState },
+    Serve { sub: ServeState },
+    View { sub: CountViewState },
+    Tidy { sub: TidyState },
+    Mail { sub: MailState },
+    Preview { sub: PreviewRouteState },
+    Upload { sub: UploadRouteState },
+    Dev { sub: DevState },
+    Mcp { sub: McpState },
+    OAuth { sub: OAuthState },
+    Form { sub: FormState },
+    Pages { sub: PagesState },
+    Signin { sub: SigninState },
+    Waitlist { sub: WaitlistState },
+    Connected { sub: ConnectedState },
+    Stats { sub: StatsPageState },
+    Project { sub: ProjectPageState },
 }
 
-/// What fails becomes a 500 with the reason in the Worker's log, never on the page.
-priv fn respond(req: cf.Request) -> cf.Response needs { Db, Files, cf.Crypto, cf.Vars, cf.Fetch } {
-    try {
-        let c = open_request(req)?
-        if c.handle.len() > 0 { person_host(c)? } else { dashboard(c)? }
-    } catch {
-        Stop { res } => res.clone(),
-        cf.BindingError { binding, reason } => {
-            if reason.contains("app is closed") {
-                // The database's closed guard refused a write that passed the Worker's check before close.
-                let res = cf.Response.text(503, "{\"error\":{\"code\":\"unavailable\",\"message\":\"vPages is closed\"}}\n")
-                res.headers.set("content-type", "application/json")
-                res.headers.set("cache-control", "no-store")
-                res.headers.set("retry-after", "60")
-                res.log = "$binding: $reason"
-                return res
-            }
-            let res = cf.Response.text(503, "Service Unavailable\n")
-            res.headers.set("retry-after", "5")
-            res.log = "$binding: $reason"
-            res
-        },
+pub struct Machine {
+    pub state: RouteState
+    pub pending_out: Vec<u8> = []
+}
+
+pub fn start_request(req: cf.Request) -> Machine {
+    Machine { state: RouteState.Init { req: req.clone() }, pending_out: [] }
+}
+
+priv fn finish_step(mut m: Machine, next: RouteState, st: Step) -> web.worker.Response {
+    match st {
+        Step.Call { action } => { m.state = next.clone(); action.clone() },
+        Step.Reply { res } => { m.state = RouteState.Done; res.action() },
+        Step.Err { err } => { m.state = RouteState.Done; binding_error_response(err).action() },
     }
 }
 
-priv fn dashboard(c: Ctx) -> cf.Response needs { Db, Files, cf.Crypto, cf.Vars, cf.Fetch } fails { Stop, cf.BindingError } {
+priv fn dispatch(mut m: Machine, c: Ctx) -> web.worker.Response {
+    if c.handle.len() > 0 {
+        let (sub, st) = person_host_start(c)
+        return finish_step(mut m, RouteState.Serve { sub }, st)
+    }
     let path = c.req.path()
     // The Worker takes this header off everything that comes from outside.
     if path.starts_with("/_inside/") && c.req.method == "POST" && c.req.header("x-vpages-inside") is .Some(_) {
         match path {
-            "/_inside/view" => return count_view(c)?,
-            "/_inside/tidy" => return tidy(c)?,
-            "/_inside/mail" => return send_letters(c)?,
-            "/_inside/preview/next" => return next_preview(c)?,
-            "/_inside/preview/ended" => return preview_ended(c)?,
-            "/_inside/upload" => return begin_upload(c)?,
-            "/_inside/uploaded" => return end_upload(c)?,
-            "/_inside/export" => return backup_run(c)?,
+            "/_inside/view" => { let (sub, st) = count_view_start(c); return finish_step(mut m, RouteState.View { sub }, st) },
+            "/_inside/tidy" => { let (sub, st) = tidy_start(c); return finish_step(mut m, RouteState.Tidy { sub }, st) },
+            "/_inside/mail" => { let (sub, st) = mail_start(c); return finish_step(mut m, RouteState.Mail { sub }, st) },
+            "/_inside/preview/next" => { let (sub, st) = next_preview_start(c); return finish_step(mut m, RouteState.Preview { sub }, st) },
+            "/_inside/preview/ended" => { let (sub, st) = preview_ended_start(c); return finish_step(mut m, RouteState.Preview { sub }, st) },
+            "/_inside/upload" => { let (sub, st) = begin_upload_start(c); return finish_step(mut m, RouteState.Upload { sub }, st) },
+            "/_inside/uploaded" => { let (sub, st) = end_upload_start(c); return finish_step(mut m, RouteState.Upload { sub }, st) },
             _ => {}
         }
     }
-    if path.starts_with("/_inside/") { return missing_page(c) }
-    if path.starts_with("/_dev/") { return dev(c)? }
-    if oauth_route(c)? is .Some(res) { return res }
-    if c.req.method == "POST" { return dashboard_post(c)? }
+    if path.starts_with("/_inside/") { m.state = RouteState.Done; return missing_page(c).action() }
+    if path.starts_with("/_dev/") {
+        let (sub, st) = dev_start(c)
+        return finish_step(mut m, RouteState.Dev { sub }, st)
+    }
+    if path == "/mcp" || path == "/mcp/" {
+        let (sub, st) = mcp_start(c)
+        return finish_step(mut m, RouteState.Mcp { sub }, st)
+    }
+    if oauth_try_start(c.clone()) is .Some(pair) {
+        return finish_step(mut m, RouteState.OAuth { sub: pair.0 }, pair.1)
+    }
+    if c.req.method == "POST" {
+        let (sub, st) = dashboard_post_start(c)
+        return finish_step(mut m, RouteState.Form { sub }, st)
+    }
     match path {
-        "/" => return home(c)?,
-        "/accounts/login/" => return log_in_page(c),
-        "/login/" => return login(c)?,
-        "/login/callback" => return callback(c)?,
-        "/auth/view/" => return view_page(c)?,
-        "/robots.txt" => return cf.Response.text(200, "User-agent: *\nDisallow: /_\nDisallow: /login/\nDisallow: /accounts/\nDisallow: /waitlist/\n"),
+        "/" => { let (sub, st) = home_start(c); return finish_step(mut m, RouteState.Pages { sub }, st) },
+        "/accounts/login/" => { let (sub, st) = log_in_page_start(c); return finish_step(mut m, RouteState.Pages { sub }, st) },
+        "/login/" => { let (sub, st) = login_start(c); return finish_step(mut m, RouteState.Signin { sub }, st) },
+        "/login/callback" => { let (sub, st) = callback_start(c); return finish_step(mut m, RouteState.Signin { sub }, st) },
+        "/auth/view/" => { let (sub, st) = view_page_start(c); return finish_step(mut m, RouteState.Serve { sub }, st) },
+        "/robots.txt" => {
+            m.state = RouteState.Done
+            return cf.Response.text(200, "User-agent: *\nDisallow: /_\nDisallow: /login/\nDisallow: /accounts/\nDisallow: /waitlist/\n").action()
+        },
         _ => {}
     }
-    if path.starts_with("/_download/") { return download(c, path[11..].clone())? }
-    if path.starts_with("/waitlist/confirm/") && path.ends_with("/") && path.len() > 19 { return waitlist_get(c, path[18..path.len() - 1].clone())? }
-    if !c.signed_in() && path == "/waitlist/" { return go("/#waitlist") }
+    if path.starts_with("/_download/") {
+        let (sub, st) = download_start(c, path[11..].clone())
+        return finish_step(mut m, RouteState.Serve { sub }, st)
+    }
+    if path.starts_with("/waitlist/confirm/") && path.ends_with("/") && path.len() > 19 {
+        let (sub, st) = waitlist_get_start(c, path[18..path.len() - 1].clone())
+        return finish_step(mut m, RouteState.Waitlist { sub }, st)
+    }
+    if !c.signed_in() && path == "/waitlist/" { m.state = RouteState.Done; return go("/#waitlist").action() }
     let own = path == "/_admin" || path == "/_stats" || path == "/_profile" || path.starts_with("/_stats/") || path.starts_with("/_settings") || path.starts_with("/projects/")
-    if !own { return missing_page(c) }
-    need_person(c)?
+    if !own { m.state = RouteState.Done; return missing_page(c).action() }
+    if require_person_redirect(c) is .Some(res) { m.state = RouteState.Done; return res.action() }
     match path {
-        "/_settings/" | "/_profile" => return profile_settings(c)?,
-        "/_settings" => return go("/_settings/"),
-        "/_settings/mcp/" => return connected_page(c)?,
-        "/_admin" => return admin_page(c)?,
-        "/_stats" => return site_stats(c)?,
-        "/_stats/pages" => return whole_list(c, desk_of(c)?, .None, false)?,
-        "/_stats/referrers" => return whole_list(c, desk_of(c)?, .None, true)?,
+        "/_settings/" | "/_profile" => { let (sub, st) = profile_settings_start(c); return finish_step(mut m, RouteState.Pages { sub }, st) },
+        "/_settings" => { m.state = RouteState.Done; return go("/_settings/").action() },
+        "/_settings/mcp/" => { let (sub, st) = connected_page_start(c); return finish_step(mut m, RouteState.Connected { sub }, st) },
+        "/_admin" => { let (sub, st) = admin_page_start(c); return finish_step(mut m, RouteState.Waitlist { sub }, st) },
+        "/_stats" => { let (sub, st) = site_stats_start(c); return finish_step(mut m, RouteState.Stats { sub }, st) },
+        "/_stats/pages" => { let (sub, st) = site_list_start(c, false); return finish_step(mut m, RouteState.Stats { sub }, st) },
+        "/_stats/referrers" => { let (sub, st) = site_list_start(c, true); return finish_step(mut m, RouteState.Stats { sub }, st) },
         _ => {}
     }
     if path.starts_with("/projects/") {
-        return project_get(c) catch {
-            Refused { .. } => missing_page(c),
-            cf.BindingError { binding, reason } => fail cf.BindingError { binding: binding.clone(), reason: reason.clone() },
-        }
+        let (sub, st) = project_get_start(c)
+        return finish_step(mut m, RouteState.Project { sub }, st)
     }
-    missing_page(c)
+    m.state = RouteState.Done
+    missing_page(c).action()
+}
+
+pub fn step_request(mut m: Machine, req_id: u32, status: u32, body: [u8]) -> web.worker.Response {
+    let _ = req_id
+    let st = std.mem.replace(mut m.state, RouteState.Done)
+    match move st {
+        RouteState.Init { req } => {
+            let (sub, act) = open_start(req)
+            m.state = RouteState.Open { sub }
+            act
+        },
+        RouteState.Done => cf.Response.text(500, "machine already done\n").action(),
+        RouteState.Open { sub } => {
+            let (ns, res) = open_step(move sub, status, body)
+            match res {
+                OpenStep.Call { action } => { m.state = RouteState.Open { sub: ns }; action.clone() },
+                OpenStep.Reply { res } => { m.state = RouteState.Done; res.action() },
+                OpenStep.Err { err } => { m.state = RouteState.Done; binding_error_response(err).action() },
+                OpenStep.Ready { ctx } => dispatch(mut m, ctx),
+            }
+        },
+        RouteState.Serve { sub } => { let (ns, r) = serve_step(move sub, status, body); finish_step(mut m, RouteState.Serve { sub: ns }, r) },
+        RouteState.View { sub } => { let (ns, r) = count_view_step(move sub, status, body); finish_step(mut m, RouteState.View { sub: ns }, r) },
+        RouteState.Tidy { sub } => { let (ns, r) = tidy_step(move sub, status, body); finish_step(mut m, RouteState.Tidy { sub: ns }, r) },
+        RouteState.Mail { sub } => { let (ns, r) = mail_step(move sub, status, body); finish_step(mut m, RouteState.Mail { sub: ns }, r) },
+        RouteState.Preview { sub } => { let (ns, r) = preview_route_step(move sub, status, body); finish_step(mut m, RouteState.Preview { sub: ns }, r) },
+        RouteState.Upload { sub } => { let (ns, r) = upload_route_step(move sub, status, body); finish_step(mut m, RouteState.Upload { sub: ns }, r) },
+        RouteState.Dev { sub } => { let (ns, r) = dev_step(move sub, status, body); finish_step(mut m, RouteState.Dev { sub: ns }, r) },
+        RouteState.Mcp { sub } => { let (ns, r) = mcp_step(move sub, status, body); finish_step(mut m, RouteState.Mcp { sub: ns }, r) },
+        RouteState.OAuth { sub } => { let (ns, r) = oauth_step(move sub, status, body); finish_step(mut m, RouteState.OAuth { sub: ns }, r) },
+        RouteState.Form { sub } => { let (ns, r) = dashboard_post_step(move sub, status, body); finish_step(mut m, RouteState.Form { sub: ns }, r) },
+        RouteState.Pages { sub } => { let (ns, r) = pages_step(move sub, status, body); finish_step(mut m, RouteState.Pages { sub: ns }, r) },
+        RouteState.Signin { sub } => { let (ns, r) = signin_step(move sub, status, body); finish_step(mut m, RouteState.Signin { sub: ns }, r) },
+        RouteState.Waitlist { sub } => { let (ns, r) = waitlist_step(move sub, status, body); finish_step(mut m, RouteState.Waitlist { sub: ns }, r) },
+        RouteState.Connected { sub } => { let (ns, r) = connected_page_step(move sub, status, body); finish_step(mut m, RouteState.Connected { sub: ns }, r) },
+        RouteState.Stats { sub } => { let (ns, r) = stats_page_step(move sub, status, body); finish_step(mut m, RouteState.Stats { sub: ns }, r) },
+        RouteState.Project { sub } => { let (ns, r) = project_get_step(move sub, status, body); finish_step(mut m, RouteState.Project { sub: ns }, r) },
+    }
 }

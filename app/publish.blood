@@ -13,7 +13,7 @@ const NEW_BYTES_WAIT: i64 = 3600
 pub struct Entry { pub path: str, pub key: str, pub size: i64, pub sha256: str, pub kind: str, pub upload: str }
 
 /// A file someone sends: either its bytes or an upload.
-priv struct Incoming { entry: Entry, data: Vec<u8> }
+pub struct Incoming { pub entry: Entry, pub data: Vec<u8> }
 
 pub struct Changes { pub added: Vec<str>, pub changed: Vec<str>, pub removed: Vec<str> }
 
@@ -36,6 +36,18 @@ pub struct Publish {
 }
 
 pub struct Published { pub id: str, pub version: i64, pub made: bool }
+
+pub struct Body { pub data: Vec<u8>, pub kind: str }
+
+/// What person ?1 has stored: the live version of every project and the ones they keep, with bytes that versions share
+/// counted once. Version ?2 is counted as if it was live already, in place of version ?3. As SQL.
+pub const STORED: str = "(SELECT COALESCE(SUM(size), 0) FROM (SELECT DISTINCT f.key, f.size FROM versions v JOIN version_files f ON f.version = v.id WHERE v.person = ?1 AND (v.id = ?2 OR (v.kept = 1 AND v.number > 0) OR (v.id != ?3 AND EXISTS (SELECT 1 FROM projects q WHERE q.current = v.id)))))"
+
+/// Everything version ?2 needs is there: all ?4 files with bytes that aren't being deleted, and its uploads still open at
+/// ?5 and still holding what was looked at.
+pub const WHOLE: str = "(SELECT COUNT(*) FROM version_files f JOIN objects b ON b.key = f.key AND b.gone = 0 WHERE f.version = ?2) = ?4 AND NOT EXISTS (SELECT 1 FROM version_files f LEFT JOIN uploads u ON u.id = f.upload AND u.person = ?1 AND u.key = f.key AND u.consumed_at = 0 AND u.expires_at > ?5 WHERE f.version = ?2 AND f.upload IS NOT NULL AND u.id IS NULL)"
+
+pub const BUSY: str = "This project is being published by too many at once. Nothing changed. Try again in a moment."
 
 pub fn changes_between(before: Vec<Entry>, after: Vec<Entry>) -> Changes {
     let c = Changes { added: [], changed: [], removed: [] }
@@ -74,36 +86,6 @@ pub fn check_whole(files: Vec<Entry>) fails { Refused } {
     if total > MAX_PROJECT { fail Refused { why: "This project is over the per-project size cap." } }
 }
 
-priv fn read_item(v: std.json.Value) -> Incoming fails { Refused } {
-    if !(v is .Object { .. }) { fail Refused { why: "Each file must be an object with path and text, content_base64, or upload_id." } }
-    let path = clean_path(text_at(v, "path") ?? "")?
-    let given = Vec.new<str>()
-    let text = value_at(v, "text") ?? std.json.Value.Null
-    let b64 = value_at(v, "content_base64") ?? std.json.Value.Null
-    let upload = value_at(v, "upload_id") ?? std.json.Value.Null
-    if !(text is .Null) { given.push("text") }
-    if is_given(b64) { given.push("content_base64") }
-    if is_given(upload) { given.push("upload_id") }
-    if given.len() != 1 { fail Refused { why: "$path: send text, content_base64, or upload_id, and only one of them." } }
-    let entry = Entry { path: path.clone(), key: "", size: 0, sha256: "", kind: type_of(path), upload: "" }
-    let data: Vec<u8> = []
-    if given[0] == "text" {
-        let .Str { value } = text else { fail Refused { why: "$path: text must be a string. Use content_base64 or upload_id for binary files." } }
-        data = std.bytes.of_str(value)
-    } else if given[0] == "content_base64" {
-        let .Str { value } = b64 else { fail Refused { why: "$path: content_base64 must be a string." } }
-        let .Some(raw) = (try std.enc.base64_decode_vec(value, .Standard)).ok() else { fail Refused { why: "$path: content_base64 is not valid base64." } }
-        data = raw
-    } else {
-        let id: Option<str> = if upload is .Str { value } { as_id(value) } else { .None }
-        if id is .None { fail Refused { why: "$path: upload_id is not an upload." } }
-        entry.upload = id ?? ""
-    }
-    if data.len().to_i64() > MAX_FILE { fail Refused { why: "$path is over the per-file size cap." } }
-    entry.size = data.len().to_i64()
-    Incoming { entry, data }
-}
-
 priv fn is_given(v: std.json.Value) -> bool {
     match v {
         .Null => false,
@@ -112,72 +94,140 @@ priv fn is_given(v: std.json.Value) -> bool {
     }
 }
 
-priv fn read_items(c: Ctx, files: Vec<std.json.Value>) -> Vec<Incoming> needs { Db, cf.Crypto } fails { Refused, cf.BindingError } {
-    let out: Vec<Incoming> = []
-    let paths: Map<str, str> = Map.new()
-    let uploads: Vec<str> = []
-    for v in files {
-        let i = read_item(v)?
-        if paths.contains(i.entry.path) { fail Refused { why: "${i.entry.path} is listed more than once." } }
-        paths.insert(i.entry.path.clone(), "")
-        if i.entry.upload.len() > 0 {
-            if uploads.contains(i.entry.upload) { fail Refused { why: "${i.entry.path}: that upload is already used in this publish." } }
-            uploads.push(i.entry.upload.clone())
-        } else { i.entry.sha256 = sha256_hex(i.data)? }
-        out.push(i)
+priv fn read_item(v: std.json.Value) -> Incoming fails { Refused } {
+    if !(v is .Object { .. }) { fail Refused { why: "Each file must be an object with path and text, content_base64, or upload_id." } }
+    let path = clean_path(text_at(v, "path") ?? "")?
+    let given = Vec.new<str>()
+    let text_v = value_at(v, "text") ?? std.json.Value.Null
+    let b64_v = value_at(v, "content_base64") ?? std.json.Value.Null
+    let upload_v = value_at(v, "upload_id") ?? std.json.Value.Null
+    if !(text_v is .Null) { given.push("text") }
+    if is_given(b64_v) { given.push("content_base64") }
+    if is_given(upload_v) { given.push("upload_id") }
+    if given.len() != 1 { fail Refused { why: "$path: send text, content_base64, or upload_id, and only one of them." } }
+    let entry = Entry { path: path.clone(), key: "", size: 0, sha256: "", kind: type_of(path), upload: "" }
+    let data: Vec<u8> = []
+    if given[0] == "text" {
+        let .Str { value } = text_v else { fail Refused { why: "$path: text must be a string. Use content_base64 or upload_id for binary files." } }
+        data = std.bytes.of_str(value)
+    } else if given[0] == "content_base64" {
+        let .Str { value } = b64_v else { fail Refused { why: "$path: content_base64 must be a string." } }
+        let .Some(raw) = (try std.enc.base64_decode_vec(value, .Standard)).ok() else { fail Refused { why: "$path: content_base64 is not valid base64." } }
+        data = raw
+    } else {
+        let id: Option<str> = if upload_v is .Str { value } { as_id(value) } else { .None }
+        if id is .None { fail Refused { why: "$path: upload_id is not an upload." } }
+        entry.upload = id ?? ""
     }
-    if uploads.len() == 0 { return out }
-    let known: Map<str, cf.Row> = Map.new()
-    for r in Db.query("SELECT id, key, size, sha256 FROM uploads WHERE id IN (SELECT value FROM json_each(?)) AND person = ? AND key IS NOT NULL AND consumed_at = 0 AND expires_at > ?", [text(json_texts(uploads)), int(c.person.id), int(c.now)])? { known.insert(r.text("id"), r.clone()) }
-    for i in 0..out.len() {
-        if out[i].entry.upload.len() == 0 { continue }
-        let .Some(r) = (try known.get(out[i].entry.upload)).ok() else { fail Refused { why: "${out[i].entry.path}: that upload is missing, expired, or has not been uploaded yet." } }
-        out[i].entry.key = r.text("key")
-        out[i].entry.size = r.int("size")
-        out[i].entry.sha256 = r.text("sha256")
-    }
-    out
+    if data.len().to_i64() > MAX_FILE { fail Refused { why: "$path is over the per-file size cap." } }
+    entry.size = data.len().to_i64()
+    if entry.upload.len() == 0 { entry.sha256 = sha256_hex(data) }
+    Incoming { entry, data }
 }
 
-pub fn files_of(version: i64) -> Vec<Entry> needs { Db } fails { cf.BindingError } {
+pub fn files_of_query(version: i64) -> web.worker.Response {
+    cf.d1_query(1u32, "DB", "SELECT path, key, size, sha256, type FROM version_files WHERE version = ? ORDER BY path", [int(version)])
+}
+
+pub fn files_of_rows(rows: Vec<cf.Row>) -> Vec<Entry> {
     let out: Vec<Entry> = []
-    for r in Db.query("SELECT path, key, size, sha256, type FROM version_files WHERE version = ? ORDER BY path", [int(version)])? {
+    for r in rows {
         out.push(Entry { path: r.text("path"), key: r.text("key"), size: r.int("size"), sha256: r.text("sha256"), kind: r.text("type"), upload: "" })
     }
     out
 }
 
-pub struct Body { pub data: Vec<u8>, pub kind: str }
-
-/// Writes bytes to R2, after a row that says they are coming. If this stops halfway, the timer finds them by it.
-pub fn keep_bytes(c: Ctx, folder: str, bodies: Vec<Body>) -> Vec<str> needs { Db, Files, cf.Crypto } fails { cf.BindingError } {
-    let keys: Vec<str> = []
-    for _ in bodies { keys.push("$folder/${new_id()?}") }
-    if keys.len() == 0 { return keys }
-    let _ = Db.run("INSERT INTO objects (key, made_at, check_at) SELECT value, ?1, ?1 + $NEW_BYTES_WAIT FROM json_each(?2)", [int(c.now), text(json_texts(keys))])?
-    let items: Vec<cf.R2Item> = []
-    for i in 0..bodies.len() { items.push(cf.R2Item { key: keys[i].clone(), content_type: bodies[i].kind.clone(), body: bodies[i].data.clone() }) }
-    Files.put_all(items)?
-    keys
+pub fn stored_query(who: Person) -> web.worker.Response {
+    cf.d1_query(1u32, "DB", "SELECT $STORED AS n", [int(who.id), int(0), int(0)])
 }
 
-/// What person ?1 has stored: the live version of every project and the ones they keep, with bytes that versions share
-/// counted once. Version ?2 is counted as if it was live already, in place of version ?3. As SQL.
-const STORED: str = "(SELECT COALESCE(SUM(size), 0) FROM (SELECT DISTINCT f.key, f.size FROM versions v JOIN version_files f ON f.version = v.id WHERE v.person = ?1 AND (v.id = ?2 OR (v.kept = 1 AND v.number > 0) OR (v.id != ?3 AND EXISTS (SELECT 1 FROM projects q WHERE q.current = v.id)))))"
-
-/// Everything version ?2 needs is there: all ?4 files with bytes that aren't being deleted, and its uploads still open at
-/// ?5 and still holding what was looked at.
-const WHOLE: str = "(SELECT COUNT(*) FROM version_files f JOIN objects b ON b.key = f.key AND b.gone = 0 WHERE f.version = ?2) = ?4 AND NOT EXISTS (SELECT 1 FROM version_files f LEFT JOIN uploads u ON u.id = f.upload AND u.person = ?1 AND u.key = f.key AND u.consumed_at = 0 AND u.expires_at > ?5 WHERE f.version = ?2 AND f.upload IS NOT NULL AND u.id IS NULL)"
-
-pub fn stored(who: Person) -> i64 needs { Db } fails { cf.BindingError } { Db.query("SELECT $STORED AS n", [int(who.id), int(0), int(0)])?[0].int("n") }
-
-/// Whether `version` can be kept or go live without going over what a person may store, instead of `other`.
-priv fn need_room(who: Person, version: i64, other: i64) needs { Db } fails { Refused, cf.BindingError } {
-    if Db.query("SELECT $STORED AS n", [int(who.id), int(version), int(other)])?[0].int("n") > MAX_PERSON { fail Refused { why: "This would put you over the per-user size cap." } }
+pub fn switch_to_query(c: Ctx, p: Project, version: i64, count: u64, title: Option<str>, slug: Option<str>) -> web.worker.Response {
+    cf.d1_query(1u32, "DB", "UPDATE OR IGNORE projects SET current = ?2, updated_at = ?5, preview_due_at = ?5 + $PREVIEW_WAIT, title = COALESCE(?8, title), slug = COALESCE(?7, slug) WHERE id = ?6 AND person = ?1 AND current = ?3 AND $WHOLE AND $STORED <= $MAX_PERSON AND (?7 IS NULL OR (NOT EXISTS (SELECT 1 FROM projects x WHERE x.person = ?1 AND x.slug = ?7 AND x.id != ?6) AND NOT EXISTS (SELECT 1 FROM aliases a WHERE a.person = ?1 AND a.slug = ?7 AND a.project != ?6))) RETURNING id",
+        [int(c.person.id), int(version), int(p.current), int(count.to_i64()), int(c.now), text(p.id), maybe(slug), maybe(title)])
 }
 
-/// Writes a version that isn't live yet, and says its id. `base` is the version it comes after.
-priv fn write_version(c: Ctx, project: str, by: Origin, before: Vec<Entry>, files: Vec<Entry>) -> i64 needs { Db } fails { cf.BindingError } {
+// --- Reusable sub-machine: keep_bytes ---
+
+pub enum KeepBytesStep {
+    Call { action: web.worker.Response },
+    Done { keys: Vec<str> },
+    Err { err: cf.BindingError },
+}
+
+pub enum KeepBytesState {
+    Rand { ctx: Ctx, folder: str, bodies: Vec<Body>, keys: Vec<str> },
+    InsertObjects { ctx: Ctx, bodies: Vec<Body>, keys: Vec<str> },
+    PutAll { keys: Vec<str> },
+}
+
+pub fn keep_bytes_start(ctx: Ctx, folder: str, bodies: Vec<Body>) -> (KeepBytesState, KeepBytesStep) {
+    if bodies.len() == 0 {
+        return (KeepBytesState.PutAll { keys: [] }, KeepBytesStep.Done { keys: [] })
+    }
+    let need = bodies.len() * 16
+    if need <= 1024 {
+        return (KeepBytesState.Rand { ctx: ctx.clone(), folder: folder.clone(), bodies: bodies.clone(), keys: [] }, KeepBytesStep.Call { action: cf.crypto_random(1u32, need) })
+    }
+    (KeepBytesState.Rand { ctx: ctx.clone(), folder: folder.clone(), bodies: bodies.clone(), keys: [] }, KeepBytesStep.Call { action: cf.crypto_random(1u32, 16) })
+}
+
+pub fn keep_bytes_step(move state: KeepBytesState, status: u32, body: [u8]) -> (KeepBytesState, KeepBytesStep) {
+    match move state {
+        KeepBytesState.Rand { ctx, folder, bodies, keys } => {
+            match cf.parse_bytes("crypto", status, body) {
+                .Err(err) => (KeepBytesState.PutAll { keys: [] }, KeepBytesStep.Err { err }),
+                .Ok(b) => {
+                    let count = b.len() / 16
+                    for i in 0..count {
+                        let chunk = b[i * 16..(i + 1) * 16].to_vec()
+                        keys.push("$folder/${uuid_from_bytes(chunk)}")
+                    }
+                    if keys.len() < bodies.len() {
+                        let rem = (bodies.len() - keys.len()) * 16
+                        let ask: u64 = if rem > 1024 { 1024 } else { rem }
+                        return (KeepBytesState.Rand { ctx, folder, bodies, keys }, KeepBytesStep.Call { action: cf.crypto_random(1u32, ask) })
+                    }
+                    let q = cf.d1_run(1u32, "DB", "INSERT INTO objects (key, made_at, check_at) SELECT value, ?1, ?1 + $NEW_BYTES_WAIT FROM json_each(?2)", [int(ctx.now), text(json_texts(keys.clone()))])
+                    (KeepBytesState.InsertObjects { ctx, bodies, keys }, KeepBytesStep.Call { action: q })
+                },
+            }
+        },
+        KeepBytesState.InsertObjects { ctx, bodies, keys } => {
+            let _ = ctx
+            match cf.parse_run("DB", status, body) {
+                .Err(err) => (KeepBytesState.PutAll { keys: [] }, KeepBytesStep.Err { err }),
+                .Ok(_) => {
+                    let items: Vec<cf.R2Item> = []
+                    for i in 0..bodies.len() {
+                        items.push(cf.R2Item { key: keys[i].clone(), content_type: bodies[i].kind.clone(), body: bodies[i].data.clone() })
+                    }
+                    (KeepBytesState.PutAll { keys }, KeepBytesStep.Call { action: cf.r2_put_all(1u32, "FILES", items) })
+                },
+            }
+        },
+        KeepBytesState.PutAll { keys } => {
+            match cf.parse_ok("FILES", status, body) {
+                .Err(err) => (KeepBytesState.PutAll { keys: [] }, KeepBytesStep.Err { err }),
+                .Ok(_) => (KeepBytesState.PutAll { keys: keys.clone() }, KeepBytesStep.Done { keys }),
+            }
+        },
+    }
+}
+
+// --- Reusable sub-machine: write_version ---
+
+pub enum WriteVersionStep {
+    Call { action: web.worker.Response },
+    Done { version_id: i64 },
+    Err { err: cf.BindingError },
+}
+
+pub enum WriteVersionState {
+    InsertVersion { files_json: str },
+    InsertFiles { version_id: i64 },
+}
+
+pub fn write_version_start(c: Ctx, project: str, by: Origin, before: Vec<Entry>, files: Vec<Entry>) -> (WriteVersionState, web.worker.Response) {
     let ch = changes_between(before, files)
     let o = Obj.new()
     o.raw("added", json_texts(ch.added))
@@ -189,98 +239,416 @@ priv fn write_version(c: Ctx, project: str, by: Origin, before: Vec<Entry>, file
         bytes += f.size
         list.push("[${quoted(f.path)},${quoted(f.key)},${f.size},${quoted(f.sha256)},${quoted(f.kind)},${if f.upload.len() > 0 { quoted(f.upload) } else { "null" }}]")
     }
-    let made = Db.query("INSERT INTO versions (project, person, made_at, client, restored_from, restored_at, files, bytes, changes) VALUES (?1, ?2, ?3, ?4, NULLIF(?5, 0), ?6, ?7, ?8, ?9) RETURNING id", [text(project), int(c.person.id), int(c.now), text(by.client), int(by.restored_from), int(by.restored_at), int(files.len().to_i64()), int(bytes), text(o.done())])?
-    let id = made[0].int("id")
-    // Bytes that are being deleted are left out, which the count notices when it should go live.
-    let _ = Db.run("INSERT INTO version_files (version, path, key, size, sha256, type, upload) SELECT ?1, j.value ->> 0, j.value ->> 1, j.value ->> 2, j.value ->> 3, j.value ->> 4, j.value ->> 5 FROM json_each(?2) j WHERE EXISTS (SELECT 1 FROM objects WHERE key = j.value ->> 1 AND gone = 0)", [int(id), text(json_list(list))])?
-    id
+    let q = cf.d1_query(1u32, "DB", "INSERT INTO versions (project, person, made_at, client, restored_from, restored_at, files, bytes, changes) VALUES (?1, ?2, ?3, ?4, NULLIF(?5, 0), ?6, ?7, ?8, ?9) RETURNING id",
+        [text(project), int(c.person.id), int(c.now), text(by.client), int(by.restored_from), int(by.restored_at), int(files.len().to_i64()), int(bytes), text(o.done())])
+    (WriteVersionState.InsertVersion { files_json: json_list(list) }, q)
 }
 
-/// Makes a version live in place of `p.current`, together with a new title or address. This one statement is the publish:
-/// the triggers in the migration do the rest within it.
-priv fn switch_to(c: Ctx, p: Project, version: i64, count: u64, title: Option<str>, slug: Option<str>) -> bool needs { Db } fails { cf.BindingError } {
-    let done = Db.query("UPDATE OR IGNORE projects SET current = ?2, updated_at = ?5, preview_due_at = ?5 + $PREVIEW_WAIT, title = COALESCE(?8, title), slug = COALESCE(?7, slug) WHERE id = ?6 AND person = ?1 AND current = ?3 AND $WHOLE AND $STORED <= $MAX_PERSON AND (?7 IS NULL OR (NOT EXISTS (SELECT 1 FROM projects x WHERE x.person = ?1 AND x.slug = ?7 AND x.id != ?6) AND NOT EXISTS (SELECT 1 FROM aliases a WHERE a.person = ?1 AND a.slug = ?7 AND a.project != ?6))) RETURNING id",
-        [int(c.person.id), int(version), int(p.current), int(count.to_i64()), int(c.now), text(p.id), maybe(slug), maybe(title)])?
-    done.len() == 1
-}
-
-/// The first version of a project makes the project. Nothing happens when the address was just taken.
-priv fn make_project(c: Ctx, id: str, slug: str, version: i64, count: u64, title: str, visibility: str) -> bool needs { Db } fails { cf.BindingError } {
-    let done = Db.query("INSERT OR IGNORE INTO projects (id, person, slug, title, visibility, current, made_at, updated_at, preview_due_at) SELECT ?6, ?1, ?7, ?8, ?9, ?2, ?5, ?5, ?5 + $PREVIEW_WAIT WHERE EXISTS (SELECT 1 FROM people WHERE id = ?1 AND off = 0) AND $WHOLE AND $STORED <= $MAX_PERSON AND NOT EXISTS (SELECT 1 FROM aliases a WHERE a.person = ?1 AND a.slug = ?7) RETURNING id",
-        [int(c.person.id), int(version), int(0), int(count.to_i64()), int(c.now), text(id), text(slug), text(title), text(visibility)])?
-    done.len() == 1
-}
-
-/// After a switch that didn't happen: says why, if it is something that trying again won't change. The version goes.
-priv fn why_not(c: Ctx, version: i64, base: i64, files: Vec<Entry>) needs { Db } fails { Refused, cf.BindingError } {
-    let used: Vec<cf.Row> = Db.query("SELECT f.path FROM version_files f LEFT JOIN uploads u ON u.id = f.upload AND u.person = ?1 AND u.key = f.key AND u.consumed_at = 0 AND u.expires_at > ?3 WHERE f.version = ?2 AND f.upload IS NOT NULL AND u.id IS NULL ORDER BY f.path LIMIT 1", [int(c.person.id), int(version), int(c.now)])?
-    let full = Db.query("SELECT $STORED AS n, (SELECT COUNT(*) FROM version_files WHERE version = ?2) AS have", [int(c.person.id), int(version), int(base)])?[0].clone()
-    let _ = Db.run("INSERT OR IGNORE INTO tidy_explained (key, at) SELECT DISTINCT key, -1 FROM version_files WHERE version = ?", [int(version)])?
-    let _ = Db.run("DELETE FROM versions WHERE id = ? AND number = 0", [int(version)])?
-    tidy_finish_pending()?
-    if used.len() > 0 { fail Refused { why: "${used[0].text("path")}: that upload is missing, expired, or has not been uploaded yet." } }
-    if full.int("n") > MAX_PERSON { fail Refused { why: "This would put you over the per-user size cap." } }
-    if full.int("have") != files.len().to_i64() { fail Refused { why: "Some of these files were just deleted. Publish them again." } }
-}
-
-const BUSY: str = "This project is being published by too many at once. Nothing changed. Try again in a moment."
-
-pub fn publish(c: Ctx, ask: Publish) -> Published needs { Db, Files, cf.Crypto } fails { Refused, cf.BindingError } {
-    if ask.mode != "replace" && ask.mode != "patch" { fail Refused { why: "mode must be 'replace' or 'patch'." } }
-    if ask.visibility.len() > 0 { let _ = check_visibility(ask.visibility)? }
-    if ask.files.len() == 0 { fail Refused { why: "files must be a non-empty list." } }
-    if ask.files.len() > MAX_FILES { fail Refused { why: "A project can have at most $MAX_FILES files." } }
-    let title: Option<str> = if ask.title is .Some(t) { .Some(check_title(t)?) } else { .None }
-    let to: Option<str> = if ask.slug_to is .Some(s) { .Some(check_slug(s)?) } else { .None }
-    let found = find_project(c.person, ask.project)?
-    if found is .None { if to is .Some(s) { if s != to_label(ask.project) { fail Refused { why: "A new project takes its address from project. Use set_project to change it later." } } } }
-    let sent = read_items(c, ask.files)?
-    let new_project = new_id()?
-    let written = false
-    // Whatever address it had when this began, the project that was meant is the one with this id.
-    let ref: str = if found is .Some(p) { p.id.clone() } else { ask.project.clone() }
-    for _ in 0..TRIES {
-        let before: Vec<Entry> = if found is .Some(p) { files_of(p.current)? } else { [] }
-        // It was published or deleted between the two questions.
-        if before.len() == 0 && found is .Some(_) { found = find_project(c.person, ref)?; continue }
-        let entries: Vec<Entry> = []
-        for i in sent { entries.push(i.entry.clone()) }
-        check_whole(merged(before, entries, ask.mode == "patch"))?
-        if found is .None && ask.visibility.len() == 0 { fail Refused { why: "A new project needs visibility: public or private." } }
-        if found is .Some(p) { if to is .Some(s) { check_free(c.person, p, s)? } }
-        if !written {
-            // Seen now, before anything is written. The switch makes sure of it.
-            let coming: i64 = 0
-            for e in entries { coming += e.size }
-            if coming > MAX_PERSON { fail Refused { why: "This would put you over the per-user size cap." } }
-            let have: Map<str, str> = Map.new()
-            for e in before { have.insert(e.sha256.clone(), e.key.clone()) }
-            let bodies: Vec<Body> = []
-            let places: Vec<u64> = []
-            for n in 0..sent.len() {
-                if sent[n].entry.upload.len() > 0 { continue }
-                if have.contains(sent[n].entry.sha256) { sent[n].entry.key = have.get(sent[n].entry.sha256) ?? ""; continue }
-                bodies.push(Body { data: std.mem.take(mut sent[n].data), kind: sent[n].entry.kind.clone() })
-                places.push(n)
+pub fn write_version_step(move state: WriteVersionState, status: u32, body: [u8]) -> (WriteVersionState, WriteVersionStep) {
+    match move state {
+        WriteVersionState.InsertVersion { files_json } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (WriteVersionState.InsertFiles { version_id: 0 }, WriteVersionStep.Err { err }),
+                .Ok(made) => {
+                    let id = made[0].int("id")
+                    let q = cf.d1_run(1u32, "DB", "INSERT INTO version_files (version, path, key, size, sha256, type, upload) SELECT ?1, j.value ->> 0, j.value ->> 1, j.value ->> 2, j.value ->> 3, j.value ->> 4, j.value ->> 5 FROM json_each(?2) j WHERE EXISTS (SELECT 1 FROM objects WHERE key = j.value ->> 1 AND gone = 0)", [int(id), text(files_json)])
+                    (WriteVersionState.InsertFiles { version_id: id }, WriteVersionStep.Call { action: q })
+                },
             }
-            let keys = keep_bytes(c, "pages/${if found is .Some(p) { p.id } else { new_project }}", bodies)?
-            for n in 0..keys.len() { sent[places[n]].entry.key = keys[n].clone() }
-            written = true
-            entries = []
-            for i in sent { entries.push(i.entry.clone()) }
-        }
-        let files = merged(before, entries, ask.mode == "patch")
-        let by = Origin { client: ask.client.clone(), restored_from: 0, restored_at: 0 }
-        if found is .Some(p) {
-            let v = write_version(c, p.id, by, before, files)?
-            if switch_to(c, p, v, files.len(), title, to)? { return Published { id: p.id.clone(), version: v, made: false } }
-            why_not(c, v, p.current, files)?
-        } else {
-            let v = write_version(c, new_project, by, before, files)?
-            if make_project(c, new_project, to_label(ask.project), v, files.len(), title ?? "", ask.visibility)? { return Published { id: new_project, version: v, made: true } }
-            why_not(c, v, 0, files)?
-        }
-        found = find_project(c.person, ref)?
+        },
+        WriteVersionState.InsertFiles { version_id } => {
+            match cf.parse_run("DB", status, body) {
+                .Err(err) => (WriteVersionState.InsertFiles { version_id }, WriteVersionStep.Err { err }),
+                .Ok(_) => (WriteVersionState.InsertFiles { version_id }, WriteVersionStep.Done { version_id }),
+            }
+        },
     }
-    fail Refused { why: BUSY }
+}
+
+// --- Reusable sub-machine: why_not ---
+
+pub enum WhyNotStep {
+    Call { action: web.worker.Response },
+    Retry,
+    Refused { why: str },
+    Err { err: cf.BindingError },
+}
+
+pub enum WhyNotState {
+    CheckUsed { ctx: Ctx, version: i64, base: i64, file_count: i64 },
+    CheckFull { ctx: Ctx, version: i64, file_count: i64, used_path: str },
+    DeleteDraft { version: i64, used_path: str, full_n: i64, full_have: i64, file_count: i64 },
+    Pending { sub: TidyPendingState, used_path: str, full_n: i64, full_have: i64, file_count: i64 },
+}
+
+pub fn why_not_start(ctx: Ctx, version: i64, base: i64, file_count: i64) -> (WhyNotState, web.worker.Response) {
+    let q = cf.d1_query(1u32, "DB", "SELECT f.path FROM version_files f LEFT JOIN uploads u ON u.id = f.upload AND u.person = ?1 AND u.key = f.key AND u.consumed_at = 0 AND u.expires_at > ?3 WHERE f.version = ?2 AND f.upload IS NOT NULL AND u.id IS NULL ORDER BY f.path LIMIT 1", [int(ctx.person.id), int(version), int(ctx.now)])
+    (WhyNotState.CheckUsed { ctx: ctx.clone(), version, base, file_count }, q)
+}
+
+pub fn why_not_step(move state: WhyNotState, status: u32, body: [u8]) -> (WhyNotState, WhyNotStep) {
+    match move state {
+        WhyNotState.CheckUsed { ctx, version, base, file_count } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (WhyNotState.DeleteDraft { version, used_path: "", full_n: 0, full_have: 0, file_count }, WhyNotStep.Err { err }),
+                .Ok(used) => {
+                    let used_path = if used.len() > 0 { used[0].text("path") } else { "" }
+                    let q = cf.d1_query(1u32, "DB", "SELECT $STORED AS n, (SELECT COUNT(*) FROM version_files WHERE version = ?2) AS have", [int(ctx.person.id), int(version), int(base)])
+                    (WhyNotState.CheckFull { ctx, version, file_count, used_path }, WhyNotStep.Call { action: q })
+                },
+            }
+        },
+        WhyNotState.CheckFull { ctx, version, file_count, used_path } => {
+            let _ = ctx
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (WhyNotState.DeleteDraft { version, used_path, full_n: 0, full_have: 0, file_count }, WhyNotStep.Err { err }),
+                .Ok(rows) => {
+                    let full_n = rows[0].int("n")
+                    let full_have = rows[0].int("have")
+                    let act = cf.d1_batch(1u32, "DB", [
+                        cf.Statement { sql: "INSERT OR IGNORE INTO tidy_explained (key, at) SELECT DISTINCT key, -1 FROM version_files WHERE version = ?", params: [int(version)] },
+                        cf.Statement { sql: "DELETE FROM versions WHERE id = ? AND number = 0", params: [int(version)] },
+                    ])
+                    (WhyNotState.DeleteDraft { version, used_path, full_n, full_have, file_count }, WhyNotStep.Call { action: act })
+                },
+            }
+        },
+        WhyNotState.DeleteDraft { version, used_path, full_n, full_have, file_count } => {
+            let _ = version
+            match cf.parse_ok("DB", status, body) {
+                .Err(err) => (WhyNotState.DeleteDraft { version: 0, used_path, full_n, full_have, file_count }, WhyNotStep.Err { err }),
+                .Ok(_) => {
+                    let (sub, act) = tidy_pending_start()
+                    (WhyNotState.Pending { sub, used_path, full_n, full_have, file_count }, WhyNotStep.Call { action: act })
+                },
+            }
+        },
+        WhyNotState.Pending { sub, used_path, full_n, full_have, file_count } => {
+            let (ns, res) = tidy_pending_step(move sub, status, body)
+            match res {
+                TidyPendingStep.Call { action } => (WhyNotState.Pending { sub: ns, used_path, full_n, full_have, file_count }, WhyNotStep.Call { action }),
+                TidyPendingStep.Err { err } => (WhyNotState.Pending { sub: ns, used_path, full_n, full_have, file_count }, WhyNotStep.Err { err }),
+                TidyPendingStep.Done => {
+                    if used_path.len() > 0 { return (WhyNotState.Pending { sub: ns, used_path: used_path.clone(), full_n, full_have, file_count }, WhyNotStep.Refused { why: "$used_path: that upload is missing, expired, or has not been uploaded yet." }) }
+                    if full_n > MAX_PERSON { return (WhyNotState.Pending { sub: ns, used_path, full_n, full_have, file_count }, WhyNotStep.Refused { why: "This would put you over the per-user size cap." }) }
+                    if full_have != file_count { return (WhyNotState.Pending { sub: ns, used_path, full_n, full_have, file_count }, WhyNotStep.Refused { why: "Some of these files were just deleted. Publish them again." }) }
+                    (WhyNotState.Pending { sub: ns, used_path, full_n, full_have, file_count }, WhyNotStep.Retry)
+                },
+            }
+        },
+    }
+}
+
+// --- Reusable sub-machine: publish ---
+
+pub enum PublishStep {
+    Call { action: web.worker.Response },
+    Done { res: Published },
+    Refused { why: str },
+    Err { err: cf.BindingError },
+}
+
+pub struct PubData {
+    pub ctx: Ctx
+    pub ask: Publish
+    pub title: Option<str>
+    pub to: Option<str>
+    pub found: Option<Project>
+    pub ref_id: str
+    pub sent: Vec<Incoming>
+    pub new_project: str
+    pub written: bool
+    pub attempt: u64
+    pub before: Vec<Entry>
+    pub files: Vec<Entry>
+    pub places: Vec<u64>
+    pub version_id: i64
+}
+
+pub enum PublishState {
+    Done,
+    FindInit { d: PubData, by_id: bool },
+    LookupUploads { d: PubData },
+    RandProject { d: PubData },
+    LoadBefore { d: PubData },
+    CheckFree { d: PubData },
+    Keep { d: PubData, sub: KeepBytesState },
+    WriteVer { d: PubData, sub: WriteVersionState },
+    Switch { d: PubData },
+    MakeProj { d: PubData },
+    WhyNot { d: PubData, sub: WhyNotState },
+    Refind { d: PubData, by_id: bool },
+}
+
+pub fn publish_start(ctx: Ctx, ask: Publish) -> (PublishState, PublishStep) {
+    if ask.mode != "replace" && ask.mode != "patch" { return (PublishState.Done, PublishStep.Refused { why: "mode must be 'replace' or 'patch'." }) }
+    if ask.visibility.len() > 0 {
+        if (try check_visibility(ask.visibility)) is .Err(Refused { why }) { return (PublishState.Done, PublishStep.Refused { why }) }
+    }
+    if ask.files.len() == 0 { return (PublishState.Done, PublishStep.Refused { why: "files must be a non-empty list." }) }
+    if ask.files.len() > MAX_FILES { return (PublishState.Done, PublishStep.Refused { why: "A project can have at most $MAX_FILES files." }) }
+    let title: Option<str> = if ask.title is .Some(t) {
+        match try check_title(t) { .Ok(v) => .Some(v), .Err(Refused { why }) => return (PublishState.Done, PublishStep.Refused { why }) }
+    } else { .None }
+    let to: Option<str> = if ask.slug_to is .Some(s) {
+        match try check_slug(s) { .Ok(v) => .Some(v), .Err(Refused { why }) => return (PublishState.Done, PublishStep.Refused { why }) }
+    } else { .None }
+    let (by_id, q) = match try find_project_query(ctx.person, ask.project) {
+        .Ok(pair) => pair,
+        .Err(Refused { why }) => return (PublishState.Done, PublishStep.Refused { why }),
+    }
+    let d = PubData { ctx: ctx.clone(), ask: ask.clone(), title, to, found: .None, ref_id: "", sent: [], new_project: "", written: false, attempt: 0, before: [], files: [], places: [], version_id: 0 }
+    (PublishState.FindInit { d, by_id }, PublishStep.Call { action: q })
+}
+
+priv fn pub_start_attempt(d_in: PubData) -> (PublishState, PublishStep) {
+    let d = d_in.clone()
+    if d.attempt >= TRIES { return (PublishState.Done, PublishStep.Refused { why: BUSY }) }
+    if d.found is .Some(p) {
+        let q = files_of_query(p.current)
+        return (PublishState.LoadBefore { d }, PublishStep.Call { action: q })
+    }
+    d.before = []
+    pub_after_before(d)
+}
+
+priv fn pub_after_before(d_in: PubData) -> (PublishState, PublishStep) {
+    let d = d_in.clone()
+    let entries: Vec<Entry> = []
+    for i in d.sent { entries.push(i.entry.clone()) }
+    if (try check_whole(merged(d.before, entries.clone(), d.ask.mode == "patch"))) is .Err(Refused { why }) {
+        return (PublishState.Done, PublishStep.Refused { why })
+    }
+    if d.found is .None && d.ask.visibility.len() == 0 {
+        return (PublishState.Done, PublishStep.Refused { why: "A new project needs visibility: public or private." })
+    }
+    if d.found is .Some(p) {
+        if d.to is .Some(s) {
+            let q = check_free_query(d.ctx.person, p, s)
+            return (PublishState.CheckFree { d }, PublishStep.Call { action: q })
+        }
+    }
+    pub_maybe_write_bytes(d)
+}
+
+priv fn pub_maybe_write_bytes(d_in: PubData) -> (PublishState, PublishStep) {
+    let d = d_in.clone()
+    if !d.written {
+        let coming: i64 = 0
+        for i in d.sent { coming += i.entry.size }
+        if coming > MAX_PERSON { return (PublishState.Done, PublishStep.Refused { why: "This would put you over the per-user size cap." }) }
+        let have: Map<str, str> = Map.new()
+        for e in d.before { have.insert(e.sha256.clone(), e.key.clone()) }
+        let bodies: Vec<Body> = []
+        let places: Vec<u64> = []
+        for n in 0..d.sent.len() {
+            if d.sent[n].entry.upload.len() > 0 { continue }
+            if have.contains(d.sent[n].entry.sha256) { d.sent[n].entry.key = have.get(d.sent[n].entry.sha256) ?? ""; continue }
+            bodies.push(Body { data: std.mem.take(mut d.sent[n].data), kind: d.sent[n].entry.kind.clone() })
+            places.push(n)
+        }
+        let folder = "pages/${if d.found is .Some(p) { p.id } else { d.new_project }}"
+        d.places = places
+        let (sub, st) = keep_bytes_start(d.ctx.clone(), folder, bodies)
+        match st {
+            KeepBytesStep.Call { action } => return (PublishState.Keep { d, sub }, PublishStep.Call { action }),
+            KeepBytesStep.Err { err } => return (PublishState.Done, PublishStep.Err { err }),
+            KeepBytesStep.Done { keys } => {
+                for n in 0..keys.len() { d.sent[d.places[n]].entry.key = keys[n].clone() }
+                d.written = true
+            },
+        }
+    }
+    pub_write_version(d)
+}
+
+priv fn pub_write_version(d_in: PubData) -> (PublishState, PublishStep) {
+    let d = d_in.clone()
+    let entries: Vec<Entry> = []
+    for i in d.sent { entries.push(i.entry.clone()) }
+    d.files = merged(d.before, entries, d.ask.mode == "patch")
+    let by = Origin { client: d.ask.client.clone(), restored_from: 0, restored_at: 0 }
+    let pid = if d.found is .Some(p) { p.id.clone() } else { d.new_project.clone() }
+    let (sub, act) = write_version_start(d.ctx.clone(), pid, by, d.before.clone(), d.files.clone())
+    (PublishState.WriteVer { d, sub }, PublishStep.Call { action: act })
+}
+
+priv fn pub_refind(d_in: PubData) -> (PublishState, PublishStep) {
+    let d = d_in.clone()
+    d.attempt += 1
+    if d.attempt >= TRIES { return (PublishState.Done, PublishStep.Refused { why: BUSY }) }
+    let (by_id, q) = match try find_project_query(d.ctx.person, d.ref_id) {
+        .Ok(pair) => pair,
+        .Err(Refused { why }) => return (PublishState.Done, PublishStep.Refused { why }),
+    }
+    (PublishState.Refind { d, by_id }, PublishStep.Call { action: q })
+}
+
+pub fn publish_step(move state: PublishState, status: u32, body: [u8]) -> (PublishState, PublishStep) {
+    match move state {
+        PublishState.Done => (PublishState.Done, PublishStep.Refused { why: BUSY }),
+        PublishState.FindInit { d, by_id } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (PublishState.Done, PublishStep.Err { err }),
+                .Ok(rows) => {
+                    if by_id && rows.len() != 1 { return (PublishState.Done, PublishStep.Refused { why: "No project with that id." }) }
+                    d.found = if rows.len() == 1 { .Some(project_of(rows[0])) } else { .None }
+                    if d.found is .None {
+                        if d.to is .Some(s) {
+                            if s != to_label(d.ask.project) {
+                                return (PublishState.Done, PublishStep.Refused { why: "A new project takes its address from project. Use set_project to change it later." })
+                            }
+                        }
+                    }
+                    d.ref_id = if d.found is .Some(p) { p.id.clone() } else { d.ask.project.clone() }
+                    let out: Vec<Incoming> = []
+                    let paths: Map<str, str> = Map.new()
+                    let uploads: Vec<str> = []
+                    for v in d.ask.files {
+                        let item = match try read_item(v) {
+                            .Ok(x) => x,
+                            .Err(Refused { why }) => return (PublishState.Done, PublishStep.Refused { why }),
+                        }
+                        if paths.contains(item.entry.path) { return (PublishState.Done, PublishStep.Refused { why: "${item.entry.path} is listed more than once." }) }
+                        paths.insert(item.entry.path.clone(), "")
+                        if item.entry.upload.len() > 0 {
+                            if uploads.contains(item.entry.upload) { return (PublishState.Done, PublishStep.Refused { why: "${item.entry.path}: that upload is already used in this publish." }) }
+                            uploads.push(item.entry.upload.clone())
+                        }
+                        out.push(item)
+                    }
+                    d.sent = out
+                    if uploads.len() > 0 {
+                        let q = cf.d1_query(1u32, "DB", "SELECT id, key, size, sha256 FROM uploads WHERE id IN (SELECT value FROM json_each(?)) AND person = ? AND key IS NOT NULL AND consumed_at = 0 AND expires_at > ?", [text(json_texts(uploads)), int(d.ctx.person.id), int(d.ctx.now)])
+                        return (PublishState.LookupUploads { d }, PublishStep.Call { action: q })
+                    }
+                    (PublishState.RandProject { d }, PublishStep.Call { action: cf.crypto_random(1u32, 16) })
+                },
+            }
+        },
+        PublishState.LookupUploads { d } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (PublishState.Done, PublishStep.Err { err }),
+                .Ok(rows) => {
+                    let known: Map<str, cf.Row> = Map.new()
+                    for r in rows { known.insert(r.text("id"), r.clone()) }
+                    for i in 0..d.sent.len() {
+                        if d.sent[i].entry.upload.len() == 0 { continue }
+                        let .Some(r) = (try known.get(d.sent[i].entry.upload)).ok() else {
+                            return (PublishState.Done, PublishStep.Refused { why: "${d.sent[i].entry.path}: that upload is missing, expired, or has not been uploaded yet." })
+                        }
+                        d.sent[i].entry.key = r.text("key")
+                        d.sent[i].entry.size = r.int("size")
+                        d.sent[i].entry.sha256 = r.text("sha256")
+                    }
+                    (PublishState.RandProject { d }, PublishStep.Call { action: cf.crypto_random(1u32, 16) })
+                },
+            }
+        },
+        PublishState.RandProject { d } => {
+            match cf.parse_bytes("crypto", status, body) {
+                .Err(err) => (PublishState.Done, PublishStep.Err { err }),
+                .Ok(b) => {
+                    d.new_project = uuid_from_bytes(b)
+                    pub_start_attempt(d)
+                },
+            }
+        },
+        PublishState.LoadBefore { d } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (PublishState.Done, PublishStep.Err { err }),
+                .Ok(rows) => {
+                    let before = files_of_rows(rows)
+                    if before.len() == 0 && d.found is .Some(_) { return pub_refind(d) }
+                    d.before = before
+                    pub_after_before(d)
+                },
+            }
+        },
+        PublishState.CheckFree { d } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (PublishState.Done, PublishStep.Err { err }),
+                .Ok(rows) => {
+                    let s = d.to ?? ""
+                    if rows[0].int("taken") == 1 { return (PublishState.Done, PublishStep.Refused { why: "$s is already a project." }) }
+                    if rows[0].int("led") == 1 { return (PublishState.Done, PublishStep.Refused { why: "$s still opens another project." }) }
+                    pub_maybe_write_bytes(d)
+                },
+            }
+        },
+        PublishState.Keep { d, sub } => {
+            let (ns, st) = keep_bytes_step(move sub, status, body)
+            match st {
+                KeepBytesStep.Call { action } => (PublishState.Keep { d, sub: ns }, PublishStep.Call { action }),
+                KeepBytesStep.Err { err } => (PublishState.Done, PublishStep.Err { err }),
+                KeepBytesStep.Done { keys } => {
+                    for n in 0..keys.len() { d.sent[d.places[n]].entry.key = keys[n].clone() }
+                    d.written = true
+                    pub_write_version(d)
+                },
+            }
+        },
+        PublishState.WriteVer { d, sub } => {
+            let (ns, st) = write_version_step(move sub, status, body)
+            match st {
+                WriteVersionStep.Call { action } => (PublishState.WriteVer { d, sub: ns }, PublishStep.Call { action }),
+                WriteVersionStep.Err { err } => (PublishState.Done, PublishStep.Err { err }),
+                WriteVersionStep.Done { version_id } => {
+                    d.version_id = version_id
+                    if d.found is .Some(p) {
+                        let q = switch_to_query(d.ctx, p, version_id, d.files.len(), d.title, d.to)
+                        return (PublishState.Switch { d }, PublishStep.Call { action: q })
+                    }
+                    let q = cf.d1_query(1u32, "DB", "INSERT OR IGNORE INTO projects (id, person, slug, title, visibility, current, made_at, updated_at, preview_due_at) SELECT ?6, ?1, ?7, ?8, ?9, ?2, ?5, ?5, ?5 + $PREVIEW_WAIT WHERE EXISTS (SELECT 1 FROM people WHERE id = ?1 AND off = 0) AND $WHOLE AND $STORED <= $MAX_PERSON AND NOT EXISTS (SELECT 1 FROM aliases a WHERE a.person = ?1 AND a.slug = ?7) RETURNING id",
+                        [int(d.ctx.person.id), int(version_id), int(0), int(d.files.len().to_i64()), int(d.ctx.now), text(d.new_project.clone()), text(to_label(d.ask.project)), text(d.title ?? ""), text(d.ask.visibility.clone())])
+                    (PublishState.MakeProj { d }, PublishStep.Call { action: q })
+                },
+            }
+        },
+        PublishState.Switch { d } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (PublishState.Done, PublishStep.Err { err }),
+                .Ok(rows) => {
+                    if rows.len() == 1 {
+                        let pid = if d.found is .Some(p) { p.id.clone() } else { "" }
+                        return (PublishState.Done, PublishStep.Done { res: Published { id: pid, version: d.version_id, made: false } })
+                    }
+                    let base = if d.found is .Some(p) { p.current } else { 0 }
+                    let (sub, act) = why_not_start(d.ctx.clone(), d.version_id, base, d.files.len().to_i64())
+                    (PublishState.WhyNot { d, sub }, PublishStep.Call { action: act })
+                },
+            }
+        },
+        PublishState.MakeProj { d } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (PublishState.Done, PublishStep.Err { err }),
+                .Ok(rows) => {
+                    if rows.len() == 1 {
+                        return (PublishState.Done, PublishStep.Done { res: Published { id: d.new_project, version: d.version_id, made: true } })
+                    }
+                    let (sub, act) = why_not_start(d.ctx.clone(), d.version_id, 0, d.files.len().to_i64())
+                    (PublishState.WhyNot { d, sub }, PublishStep.Call { action: act })
+                },
+            }
+        },
+        PublishState.WhyNot { d, sub } => {
+            let (ns, st) = why_not_step(move sub, status, body)
+            match st {
+                WhyNotStep.Call { action } => (PublishState.WhyNot { d, sub: ns }, PublishStep.Call { action }),
+                WhyNotStep.Err { err } => (PublishState.Done, PublishStep.Err { err }),
+                WhyNotStep.Refused { why } => (PublishState.Done, PublishStep.Refused { why }),
+                WhyNotStep.Retry => pub_refind(d),
+            }
+        },
+        PublishState.Refind { d, by_id } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (PublishState.Done, PublishStep.Err { err }),
+                .Ok(rows) => {
+                    if by_id && rows.len() != 1 { return (PublishState.Done, PublishStep.Refused { why: "No project with that id." }) }
+                    d.found = if rows.len() == 1 { .Some(project_of(rows[0])) } else { .None }
+                    pub_start_attempt(d)
+                },
+            }
+        },
+    }
 }

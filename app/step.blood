@@ -1,0 +1,99 @@
+/// Shared step-machine primitives for zero-import blood-web Workers.
+namespace vpages
+
+pub enum Step {
+    Call { action: web.worker.Response },
+    Reply { res: cf.Response },
+    Err { err: cf.BindingError },
+}
+
+pub fn step_call(action: web.worker.Response) -> Step { Step.Call { action: action.clone() } }
+pub fn step_reply(res: cf.Response) -> Step { Step.Reply { res: res.clone() } }
+pub fn step_err(err: cf.BindingError) -> Step { Step.Err { err: err.clone() } }
+
+pub fn step_d1_query(sql: str, params: Vec<cf.Value>) -> Step {
+    Step.Call { action: cf.d1_query(1u32, "DB", sql, params) }
+}
+
+pub fn step_d1_run(sql: str, params: Vec<cf.Value>) -> Step {
+    Step.Call { action: cf.d1_run(1u32, "DB", sql, params) }
+}
+
+pub fn step_d1_batch(stmts: Vec<cf.Statement>) -> Step {
+    Step.Call { action: cf.d1_batch(1u32, "DB", stmts) }
+}
+
+pub fn step_r2_get(key: str) -> Step {
+    Step.Call { action: cf.r2_get(1u32, "FILES", key) }
+}
+
+pub fn step_r2_put(key: str, body: [u8], content_type: str) -> Step {
+    Step.Call { action: cf.r2_put(1u32, "FILES", key, body, content_type) }
+}
+
+pub fn step_r2_put_all(items: Vec<cf.R2Item>) -> Step {
+    Step.Call { action: cf.r2_put_all(1u32, "FILES", items) }
+}
+
+pub fn step_r2_delete(key: str) -> Step {
+    Step.Call { action: cf.r2_delete(1u32, "FILES", key) }
+}
+
+pub fn step_r2_delete_many(keys: Vec<str>) -> Step {
+    Step.Call { action: cf.r2_delete_many(1u32, "FILES", keys) }
+}
+
+pub fn step_r2_list(opts: cf.R2List) -> Step {
+    Step.Call { action: cf.r2_list(1u32, "FILES", opts) }
+}
+
+pub fn step_var(name: str) -> Step {
+    Step.Call { action: cf.var_get(1u32, name) }
+}
+
+pub fn step_random(n: u64) -> Step {
+    Step.Call { action: cf.crypto_random(1u32, n) }
+}
+
+pub fn step_seal(key: [u8], about: [u8], data: [u8]) -> Step {
+    Step.Call { action: cf.crypto_seal(1u32, key, about, data) }
+}
+
+pub fn step_open(key: [u8], about: [u8], sealed: [u8]) -> Step {
+    Step.Call { action: cf.crypto_open(1u32, key, about, sealed) }
+}
+
+pub fn step_verify(alg: str, jwk: str, sig: [u8], data: [u8]) -> Step {
+    Step.Call { action: cf.crypto_verify(1u32, alg, jwk, sig, data) }
+}
+
+pub fn step_fetch(req: cf.Request) -> Step {
+    Step.Call { action: cf.fetch_send(1u32, req) }
+}
+
+pub fn parse_var(status: u32, body: [u8]) -> str {
+    if status == 200 { std.text.from_utf8_lossy(body) } else { "" }
+}
+
+pub fn uuid_from_bytes(b: [u8]) -> str {
+    let out = b.to_vec()
+    out[6] = (out[6] & 15) | 64
+    out[8] = (out[8] & 63) | 128
+    let h = hex(out)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+pub fn binding_error_response(err: cf.BindingError) -> cf.Response {
+    if err.reason.contains("app is closed") {
+        let res = cf.Response.text(503, "{\"error\":{\"code\":\"unavailable\",\"message\":\"vPages is closed\"}}\n")
+        res.headers.set("content-type", "application/json")
+        res.headers.set("cache-control", "no-store")
+        res.headers.set("retry-after", "60")
+        res.log = "${err.binding}: ${err.reason}"
+        return res
+    }
+    let res = cf.Response.text(503, "Service Unavailable\n")
+    res.headers.set("retry-after", "5")
+    res.log = "${err.binding}: ${err.reason}"
+    res
+}

@@ -14,41 +14,10 @@ priv fn provider_of(email: str) -> str {
     }
 }
 
-priv fn may_try(c: Ctx, email: str) -> bool needs { Db, cf.Crypto, cf.Vars } fails { cf.BindingError } {
-    let ip = hidden("waitlist-ip", c.req.header("cf-connecting-ip") ?? "")?
-    Db.query("INSERT INTO waitlist_attempts (ip, email, at) SELECT ?1, ?2, ?3 WHERE (SELECT COUNT(*) FROM waitlist_attempts WHERE ip = ?1 AND at > ?3 - 3600) < $IP_TRIES AND (?2 = '' OR (SELECT COUNT(*) FROM waitlist_attempts WHERE email = ?2 AND at > ?3 - 86400) < $EMAIL_TRIES) RETURNING id", [text(ip), text(email), int(c.now)])?.len() == 1
+priv fn may_try_query(c: Ctx, email: str) -> web.worker.Response {
+    let ip = c.hidden("waitlist-ip", c.req.header("cf-connecting-ip") ?? "")
+    cf.d1_query(1u32, "DB", "INSERT INTO waitlist_attempts (ip, email, at) SELECT ?1, ?2, ?3 WHERE (SELECT COUNT(*) FROM waitlist_attempts WHERE ip = ?1 AND at > ?3 - 3600) < $IP_TRIES AND (?2 = '' OR (SELECT COUNT(*) FROM waitlist_attempts WHERE email = ?2 AND at > ?3 - 86400) < $EMAIL_TRIES) RETURNING id", [text(ip), text(email), int(c.now)])
 }
-
-/// Asks for a username. True when a letter is on its way, false when they are on the list already.
-pub fn join_waitlist(c: Ctx, username: str, raw_email: str) -> bool needs { Db, cf.Crypto, cf.Vars } fails { Refused, cf.BindingError } {
-    let email = lower(raw_email.trim())
-    if !is_email(email) { fail Refused { why: "Enter an email address." } }
-    if !may_try(c, email)? { fail Refused { why: "Too many attempts from here. Try again later." } }
-    let name = to_label(username)
-    if !is_label(name) || is_reserved(name) { fail Refused { why: "Usernames are one label: lowercase letters, digits, and hyphens, and not a reserved name like www, api, or mail." } }
-    let held = Db.query("SELECT EXISTS (SELECT 1 FROM people WHERE handle = ?1) AS used, EXISTS (SELECT 1 FROM waitlist WHERE username = ?1 AND confirmed_at > 0 AND email != ?2) AS held", [text(name), text(email)])?[0].clone()
-    if held.int("used") == 1 { fail Refused { why: "$name is already in use." } }
-    if held.int("held") == 1 { fail Refused { why: "$name is already held." } }
-    let key = new_secret()?
-    let made = Db.query("INSERT INTO waitlist (email, username, provider, hash, made_at, confirm_by) VALUES (?1, ?2, ?3, ?4, ?5, ?5 + $CONFIRM_SECONDS) ON CONFLICT (email) DO UPDATE SET username = excluded.username, provider = excluded.provider, hash = excluded.hash, confirm_by = excluded.confirm_by WHERE waitlist.confirmed_at = 0 RETURNING id", [text(email), text(name), text(provider_of(email)), text(hash(key)?), int(c.now)])?
-    if made.len() != 1 { return false }
-    post_letter(c, Letter { to: email, subject: "Confirm your vPages waitlist spot", body: "Someone asked for the vPages username $name with this email address.\n\nConfirm it: ${c.origin}/waitlist/confirm/$key/\n\nThe link expires in two days. Confirming holds this username for you. It does not create an account or a site.\n" })?
-    true
-}
-
-/// What the link in the letter does. The row that is confirmed, now or before.
-pub fn confirm_waitlist(c: Ctx, key: str) -> cf.Row needs { Db, cf.Crypto } fails { Refused, cf.BindingError } {
-    let h = hash(key)?
-    let done = Db.query("UPDATE OR IGNORE waitlist SET confirmed_at = ?2 WHERE hash = ?1 AND confirmed_at = 0 AND confirm_by >= ?2 RETURNING email, username, confirmed_at", [text(h), int(c.now)])?
-    if done.len() == 1 { return done[0].clone() }
-    let rows = Db.query("SELECT email, username, confirmed_at, confirm_by FROM waitlist WHERE hash = ?", [text(h)])?
-    if rows.len() != 1 { fail Refused { why: "This confirmation link doesn't work. Join the list again." } }
-    if rows[0].int("confirmed_at") > 0 { return rows[0].clone() }
-    if rows[0].int("confirm_by") < c.now { fail Refused { why: "That link has expired. Join the list again." } }
-    fail Refused { why: "${rows[0].text("username")} is already held. Join the list again with a different username." }
-}
-
-// --- The pages everyone sees -----------------------------------------------------------------------------------------
 
 priv fn waitlist_page(c: Ctx, status: u16, title: str, words: str) -> cf.Response {
     let res = solo_page(c, status, "Waitlist · vPages", { v =>
@@ -61,30 +30,9 @@ priv fn waitlist_page(c: Ctx, status: u16, title: str, words: str) -> cf.Respons
     res
 }
 
-pub fn waitlist_post(c: Ctx, f: Form) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails { cf.BindingError } {
-    let sent = waitlist_page(c, 200, "Check your email.", "Open the confirmation link and that username is held for you. The link expires in two days.")
-    if f.get("company").len() > 0 { let _ = may_try(c, "")?; return sent }
-    let joined = join_waitlist(c, f.get("username"), f.get("email")) catch {
-        Refused { why } => return landing(c, why, f.get("username"), f.get("email")),
-        cf.BindingError { binding, reason } => fail cf.BindingError { binding: binding.clone(), reason: reason.clone() },
-    }
-    if !joined { return waitlist_page(c, 200, "You're already on the list.", "") }
-    with_mail(mut sent)
-    sent
+priv fn is_admin_query(c: Ctx) -> web.worker.Response {
+    cf.d1_query(1u32, "DB", "SELECT 1 AS yes FROM people WHERE id = ? AND admin = 1 AND off = 0", [int(c.person.id)])
 }
-
-pub fn waitlist_get(c: Ctx, key: str) -> cf.Response needs { Db, cf.Crypto } fails { cf.BindingError } {
-    if c.req.method != "GET" { return missing_page(c) }
-    let row = confirm_waitlist(c, key) catch {
-        Refused { why } => return waitlist_page(c, 400, "That link didn't work.", why),
-        cf.BindingError { binding, reason } => fail cf.BindingError { binding: binding.clone(), reason: reason.clone() },
-    }
-    waitlist_page(c, 200, "You're on the list.", "${row.text("username")} is held for ${row.text("email")}. It does not create a site yet.")
-}
-
-// --- The admins' list ------------------------------------------------------------------------------------------------
-
-pub fn is_admin(c: Ctx) -> bool needs { Db } fails { cf.BindingError } { c.signed_in() && Db.query("SELECT 1 AS yes FROM people WHERE id = ? AND admin = 1 AND off = 0", [int(c.person.id)])?.len() == 1 }
 
 const LISTED: str = "SELECT w.id, w.email, w.username, w.provider, w.confirmed_at, w.confirm_by, w.invited_at, COUNT(p.id) AS accounts, MIN(p.id) AS account, COALESCE(MAX(p.off), 0) AS off, COALESCE(MAX(p.admin), 0) AS admin, COALESCE(MIN(p.handle), '') AS handle, EXISTS (SELECT 1 FROM people o WHERE o.handle = w.username AND lower(o.email) != w.email) AS taken FROM waitlist w LEFT JOIN people p ON p.email != '' AND lower(p.email) = w.email"
 
@@ -111,14 +59,10 @@ priv fn admin_url(q: str, status: str) -> str {
 
 priv fn short_query(raw: str) -> str { let q: str = one_line(raw); q[0..q.floor_char_boundary(if q.len() > 80 { 80 } else { q.len() })].clone() }
 
-pub fn admin_page(c: Ctx) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails { cf.BindingError } {
-    if !is_admin(c)? { return missing_page(c) }
-    let q = short_query(c.req.query("q") ?? "")
-    let status: str = c.req.query("status") ?? ""
-    if !PICKS.to_vec().contains(status) { status = "" }
+priv fn render_admin_page(c: Ctx, d: Desk, q: str, status: str, db_rows: Vec<cf.Row>, invite_url: str) -> cf.Response {
     let rows: Vec<WaitRow> = []
     let pending: Vec<str> = []
-    for r in Db.query("$LISTED WHERE ?1 = '' OR instr(w.username, ?1) > 0 OR instr(w.email, ?1) > 0 GROUP BY w.id ORDER BY w.confirmed_at DESC, w.made_at DESC", [text(lower(q))])? {
+    for r in db_rows {
         let stage = stage_of(r, c.now)
         if stage == "expired" { continue }
         if stage == "pending" { if status == "" || status == "waiting" { pending.push("${r.text("username")} · ${r.text("email")} · ${r.text("provider")}") }; continue }
@@ -133,10 +77,9 @@ pub fn admin_page(c: Ctx) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails 
     let picks: Vec<Pick> = []
     let labels: [str; 6] = ["All", "Confirmed", "Waiting on confirmation", "Invited", "Signed in", "Collision"]
     for i in 0..6 { picks.push(Pick { url: admin_url(q, PICKS[i]), label: labels[i].clone(), current: PICKS[i] == status }) }
-    let invite_url = cf.Vars.get("INVITE_URL") ?? ""
     let nobody = rows.len() + pending.len() == 0
     let none = if q.len() > 0 || status.len() > 0 { "No one matches." } else { "No one is waiting." }
-    settings_page(c, desk_of(c)?, "admin", "Admin") { v =>
+    settings_page(c, d, "admin", "Admin") { v =>
         v.section(class: "frame-settings-section") { v =>
             v.div(class: "frame-settings-section-head") { v =>
                 v.h2 { v => v.text("Waitlist") }
@@ -238,59 +181,298 @@ pub fn admin_page(c: Ctx) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails 
     }
 }
 
-priv fn listed(c: Ctx, id: i64) -> cf.Row needs { Db } fails { Refused, cf.BindingError } {
-    let _ = c
-    let rows = Db.query("$LISTED WHERE w.id = ? GROUP BY w.id", [int(id)])?
-    if rows.len() != 1 { fail Refused { why: "That waitlist row is gone." } }
-    rows[0].clone()
+// --- Route sub-machine: waitlist + admin ---
+
+pub enum WaitlistState {
+    Done,
+    Honeypot { ctx: Ctx },
+    JoinTry { ctx: Ctx, raw_user: str, raw_email: str, email: str },
+    JoinHeld { ctx: Ctx, raw_user: str, raw_email: str, email: str, name: str },
+    JoinRand { ctx: Ctx, email: str, name: str },
+    JoinInsert { ctx: Ctx, email: str, name: str, key: str },
+    JoinLetter { ctx: Ctx, sub: PostLetterState },
+    LandingErr { sub: PagesState },
+    ConfirmUpdate { ctx: Ctx, h: str },
+    ConfirmCheck { ctx: Ctx },
+    AdminCheck { ctx: Ctx },
+    AdminRows { ctx: Ctx, q: str, status: str },
+    AdminVarInvite { ctx: Ctx, q: str, status: str, db_rows: Vec<cf.Row> },
+    AdminDesk { ctx: Ctx, q: str, status: str, db_rows: Vec<cf.Row>, invite_url: str, sub: DeskState },
+    AdminPostCheck { ctx: Ctx, f: Form, id: i64, what: str },
+    AdminPostListed { ctx: Ctx, f: Form, id: i64, what: str },
+    AdminPostRun { ctx: Ctx, dest: str, note: Note, need_invite_url: bool, email: str, username: str },
+    AdminPostVarInvite { ctx: Ctx, dest: str, email: str, username: str },
+    AdminPostLock { ctx: Ctx, dest: str, account: i64, handle: str },
+    AdminPostDelSess { ctx: Ctx, dest: str, handle: str },
+    AdminPostSeal { ctx: Ctx, dest: str },
 }
 
-priv fn invite(c: Ctx, id: i64) -> Note needs { Db, cf.Vars } fails { Refused, cf.BindingError } {
-    let r = listed(c, id)?
-    let email = r.text("email")
-    match stage_of(r, c.now) {
-        "confirmed" | "invited" => {}
-        "locked" => {
-            let _ = Db.run("UPDATE people SET off = 0 WHERE id = ?", [int(r.int("account"))])?
-            let _ = Db.run("UPDATE waitlist SET invited_at = ? WHERE id = ?", [int(c.now), int(id)])?
-            return Note { words: "Invited $email again. Their account is open." }
-        }
-        "pending" | "expired" => fail Refused { why: "Confirm the email before inviting." },
-        "ambiguous" => fail Refused { why: "More than one account uses $email." },
-        _ => fail Refused { why: "$email is already signed in." },
+pub fn waitlist_post_start(ctx: Ctx, f: Form) -> (WaitlistState, Step) {
+    if f.get("company").len() > 0 {
+        return (WaitlistState.Honeypot { ctx: ctx.clone() }, step_call(may_try_query(ctx, "")))
     }
-    let _ = Db.run("UPDATE waitlist SET invited_at = ? WHERE id = ?", [int(c.now), int(id)])?
-    let url = cf.Vars.get("INVITE_URL") ?? ""
-    Note { words: "Marked $email as invited. Now make the invitation at the sign-in server, with the username ${r.text("username")}.", href: url.clone(), label: if url.len() > 0 { "Open it" } else { "" } }
+    let raw_user = f.get("username")
+    let raw_email = f.get("email")
+    let email = lower(raw_email.trim())
+    if !is_email(email) {
+        let (sub, st) = landing_start(ctx, "Enter an email address.", raw_user, raw_email)
+        return (WaitlistState.LandingErr { sub }, st)
+    }
+    (WaitlistState.JoinTry { ctx: ctx.clone(), raw_user, raw_email, email: email.clone() }, step_call(may_try_query(ctx, email)))
 }
 
-priv fn revoke(c: Ctx, id: i64) -> Note needs { Db } fails { Refused, cf.BindingError } {
-    let r = listed(c, id)?
-    match stage_of(r, c.now) {
-        "invited" => {
-            let _ = Db.run("UPDATE waitlist SET invited_at = 0 WHERE id = ?", [int(id)])?
-            Note { words: "Took back the invite for ${r.text("email")}. If you invited them at the sign-in server too, take that back there." }
-        }
-        "signed-in" => {
-            let done = Db.query("UPDATE people SET off = 1 WHERE id = ? AND admin = 0 RETURNING handle", [int(r.int("account"))])?
-            if done.len() != 1 { fail Refused { why: "${r.text("handle")} is an admin. That is changed on the command line first." } }
-            let _ = Db.run("DELETE FROM sessions WHERE person = ?", [int(r.int("account"))])?
-            Note { words: "Locked ${done[0].text("handle")}." }
-        }
-        "member" => fail Refused { why: "This person was not invited from the list." },
-        "locked" => fail Refused { why: "This account is already locked." },
-        "ambiguous" => fail Refused { why: "More than one account uses ${r.text("email")}." },
-        _ => fail Refused { why: "There is no invite to take back." },
-    }
+pub fn waitlist_get_start(ctx: Ctx, key: str) -> (WaitlistState, Step) {
+    if ctx.req.method != "GET" { return (WaitlistState.Done, step_reply(missing_page(ctx))) }
+    let h = hash(key)
+    let q = cf.d1_query(1u32, "DB", "UPDATE OR IGNORE waitlist SET confirmed_at = ?2 WHERE hash = ?1 AND confirmed_at = 0 AND confirm_by >= ?2 RETURNING email, username, confirmed_at", [text(h.clone()), int(ctx.now)])
+    (WaitlistState.ConfirmUpdate { ctx: ctx.clone(), h }, step_call(q))
 }
 
-pub fn admin_post(c: Ctx, f: Form, id: i64, what: str) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails { cf.BindingError } {
-    if !is_admin(c)? || (what != "invite" && what != "revoke") { return missing_page(c) }
-    let note = (if what == "invite" { invite(c, id)? } else { revoke(c, id)? }) catch {
-        Refused { why } => Note { level: "error", words: why.clone() },
-        cf.BindingError { binding, reason } => fail cf.BindingError { binding: binding.clone(), reason: reason.clone() },
+pub fn admin_page_start(ctx: Ctx) -> (WaitlistState, Step) {
+    if !ctx.signed_in() { return (WaitlistState.Done, step_reply(missing_page(ctx))) }
+    (WaitlistState.AdminCheck { ctx: ctx.clone() }, step_call(is_admin_query(ctx)))
+}
+
+pub fn admin_post_start(ctx: Ctx, f: Form, id: i64, what: str) -> (WaitlistState, Step) {
+    if !ctx.signed_in() || (what != "invite" && what != "revoke") { return (WaitlistState.Done, step_reply(missing_page(ctx))) }
+    (WaitlistState.AdminPostCheck { ctx: ctx.clone(), f: f.clone(), id, what: what.clone() }, step_call(is_admin_query(ctx)))
+}
+
+priv fn admin_post_seal(ctx: Ctx, dest: str, note: Note) -> (WaitlistState, Step) {
+    (WaitlistState.AdminPostSeal { ctx: ctx.clone(), dest: dest.clone() }, step_call(say_next_action(ctx, [note.clone()], "")))
+}
+
+pub fn waitlist_step(move state: WaitlistState, status: u32, body: [u8]) -> (WaitlistState, Step) {
+    match move state {
+        WaitlistState.Done => (WaitlistState.Done, step_reply(cf.Response.not_found())),
+        WaitlistState.Honeypot { ctx } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (WaitlistState.Done, step_err(err)),
+                .Ok(_) => (WaitlistState.Done, step_reply(waitlist_page(ctx, 200, "Check your email.", "Open the confirmation link and that username is held for you. The link expires in two days."))),
+            }
+        },
+        WaitlistState.JoinTry { ctx, raw_user, raw_email, email } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (WaitlistState.Done, step_err(err)),
+                .Ok(rows) => {
+                    if rows.len() != 1 {
+                        let (sub, st) = landing_start(ctx, "Too many attempts from here. Try again later.", raw_user, raw_email)
+                        return (WaitlistState.LandingErr { sub }, st)
+                    }
+                    let name = to_label(raw_user)
+                    if !is_label(name) || is_reserved(name) {
+                        let (sub, st) = landing_start(ctx, "Usernames are one label: lowercase letters, digits, and hyphens, and not a reserved name like www, api, or mail.", raw_user, raw_email)
+                        return (WaitlistState.LandingErr { sub }, st)
+                    }
+                    let q = cf.d1_query(1u32, "DB", "SELECT EXISTS (SELECT 1 FROM people WHERE handle = ?1) AS used, EXISTS (SELECT 1 FROM waitlist WHERE username = ?1 AND confirmed_at > 0 AND email != ?2) AS held", [text(name.clone()), text(email.clone())])
+                    (WaitlistState.JoinHeld { ctx, raw_user, raw_email, email, name }, step_call(q))
+                },
+            }
+        },
+        WaitlistState.JoinHeld { ctx, raw_user, raw_email, email, name } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (WaitlistState.Done, step_err(err)),
+                .Ok(rows) => {
+                    let held = rows[0].clone()
+                    if held.int("used") == 1 {
+                        let (sub, st) = landing_start(ctx, "$name is already in use.", raw_user, raw_email)
+                        return (WaitlistState.LandingErr { sub }, st)
+                    }
+                    if held.int("held") == 1 {
+                        let (sub, st) = landing_start(ctx, "$name is already held.", raw_user, raw_email)
+                        return (WaitlistState.LandingErr { sub }, st)
+                    }
+                    (WaitlistState.JoinRand { ctx, email, name }, step_random(32))
+                },
+            }
+        },
+        WaitlistState.JoinRand { ctx, email, name } => {
+            match cf.parse_bytes("crypto", status, body) {
+                .Err(err) => (WaitlistState.Done, step_err(err)),
+                .Ok(b) => {
+                    let key = b64(b)
+                    let q = cf.d1_query(1u32, "DB", "INSERT INTO waitlist (email, username, provider, hash, made_at, confirm_by) VALUES (?1, ?2, ?3, ?4, ?5, ?5 + $CONFIRM_SECONDS) ON CONFLICT (email) DO UPDATE SET username = excluded.username, provider = excluded.provider, hash = excluded.hash, confirm_by = excluded.confirm_by WHERE waitlist.confirmed_at = 0 RETURNING id", [text(email.clone()), text(name.clone()), text(provider_of(email.clone())), text(hash(key.clone())), int(ctx.now)])
+                    (WaitlistState.JoinInsert { ctx, email, name, key }, step_call(q))
+                },
+            }
+        },
+        WaitlistState.JoinInsert { ctx, email, name, key } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (WaitlistState.Done, step_err(err)),
+                .Ok(made) => {
+                    if made.len() != 1 {
+                        return (WaitlistState.Done, step_reply(waitlist_page(ctx, 200, "You're already on the list.", "")))
+                    }
+                    let l = Letter { to: email, subject: "Confirm your vPages waitlist spot", body: "Someone asked for the vPages username $name with this email address.\n\nConfirm it: ${ctx.origin}/waitlist/confirm/$key/\n\nThe link expires in two days. Confirming holds this username for you. It does not create an account or a site.\n" }
+                    let (sub, act) = post_letter_start(ctx.clone(), l)
+                    (WaitlistState.JoinLetter { ctx, sub }, step_call(act))
+                },
+            }
+        },
+        WaitlistState.JoinLetter { ctx, sub } => {
+            let (ns, st) = post_letter_step(move sub, status, body)
+            match st {
+                PostLetterStep.Call { action } => (WaitlistState.JoinLetter { ctx, sub: ns }, step_call(action)),
+                PostLetterStep.Err { err } => (WaitlistState.Done, step_err(err)),
+                PostLetterStep.Done => {
+                    let sent = waitlist_page(ctx, 200, "Check your email.", "Open the confirmation link and that username is held for you. The link expires in two days.")
+                    with_mail(mut sent)
+                    (WaitlistState.Done, step_reply(sent))
+                },
+            }
+        },
+        WaitlistState.LandingErr { sub } => {
+            let (ns, st) = pages_step(move sub, status, body)
+            (WaitlistState.LandingErr { sub: ns }, st)
+        },
+        WaitlistState.ConfirmUpdate { ctx, h } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (WaitlistState.Done, step_err(err)),
+                .Ok(done) => {
+                    if done.len() == 1 {
+                        return (WaitlistState.Done, step_reply(waitlist_page(ctx, 200, "You're on the list.", "${done[0].text("username")} is held for ${done[0].text("email")}. It does not create a site yet.")))
+                    }
+                    let q = cf.d1_query(1u32, "DB", "SELECT email, username, confirmed_at, confirm_by FROM waitlist WHERE hash = ?", [text(h)])
+                    (WaitlistState.ConfirmCheck { ctx }, step_call(q))
+                },
+            }
+        },
+        WaitlistState.ConfirmCheck { ctx } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (WaitlistState.Done, step_err(err)),
+                .Ok(rows) => {
+                    if rows.len() != 1 { return (WaitlistState.Done, step_reply(waitlist_page(ctx, 400, "That link didn't work.", "This confirmation link doesn't work. Join the list again."))) }
+                    if rows[0].int("confirmed_at") > 0 { return (WaitlistState.Done, step_reply(waitlist_page(ctx, 200, "You're on the list.", "${rows[0].text("username")} is held for ${rows[0].text("email")}. It does not create a site yet."))) }
+                    if rows[0].int("confirm_by") < ctx.now { return (WaitlistState.Done, step_reply(waitlist_page(ctx, 400, "That link didn't work.", "That link has expired. Join the list again."))) }
+                    (WaitlistState.Done, step_reply(waitlist_page(ctx, 400, "That link didn't work.", "${rows[0].text("username")} is already held. Join the list again with a different username.")))
+                },
+            }
+        },
+        WaitlistState.AdminCheck { ctx } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (WaitlistState.Done, step_err(err)),
+                .Ok(rows) => {
+                    if rows.len() != 1 { return (WaitlistState.Done, step_reply(missing_page(ctx))) }
+                    let q_text = short_query(ctx.req.query("q") ?? "")
+                    let st_text: str = ctx.req.query("status") ?? ""
+                    if !PICKS.to_vec().contains(st_text) { st_text = "" }
+                    let q = cf.d1_query(1u32, "DB", "$LISTED WHERE ?1 = '' OR instr(w.username, ?1) > 0 OR instr(w.email, ?1) > 0 GROUP BY w.id ORDER BY w.confirmed_at DESC, w.made_at DESC", [text(lower(q_text.clone()))])
+                    (WaitlistState.AdminRows { ctx, q: q_text, status: st_text }, step_call(q))
+                },
+            }
+        },
+        WaitlistState.AdminRows { ctx, q, status: st_text } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (WaitlistState.Done, step_err(err)),
+                .Ok(db_rows) => (WaitlistState.AdminVarInvite { ctx, q, status: st_text, db_rows }, step_var("INVITE_URL")),
+            }
+        },
+        WaitlistState.AdminVarInvite { ctx, q, status: st_text, db_rows } => {
+            let invite_url = parse_var(status, body)
+            let (sub, act) = desk_start(ctx.clone())
+            (WaitlistState.AdminDesk { ctx, q, status: st_text, db_rows, invite_url, sub }, step_call(act))
+        },
+        WaitlistState.AdminDesk { ctx, q, status: st_text, db_rows, invite_url, sub } => {
+            let (ns, st) = desk_step(move sub, status, body)
+            match st {
+                DeskStep.Call { action } => (WaitlistState.AdminDesk { ctx, q, status: st_text, db_rows, invite_url, sub: ns }, step_call(action)),
+                DeskStep.Err { err } => (WaitlistState.Done, step_err(err)),
+                DeskStep.Done { desk } => (WaitlistState.Done, step_reply(render_admin_page(ctx, desk, q, st_text, db_rows, invite_url))),
+            }
+        },
+        WaitlistState.AdminPostCheck { ctx, f, id, what } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (WaitlistState.Done, step_err(err)),
+                .Ok(rows) => {
+                    if rows.len() != 1 { return (WaitlistState.Done, step_reply(missing_page(ctx))) }
+                    let q = cf.d1_query(1u32, "DB", "$LISTED WHERE w.id = ? GROUP BY w.id", [int(id)])
+                    (WaitlistState.AdminPostListed { ctx, f, id, what }, step_call(q))
+                },
+            }
+        },
+        WaitlistState.AdminPostListed { ctx, f, id, what } => {
+            let dest = admin_url(short_query(f.get("q")), f.get("status"))
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (WaitlistState.Done, step_err(err)),
+                .Ok(rows) => {
+                    if rows.len() != 1 { return admin_post_seal(ctx, dest, Note { level: "error", words: "That waitlist row is gone." }) }
+                    let r = rows[0].clone()
+                    let email = r.text("email")
+                    let stage = stage_of(r, ctx.now)
+                    if what == "invite" {
+                        match stage {
+                            "confirmed" | "invited" => {
+                                let q = cf.d1_run(1u32, "DB", "UPDATE waitlist SET invited_at = ? WHERE id = ?", [int(ctx.now), int(id)])
+                                return (WaitlistState.AdminPostRun { ctx, dest, note: Note { words: "" }, need_invite_url: true, email, username: r.text("username") }, step_call(q))
+                            },
+                            "locked" => {
+                                let act = cf.d1_batch(1u32, "DB", [
+                                    cf.Statement { sql: "UPDATE people SET off = 0 WHERE id = ?", params: [int(r.int("account"))] },
+                                    cf.Statement { sql: "UPDATE waitlist SET invited_at = ? WHERE id = ?", params: [int(ctx.now), int(id)] },
+                                ])
+                                return (WaitlistState.AdminPostRun { ctx, dest, note: Note { words: "Invited $email again. Their account is open." }, need_invite_url: false, email: "", username: "" }, step_call(act))
+                            },
+                            "pending" | "expired" => return admin_post_seal(ctx, dest, Note { level: "error", words: "Confirm the email before inviting." }),
+                            "ambiguous" => return admin_post_seal(ctx, dest, Note { level: "error", words: "More than one account uses $email." }),
+                            _ => return admin_post_seal(ctx, dest, Note { level: "error", words: "$email is already signed in." }),
+                        }
+                    }
+                    match stage {
+                        "invited" => {
+                            let q = cf.d1_run(1u32, "DB", "UPDATE waitlist SET invited_at = 0 WHERE id = ?", [int(id)])
+                            (WaitlistState.AdminPostRun { ctx, dest, note: Note { words: "Took back the invite for $email. If you invited them at the sign-in server too, take that back there." }, need_invite_url: false, email: "", username: "" }, step_call(q))
+                        },
+                        "signed-in" => {
+                            let q = cf.d1_query(1u32, "DB", "UPDATE people SET off = 1 WHERE id = ? AND admin = 0 RETURNING handle", [int(r.int("account"))])
+                            (WaitlistState.AdminPostLock { ctx, dest, account: r.int("account"), handle: r.text("handle") }, step_call(q))
+                        },
+                        "member" => admin_post_seal(ctx, dest, Note { level: "error", words: "This person was not invited from the list." }),
+                        "locked" => admin_post_seal(ctx, dest, Note { level: "error", words: "This account is already locked." }),
+                        "ambiguous" => admin_post_seal(ctx, dest, Note { level: "error", words: "More than one account uses $email." }),
+                        _ => admin_post_seal(ctx, dest, Note { level: "error", words: "There is no invite to take back." }),
+                    }
+                },
+            }
+        },
+        WaitlistState.AdminPostRun { ctx, dest, note, need_invite_url, email, username } => {
+            match cf.parse_ok("DB", status, body) {
+                .Err(err) => (WaitlistState.Done, step_err(err)),
+                .Ok(_) => {
+                    if need_invite_url { return (WaitlistState.AdminPostVarInvite { ctx, dest, email, username }, step_var("INVITE_URL")) }
+                    admin_post_seal(ctx, dest, note)
+                },
+            }
+        },
+        WaitlistState.AdminPostVarInvite { ctx, dest, email, username } => {
+            let url = parse_var(status, body)
+            let note = Note { words: "Marked $email as invited. Now make the invitation at the sign-in server, with the username $username.", href: url.clone(), label: if url.len() > 0 { "Open it" } else { "" } }
+            admin_post_seal(ctx, dest, note)
+        },
+        WaitlistState.AdminPostLock { ctx, dest, account, handle } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (WaitlistState.Done, step_err(err)),
+                .Ok(done) => {
+                    if done.len() != 1 { return admin_post_seal(ctx, dest, Note { level: "error", words: "$handle is an admin. That is changed on the command line first." }) }
+                    let q = cf.d1_run(1u32, "DB", "DELETE FROM sessions WHERE person = ?", [int(account)])
+                    (WaitlistState.AdminPostDelSess { ctx, dest, handle: done[0].text("handle") }, step_call(q))
+                },
+            }
+        },
+        WaitlistState.AdminPostDelSess { ctx, dest, handle } => {
+            match cf.parse_run("DB", status, body) {
+                .Err(err) => (WaitlistState.Done, step_err(err)),
+                .Ok(_) => admin_post_seal(ctx, dest, Note { words: "Locked $handle." }),
+            }
+        },
+        WaitlistState.AdminPostSeal { ctx, dest } => {
+            match cf.parse_bytes("crypto", status, body) {
+                .Err(err) => (WaitlistState.Done, step_err(err)),
+                .Ok(sealed_bytes) => {
+                    let res = go(dest)
+                    attach_said_cookie(ctx, mut res, sealed_bytes)
+                    (WaitlistState.Done, step_reply(res))
+                },
+            }
+        },
     }
-    let res = go(admin_url(short_query(f.get("q")), f.get("status")))
-    say_next(c, mut res, [note], "")?
-    res
 }

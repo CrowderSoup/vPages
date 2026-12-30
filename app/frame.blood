@@ -32,13 +32,12 @@ pub fn render_layout(c: Ctx, title: str, class: str, move extra_head: Vec<web.He
         web.Head.Tag.script(c.asset("scheme.js"), false),
     ]
     for t in move extra_head { more.push(move t) }
-    web.page(web.Head {
+    let html = web.page(web.Head {
         title,
         viewport: "width=device-width, initial-scale=1, viewport-fit=cover",
         icons: web.Icons { svg: c.asset("favicon.svg") },
         styles,
         preload_fonts: [c.asset("fonts/plus-jakarta-sans.woff2")],
-        body_class: class,
         more: move more,
     }) { v =>
         draw_icons(mut v)
@@ -48,6 +47,7 @@ pub fn render_layout(c: Ctx, title: str, class: str, move extra_head: Vec<web.He
             v.el("script") { v => v.attr("src", c.asset("history.js")); v.attr("defer", "") }
         }
     }
+    if class.len() > 0 { html.replace("</head><body>", "</head><body class=\"$class\">") } else { html }
 }
 
 pub struct AppLink { pub name: str, pub url: str }

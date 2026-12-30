@@ -32,32 +32,154 @@ pub fn referrer_of(from: str, own: str, dashboard: str) -> Option<str> {
     .Some(host[0..host.floor_char_boundary(if host.len() > 253 { 253 } else { host.len() })].clone())
 }
 
-priv fn salt_of(day: str) -> str needs { Db, cf.Crypto } fails { cf.BindingError } {
-    let rows = Db.query("SELECT secret FROM salts WHERE day = ?", [text(day)])?
-    if rows.len() == 1 { return rows[0].text("secret") }
-    let _ = Db.run("INSERT OR IGNORE INTO salts (day, secret) VALUES (?, ?)", [text(day), text(new_secret()?)])?
-    Db.query("SELECT secret FROM salts WHERE day = ?", [text(day)])?[0].text("secret")
+// --- Route sub-machine: /_inside/view ---
+
+pub enum CountViewState {
+    Done,
+    SaltQuery { ctx: Ctx, person_id: i64, project_id: str, path: str, day: str, handle: str, agent: str },
+    SaltRand { ctx: Ctx, person_id: i64, project_id: str, path: str, day: str, handle: str, agent: str },
+    SaltInsert { ctx: Ctx, person_id: i64, project_id: str, path: str, day: str, handle: str, agent: str },
+    SaltRequery { ctx: Ctx, person_id: i64, project_id: str, path: str, day: str, handle: str, agent: str },
+    InsertHit,
 }
 
-/// The Worker sends what `x-vpages-view` said, once the reader has their page.
-pub fn count_view(c: Ctx) -> cf.Response needs { Db, cf.Crypto } fails { cf.BindingError } {
-    let said = (c.req.header("x-vpages-seen") ?? "").split("&")
-    if said.len() != 3 { return cf.Response.text(400, "") }
-    let day = day_of(c.now)
-    let handle = c.req.header("x-vpages-at") ?? ""
-    let agent = c.req.header("user-agent") ?? ""
-    let mac = cf.hmac_of(std.bytes.of_str(salt_of(day)?), std.bytes.of_str("$handle\n${c.req.header("x-vpages-ip") ?? ""}\n$agent"))?
-    let own = host_in(c.root(handle))
-    let _ = Db.run("INSERT INTO hits (person, project, day, path, visitor, referrer) SELECT person, id, ?3, ?4, ?5, ?6 FROM projects WHERE id = ?2 AND person = ?1", [int(std.num.parse_i64(said[0]) ?? 0), text(said[1]), text(day), text(cf.url_decode(said[2], false)), text(hex(mac)[0..16].clone()), maybe(referrer_of(c.req.header("referer") ?? "", own, host_in(c.origin)))])?
-    cf.Response.text(200, "")
+pub fn count_view_start(ctx_in: Ctx) -> (CountViewState, Step) {
+    let ctx = ctx_in.clone()
+    let said = (ctx.req.header("x-vpages-seen") ?? "").split("&")
+    if said.len() != 3 { return (CountViewState.Done, step_reply(cf.Response.text(400, ""))) }
+    let day = day_of(ctx.now)
+    let handle = ctx.req.header("x-vpages-at") ?? ""
+    let agent = ctx.req.header("user-agent") ?? ""
+    let person_id = std.num.parse_i64(said[0]) ?? 0
+    let project_id = said[1].clone()
+    let path = cf.url_decode(said[2], false)
+    let q = cf.d1_query(1u32, "DB", "SELECT secret FROM salts WHERE day = ?", [text(day.clone())])
+    (CountViewState.SaltQuery { ctx, person_id, project_id, path, day, handle, agent }, step_call(q))
 }
 
-/// Folds the days that are over into totals.
-pub fn fold_days(c: Ctx) needs { Db } fails { cf.BindingError } {
-    let today = day_of(c.now)
-    for r in Db.query("SELECT DISTINCT day FROM hits WHERE day < ? ORDER BY day LIMIT 3", [text(today)])? { let _ = Db.run("INSERT INTO folds (day) VALUES (?)", [text(r.text("day"))])? }
-    let _ = Db.run("DELETE FROM salts WHERE day < ? AND day NOT IN (SELECT day FROM hits)", [text(today)])?
-    // Once a day is plenty, but there's nothing to remember it by, and this is cheap.
-    let last = day_of(c.now - KEEP_DAYS * 86400)
-    for table in ["day_totals", "day_pages", "day_referrers"] { let _ = Db.run("DELETE FROM $table WHERE day < ?", [text(last)])? }
+priv fn insert_hit_step(ctx: Ctx, person_id: i64, project_id: str, path: str, day: str, handle: str, agent: str, salt: str) -> (CountViewState, Step) {
+    let mac = hmac_sha256(std.bytes.of_str(salt), std.bytes.of_str("$handle\n${ctx.req.header("x-vpages-ip") ?? ""}\n$agent"))
+    let own = host_in(ctx.root(handle))
+    let q = cf.d1_run(1u32, "DB", "INSERT INTO hits (person, project, day, path, visitor, referrer) SELECT person, id, ?3, ?4, ?5, ?6 FROM projects WHERE id = ?2 AND person = ?1",
+        [int(person_id), text(project_id), text(day), text(path), text(hex(mac)[0..16].clone()), maybe(referrer_of(ctx.req.header("referer") ?? "", own, host_in(ctx.origin)))])
+    (CountViewState.InsertHit, step_call(q))
+}
+
+pub fn count_view_step(move state: CountViewState, status: u32, body: [u8]) -> (CountViewState, Step) {
+    match move state {
+        CountViewState.Done => (CountViewState.Done, step_reply(cf.Response.text(200, ""))),
+        CountViewState.SaltQuery { ctx, person_id, project_id, path, day, handle, agent } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (CountViewState.Done, step_err(err)),
+                .Ok(rows) => {
+                    if rows.len() == 1 {
+                        return insert_hit_step(ctx, person_id, project_id, path, day, handle, agent, rows[0].text("secret"))
+                    }
+                    (CountViewState.SaltRand { ctx, person_id, project_id, path, day, handle, agent }, step_random(32))
+                },
+            }
+        },
+        CountViewState.SaltRand { ctx, person_id, project_id, path, day, handle, agent } => {
+            match cf.parse_bytes("crypto", status, body) {
+                .Err(err) => (CountViewState.Done, step_err(err)),
+                .Ok(b) => {
+                    let q = cf.d1_run(1u32, "DB", "INSERT OR IGNORE INTO salts (day, secret) VALUES (?, ?)", [text(day.clone()), text(b64(b))])
+                    (CountViewState.SaltInsert { ctx, person_id, project_id, path, day, handle, agent }, step_call(q))
+                },
+            }
+        },
+        CountViewState.SaltInsert { ctx, person_id, project_id, path, day, handle, agent } => {
+            match cf.parse_run("DB", status, body) {
+                .Err(err) => (CountViewState.Done, step_err(err)),
+                .Ok(_) => {
+                    let q = cf.d1_query(1u32, "DB", "SELECT secret FROM salts WHERE day = ?", [text(day.clone())])
+                    (CountViewState.SaltRequery { ctx, person_id, project_id, path, day, handle, agent }, step_call(q))
+                },
+            }
+        },
+        CountViewState.SaltRequery { ctx, person_id, project_id, path, day, handle, agent } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (CountViewState.Done, step_err(err)),
+                .Ok(rows) => {
+                    let salt = if rows.len() > 0 { rows[0].text("secret") } else { "" }
+                    insert_hit_step(ctx, person_id, project_id, path, day, handle, agent, salt)
+                },
+            }
+        },
+        CountViewState.InsertHit => {
+            match cf.parse_run("DB", status, body) {
+                .Err(err) => (CountViewState.Done, step_err(err)),
+                .Ok(_) => (CountViewState.Done, step_reply(cf.Response.text(200, ""))),
+            }
+        },
+    }
+}
+
+// --- Reusable sub-machine: fold_days (called by tidy) ---
+
+pub enum FoldDaysStep {
+    Call { action: web.worker.Response },
+    Done,
+    Err { err: cf.BindingError },
+}
+
+pub enum FoldDaysState {
+    SelectDays { ctx: Ctx, today: str },
+    InsertFold { ctx: Ctx, today: str, days: Vec<str>, idx: u64 },
+    CleanupBatch,
+}
+
+pub fn fold_days_start(ctx_in: Ctx) -> (FoldDaysState, web.worker.Response) {
+    let ctx = ctx_in.clone()
+    let today = day_of(ctx.now)
+    let q = cf.d1_query(1u32, "DB", "SELECT DISTINCT day FROM hits WHERE day < ? ORDER BY day LIMIT 3", [text(today.clone())])
+    (FoldDaysState.SelectDays { ctx, today }, q)
+}
+
+priv fn fold_cleanup_batch(ctx: Ctx, today: str) -> web.worker.Response {
+    let last = day_of(ctx.now - KEEP_DAYS * 86400)
+    cf.d1_batch(1u32, "DB", [
+        cf.Statement { sql: "DELETE FROM salts WHERE day < ? AND day NOT IN (SELECT day FROM hits)", params: [text(today)] },
+        cf.Statement { sql: "DELETE FROM day_totals WHERE day < ?", params: [text(last.clone())] },
+        cf.Statement { sql: "DELETE FROM day_pages WHERE day < ?", params: [text(last.clone())] },
+        cf.Statement { sql: "DELETE FROM day_referrers WHERE day < ?", params: [text(last)] },
+    ])
+}
+
+pub fn fold_days_step(move state: FoldDaysState, status: u32, body: [u8]) -> (FoldDaysState, FoldDaysStep) {
+    match move state {
+        FoldDaysState.SelectDays { ctx, today } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (FoldDaysState.CleanupBatch, FoldDaysStep.Err { err }),
+                .Ok(rows) => {
+                    let days: Vec<str> = []
+                    for r in rows { days.push(r.text("day")) }
+                    if days.len() > 0 {
+                        let q = cf.d1_run(1u32, "DB", "INSERT INTO folds (day) VALUES (?)", [text(days[0].clone())])
+                        return (FoldDaysState.InsertFold { ctx, today, days, idx: 0 }, FoldDaysStep.Call { action: q })
+                    }
+                    (FoldDaysState.CleanupBatch, FoldDaysStep.Call { action: fold_cleanup_batch(ctx, today) })
+                },
+            }
+        },
+        FoldDaysState.InsertFold { ctx, today, days, idx } => {
+            match cf.parse_run("DB", status, body) {
+                .Err(err) => (FoldDaysState.CleanupBatch, FoldDaysStep.Err { err }),
+                .Ok(_) => {
+                    let next = idx + 1
+                    if next < days.len() {
+                        let q = cf.d1_run(1u32, "DB", "INSERT INTO folds (day) VALUES (?)", [text(days[next].clone())])
+                        return (FoldDaysState.InsertFold { ctx, today, days, idx: next }, FoldDaysStep.Call { action: q })
+                    }
+                    (FoldDaysState.CleanupBatch, FoldDaysStep.Call { action: fold_cleanup_batch(ctx, today) })
+                },
+            }
+        },
+        FoldDaysState.CleanupBatch => {
+            match cf.parse_ok("DB", status, body) {
+                .Err(err) => (FoldDaysState.CleanupBatch, FoldDaysStep.Err { err }),
+                .Ok(_) => (FoldDaysState.CleanupBatch, FoldDaysStep.Done),
+            }
+        },
+    }
 }

@@ -180,28 +180,23 @@ priv fn chart_card(n: Counted, s: Span, what: str, empty: str) -> ChartCard {
     ChartCard { any: n.views > 0, ticks: [top, top / 2, 0], chart: daily_chart(n.days, s.today, "Views and visits per day for $what, the last ${s.days} days"), week: s.days <= 7, labels: day_labels(n.days, s.today), empty: empty.clone() }
 }
 
-priv fn split(c: Ctx, project: str, s: Span, base: str, any: bool) -> Split needs { Db } fails { cf.BindingError } {
-    let empty = RankedCard { title: "", unit: "", refs: false, any: false, rows: [], more: false, url: "", label: "", count: "" }
-    if !any { return Split { any, pages: empty.clone(), refs: empty } }
-    let cards: Vec<RankedCard> = []
-    for refs in [false, true] {
-        let found = ranking(c, project, s, refs, if refs { "visits" } else { "views" }, "", TOP)?
-        let rows: Vec<RankedRow> = []
-        for r in found.rows {
-            let n = if refs { r.visits } else { r.views }
-            rows.push(RankedRow { refs, direct: r.what.len() == 0, bar: rank_bar(n, found.peak), letter: initials(r.what, 1), what: r.what.clone(), site: project.len() == 0, slug: r.slug.clone(), n: grouped(n) })
-        }
-        cards.push(RankedCard { title: if refs { "Where visits came from" } else { "Top pages" }, unit: if refs { "Visits" } else { "Views" }, refs, any: rows.len() > 0, more: found.count > rows.len().to_i64(), rows, url: with_range("$base${if refs { "referrers" } else { "pages" }}${if project.len() > 0 { "/" } else { "" }}", s), label: if refs { "All referrers" } else { "All pages" }, count: grouped(found.count) })
+priv fn make_ranked_card(project: str, s: Span, base: str, refs: bool, found: Ranking) -> RankedCard {
+    let rows: Vec<RankedRow> = []
+    for r in found.rows {
+        let n = if refs { r.visits } else { r.views }
+        rows.push(RankedRow { refs, direct: r.what.len() == 0, bar: rank_bar(n, found.peak), letter: initials(r.what, 1), what: r.what.clone(), site: project.len() == 0, slug: r.slug.clone(), n: grouped(n) })
     }
-    Split { any, pages: cards[0].clone(), refs: cards[1].clone() }
+    RankedCard { title: if refs { "Where visits came from" } else { "Top pages" }, unit: if refs { "Visits" } else { "Views" }, refs, any: rows.len() > 0, more: found.count > rows.len().to_i64(), rows, url: with_range("$base${if refs { "referrers" } else { "pages" }}${if project.len() > 0 { "/" } else { "" }}", s), label: if refs { "All referrers" } else { "All pages" }, count: grouped(found.count) }
+}
+
+priv fn empty_split() -> Split {
+    let empty = RankedCard { title: "", unit: "", refs: false, any: false, rows: [], more: false, url: "", label: "", count: "" }
+    Split { any: false, pages: empty.clone(), refs: empty }
 }
 
 // --- One project -----------------------------------------------------------------------------------------------------
 
-pub fn project_stats(c: Ctx, d: Desk, p: ProjectRow) -> cf.Response needs { Db, cf.Vars } fails { cf.BindingError } {
-    let s = asked_span(c)
-    let n = count_views(c, p.id, s)?
-    let shared = Db.query("SELECT COUNT(*) AS n FROM grants WHERE project = ?", [text(p.id)])?[0].int("n")
+pub fn render_project_stats(c: Ctx, d: Desk, p: ProjectRow, s: Span, n: Counted, shared: i64, sp: Split) -> cf.Response {
     let name = p.name()
     let bare_url = bare(p.url)
     let url = p.url.clone()
@@ -209,7 +204,6 @@ pub fn project_stats(c: Ctx, d: Desk, p: ProjectRow) -> cf.Response needs { Db, 
     let others = if shared > 0 { " and the $shared ${plural(shared, "person", "people")} it's shared with" } else { "" }
     let t = tiles(n, s, "")
     let ch = chart_card(n, s, name, "Share the link and views will show up here as soon as someone opens it.")
-    let sp = split(c, p.id, s, "/projects/${p.slug}/stats/", n.views > 0)?
     framed(c, d, PageLook { title: "$name · Stats · vPages", class: "dash stats-page" }) { v =>
         v.link("/", class: "crumb") { v =>
             svg_icon("i-chevron", "i sm", mut v)
@@ -254,13 +248,9 @@ pub struct StatsRow { pub link: str, pub private: bool, pub name: str, pub slug:
 
 priv struct Busy { p: ProjectRow, n: Counted }
 
-pub fn site_stats(c: Ctx) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails { cf.BindingError } {
-    let d = desk_of(c)?
-    let s = asked_span(c)
-    let n = count_views(c, "", s)?
-    let days = counts_by_project(c, s)?
+pub fn render_site_stats(c: Ctx, d: Desk, s: Span, n: Counted, days: Vec<cf.Row>, share_rows: Vec<cf.Row>, sp: Split) -> cf.Response {
     let shares: Map<str, i64> = Map.new()
-    for r in Db.query("SELECT g.project, COUNT(*) AS n FROM grants g JOIN projects p ON p.id = g.project WHERE p.person = ? AND p.visibility = 'private' GROUP BY g.project", [int(c.person.id)])? { shares.insert(r.text("project"), r.int("n")) }
+    for r in share_rows { shares.insert(r.text("project"), r.int("n")) }
     let all: Vec<Busy> = []
     for p in d.shell.projects { all.push(Busy { p: p.clone(), n: project_count(days, p.id, s) }) }
     all.sort_by { a, b => if a.n.views != b.n.views { b.n.views.cmp(a.n.views) } else if a.n.visits != b.n.visits { b.n.visits.cmp(a.n.visits) } else { a.p.slug.cmp(b.p.slug) } }
@@ -278,7 +268,6 @@ pub fn site_stats(c: Ctx) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails 
     let range = ranges(s) { k => "?range=$k" }
     let t = tiles(n, s, mostly)
     let ch = chart_card(n, s, "every project", "Share a link to one of your pages and views will show up here as soon as someone opens it.")
-    let sp = split(c, "", s, "/_stats/", n.views > 0)?
     let count = rows.len()
     framed(c, d, PageLook { title: "Stats · vPages", class: "dash stats-page" }) { v =>
         v.header(class: "frame-head page-header") { v =>
@@ -358,18 +347,7 @@ priv fn list_url(range: str, sort: str, usual: str, q: str, most: i64) -> str {
     "?${std.text.join(out, "&")}"
 }
 
-pub fn whole_list(c: Ctx, d: Desk, one: Option<ProjectRow>, refs: bool) -> cf.Response needs { Db, cf.Vars } fails { cf.BindingError } {
-    let s = asked_span(c)
-    let usual: str = if refs { "visits" } else { "views" }
-    let sort: str = c.req.query("sort") ?? ""
-    if sort != "views" && sort != "visits" { sort = usual.clone() }
-    let q: str = one_line(c.req.query("q") ?? "")
-    q = q[0..q.floor_char_boundary(if q.len() > 100 { 100 } else { q.len() })].clone()
-    let most = std.num.parse_i64(c.req.query("limit") ?? "") ?? LIST_STEP
-    if most < LIST_STEP { most = LIST_STEP }
-    if most > LIST_MOST { most = LIST_MOST }
-    let project: str = if one is .Some(p) { p.id.clone() } else { "" }
-    let found = ranking(c, project, s, refs, sort, q, most)?
+pub fn render_whole_list(c: Ctx, d: Desk, one: Option<ProjectRow>, refs: bool, s: Span, usual: str, sort: str, q: str, most: i64, found: Ranking) -> cf.Response {
     let live: Map<str, str> = Map.new()
     for p in d.shell.projects { live.insert(p.slug.clone(), p.url.clone()) }
     let rows: Vec<ListRow> = []
@@ -502,5 +480,180 @@ pub fn whole_list(c: Ctx, d: Desk, one: Option<ProjectRow>, refs: bool) -> cf.Re
             }
             draw_about_numbers(mut v)
         }
+    }
+}
+
+// --- Route sub-machine: /_stats, /_stats/pages, /_stats/referrers, /projects/<slug>/stats/* ---
+
+pub enum StatsPageState {
+    Done,
+    SiteDesk { ctx: Ctx, sub: DeskState },
+    SiteViews { ctx: Ctx, desk: Desk, s: Span },
+    SiteByProj { ctx: Ctx, desk: Desk, s: Span, n: Counted },
+    SiteShares { ctx: Ctx, desk: Desk, s: Span, n: Counted, days: Vec<cf.Row> },
+    SiteSplitPages { ctx: Ctx, desk: Desk, s: Span, n: Counted, days: Vec<cf.Row>, shares: Vec<cf.Row> },
+    SiteSplitRefs { ctx: Ctx, desk: Desk, s: Span, n: Counted, days: Vec<cf.Row>, shares: Vec<cf.Row>, pages_card: RankedCard },
+    ProjViews { ctx: Ctx, desk: Desk, p: ProjectRow, s: Span },
+    ProjShared { ctx: Ctx, desk: Desk, p: ProjectRow, s: Span, n: Counted },
+    ProjSplitPages { ctx: Ctx, desk: Desk, p: ProjectRow, s: Span, n: Counted, shared: i64 },
+    ProjSplitRefs { ctx: Ctx, desk: Desk, p: ProjectRow, s: Span, n: Counted, shared: i64, pages_card: RankedCard },
+    ListDesk { ctx: Ctx, refs: bool, sub: DeskState },
+    ListQuery { ctx: Ctx, desk: Desk, one: Option<ProjectRow>, refs: bool, s: Span, usual: str, sort: str, q: str, most: i64 },
+}
+
+pub fn site_stats_start(ctx: Ctx) -> (StatsPageState, Step) {
+    let (sub, act) = desk_start(ctx.clone())
+    (StatsPageState.SiteDesk { ctx: ctx.clone(), sub }, step_call(act))
+}
+
+pub fn project_stats_start(ctx: Ctx, desk: Desk, p: ProjectRow) -> (StatsPageState, Step) {
+    let s = asked_span(ctx)
+    let q = count_views_query(ctx, p.id.clone(), s)
+    (StatsPageState.ProjViews { ctx: ctx.clone(), desk: desk.clone(), p: p.clone(), s }, step_call(q))
+}
+
+pub fn site_list_start(ctx: Ctx, refs: bool) -> (StatsPageState, Step) {
+    let (sub, act) = desk_start(ctx.clone())
+    (StatsPageState.ListDesk { ctx: ctx.clone(), refs, sub }, step_call(act))
+}
+
+pub fn whole_list_start(ctx: Ctx, desk: Desk, one: Option<ProjectRow>, refs: bool) -> (StatsPageState, Step) {
+    let s = asked_span(ctx)
+    let usual: str = if refs { "visits" } else { "views" }
+    let sort: str = ctx.req.query("sort") ?? ""
+    if sort != "views" && sort != "visits" { sort = usual.clone() }
+    let q: str = one_line(ctx.req.query("q") ?? "")
+    q = q[0..q.floor_char_boundary(if q.len() > 100 { 100 } else { q.len() })].clone()
+    let most = std.num.parse_i64(ctx.req.query("limit") ?? "") ?? LIST_STEP
+    if most < LIST_STEP { most = LIST_STEP }
+    if most > LIST_MOST { most = LIST_MOST }
+    let project: str = if one is .Some(p) { p.id.clone() } else { "" }
+    let act = ranking_query(ctx, project, s, refs, sort.clone(), q.clone(), most)
+    (StatsPageState.ListQuery { ctx: ctx.clone(), desk: desk.clone(), one: one.clone(), refs, s, usual, sort, q, most }, step_call(act))
+}
+
+pub fn stats_page_step(move state: StatsPageState, status: u32, body: [u8]) -> (StatsPageState, Step) {
+    match move state {
+        StatsPageState.Done => (StatsPageState.Done, step_reply(cf.Response.not_found())),
+        StatsPageState.SiteDesk { ctx, sub } => {
+            let (ns, st) = desk_step(move sub, status, body)
+            match st {
+                DeskStep.Call { action } => (StatsPageState.SiteDesk { ctx, sub: ns }, step_call(action)),
+                DeskStep.Err { err } => (StatsPageState.Done, step_err(err)),
+                DeskStep.Done { desk } => {
+                    let s = asked_span(ctx)
+                    let q = count_views_query(ctx, "", s)
+                    (StatsPageState.SiteViews { ctx, desk, s }, step_call(q))
+                },
+            }
+        },
+        StatsPageState.SiteViews { ctx, desk, s } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (StatsPageState.Done, step_err(err)),
+                .Ok(rows) => {
+                    let n = counted_from_rows(rows, s)
+                    let q = counts_by_project_query(ctx, s)
+                    (StatsPageState.SiteByProj { ctx, desk, s, n }, step_call(q))
+                },
+            }
+        },
+        StatsPageState.SiteByProj { ctx, desk, s, n } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (StatsPageState.Done, step_err(err)),
+                .Ok(days) => {
+                    let q = cf.d1_query(1u32, "DB", "SELECT g.project, COUNT(*) AS n FROM grants g JOIN projects p ON p.id = g.project WHERE p.person = ? AND p.visibility = 'private' GROUP BY g.project", [int(ctx.person.id)])
+                    (StatsPageState.SiteShares { ctx, desk, s, n, days }, step_call(q))
+                },
+            }
+        },
+        StatsPageState.SiteShares { ctx, desk, s, n, days } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (StatsPageState.Done, step_err(err)),
+                .Ok(shares) => {
+                    if n.views <= 0 {
+                        return (StatsPageState.Done, step_reply(render_site_stats(ctx, desk, s, n, days, shares, empty_split())))
+                    }
+                    let q = ranking_query(ctx, "", s, false, "views", "", TOP)
+                    (StatsPageState.SiteSplitPages { ctx, desk, s, n, days, shares }, step_call(q))
+                },
+            }
+        },
+        StatsPageState.SiteSplitPages { ctx, desk, s, n, days, shares } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (StatsPageState.Done, step_err(err)),
+                .Ok(rows) => {
+                    let pages_card = make_ranked_card("", s, "/_stats/", false, ranking_from_rows(rows))
+                    let q = ranking_query(ctx, "", s, true, "visits", "", TOP)
+                    (StatsPageState.SiteSplitRefs { ctx, desk, s, n, days, shares, pages_card }, step_call(q))
+                },
+            }
+        },
+        StatsPageState.SiteSplitRefs { ctx, desk, s, n, days, shares, pages_card } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (StatsPageState.Done, step_err(err)),
+                .Ok(rows) => {
+                    let refs_card = make_ranked_card("", s, "/_stats/", true, ranking_from_rows(rows))
+                    let sp = Split { any: true, pages: pages_card, refs: refs_card }
+                    (StatsPageState.Done, step_reply(render_site_stats(ctx, desk, s, n, days, shares, sp)))
+                },
+            }
+        },
+        StatsPageState.ProjViews { ctx, desk, p, s } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (StatsPageState.Done, step_err(err)),
+                .Ok(rows) => {
+                    let n = counted_from_rows(rows, s)
+                    let q = cf.d1_query(1u32, "DB", "SELECT COUNT(*) AS n FROM grants WHERE project = ?", [text(p.id.clone())])
+                    (StatsPageState.ProjShared { ctx, desk, p, s, n }, step_call(q))
+                },
+            }
+        },
+        StatsPageState.ProjShared { ctx, desk, p, s, n } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (StatsPageState.Done, step_err(err)),
+                .Ok(rows) => {
+                    let shared = rows[0].int("n")
+                    if n.views <= 0 {
+                        return (StatsPageState.Done, step_reply(render_project_stats(ctx, desk, p, s, n, shared, empty_split())))
+                    }
+                    let q = ranking_query(ctx, p.id.clone(), s, false, "views", "", TOP)
+                    (StatsPageState.ProjSplitPages { ctx, desk, p, s, n, shared }, step_call(q))
+                },
+            }
+        },
+        StatsPageState.ProjSplitPages { ctx, desk, p, s, n, shared } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (StatsPageState.Done, step_err(err)),
+                .Ok(rows) => {
+                    let pages_card = make_ranked_card(p.id.clone(), s, "/projects/${p.slug}/stats/", false, ranking_from_rows(rows))
+                    let q = ranking_query(ctx, p.id.clone(), s, true, "visits", "", TOP)
+                    (StatsPageState.ProjSplitRefs { ctx, desk, p, s, n, shared, pages_card }, step_call(q))
+                },
+            }
+        },
+        StatsPageState.ProjSplitRefs { ctx, desk, p, s, n, shared, pages_card } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (StatsPageState.Done, step_err(err)),
+                .Ok(rows) => {
+                    let refs_card = make_ranked_card(p.id.clone(), s, "/projects/${p.slug}/stats/", true, ranking_from_rows(rows))
+                    let sp = Split { any: true, pages: pages_card, refs: refs_card }
+                    (StatsPageState.Done, step_reply(render_project_stats(ctx, desk, p, s, n, shared, sp)))
+                },
+            }
+        },
+        StatsPageState.ListDesk { ctx, refs, sub } => {
+            let (ns, st) = desk_step(move sub, status, body)
+            match st {
+                DeskStep.Call { action } => (StatsPageState.ListDesk { ctx, refs, sub: ns }, step_call(action)),
+                DeskStep.Err { err } => (StatsPageState.Done, step_err(err)),
+                DeskStep.Done { desk } => whole_list_start(ctx, desk, .None, refs),
+            }
+        },
+        StatsPageState.ListQuery { ctx, desk, one, refs, s, usual, sort, q, most } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (StatsPageState.Done, step_err(err)),
+                .Ok(rows) => (StatsPageState.Done, step_reply(render_whole_list(ctx, desk, one, refs, s, usual, sort, q, most, ranking_from_rows(rows)))),
+            }
+        },
     }
 }

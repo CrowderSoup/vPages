@@ -1,9 +1,12 @@
-/// vpages_worker: the WASM entry that blood-web's Worker calls.
+/// vpages_worker: zero-import WASM entry for blood-web's Worker.
 Package {
     name: "vpages_worker"
-    deps: [Dep { name: "vpages" }, Dep { name: "cf" }, Dep { name: "cf_host", allow_ffi: true }]
+    deps: [
+        Dep { name: "vpages" }
+        Dep { name: "cf", source: .Git { url: "https://github.com/CrowderSoup/blood-web.git", rev: "affe1f2812357aa904e91b591cc4f3028c6245ae", path: "pkg/cf" } }
+        Dep { name: "web", source: .Git { url: "https://github.com/CrowderSoup/blood-web.git", rev: "affe1f2812357aa904e91b591cc4f3028c6245ae", path: "pkg/web" } }
+    ]
     ffi: Ffi {
         symbols: ["bw_http_start", "bw_http_resume", "bw_http_flush", "bw_http_close"]
-        common: Link { ld_flags: ["--allow-undefined"] }
     }
 }

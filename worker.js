@@ -1,9 +1,11 @@
-// The Worker: blood-web's (`build/worker.js`) with D1, R2, Crypto and Fetch (`packages/cf_host`), plus vPages's own
-// edge glue: streaming files straight from R2, direct uploads without copying through Blood, the dashboard's own
+// The Worker: zero-import step-based blood-web app (`build/worker.js`) plus vPages's own edge glue:
+// streaming files straight from R2, direct uploads without copying through Blood, the dashboard's own
 // static files, counting views and sending email after the response, and the scheduled timer.
-import app from "./build/worker.js";
+import { createApp } from "./build/worker.js";
 import { files, version } from "./build/static.js";
 import { pictures } from "./previews.js";
+
+const appFetch = createApp({ maxSteps: 8192, maxRequestBytes: 32 * 1024 * 1024 });
 
 /** What this file and the app tell each other. Nobody else gets to say any of it. */
 const OWN = "x-vpages-";
@@ -27,7 +29,7 @@ function inside(env, ctx, path, { body, headers, now } = {}) {
 	const all = new Headers(headers);
 	all.set("x-vpages-inside", "1");
 	all.set("x-vpages-now", String(now ?? seconds()));
-	return app.fetch(new Request(`${env.APP_ORIGIN}/_inside/${path}`, { method: "POST", headers: all, body }), env, ctx);
+	return appFetch(new Request(`${env.APP_ORIGIN}/_inside/${path}`, { method: "POST", headers: all, body }), env, ctx);
 }
 
 async function openState(env) {
@@ -40,53 +42,6 @@ async function openState(env) {
 	} catch {
 		return "unopened";
 	}
-}
-
-// --- The nightly export: by the timer, or now because the operator asked ---
-
-/** Longer than a timer may run (15 minutes). One that began before that was cut off, and the next takes over from it. */
-const EXPORT_MOST = 960_000;
-
-/** Every export goes through here, so that two never run together. `make` does the work. */
-async function exportOnce(env, make) {
-	const now = Date.now();
-	const mine = await env.DB.prepare("INSERT INTO export_job (id, state, started_ms) VALUES (1, 'running', ?1) ON CONFLICT (id) DO UPDATE SET state = 'running', asked = 0, started_ms = ?1, error = '' WHERE NOT (state = 'running' AND started_ms > ?2)").bind(now, now - EXPORT_MOST).run();
-	if (!mine.meta.changes) return console.log("vpages: an export is running already");
-	const ended = (state, error) => env.DB.prepare("UPDATE export_job SET state = ?, error = ? WHERE id = 1 AND started_ms = ?").bind(state, error, now).run();
-	try {
-		await make();
-		await ended("done", "");
-	} catch (e) {
-		try { await ended("failed", String(e?.message ?? e).slice(0, 200)); } catch {}
-		throw e;
-	}
-}
-
-const exportAsked = async (env) => (await env.DB.prepare("SELECT asked FROM export_job WHERE id = 1").first())?.asked === 1;
-
-/** The key of the move, compared in constant time. Without a proper one set there is no door. */
-async function moveKey(request, env) {
-	const want = String(env.LOADER_TOKEN ?? ""), got = request.headers.get("x-loader-token") ?? "";
-	if (want.length < 32 || !got) return false;
-	const digest = (s) => crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
-	return crypto.subtle.timingSafeEqual(await digest(want), await digest(got));
-}
-
-/** POST /_load/export_now, for move/export_now.py: {"action":"ask"} wants an export now, and the minute timer makes it; anything else
- * says how it goes. Never what is in it. Nothing without the key: then it is an address like any other that isn't there. */
-async function exportNow(request, env) {
-	if (!(await moveKey(request, env))) return null;
-	const say = (status, body) => new Response(JSON.stringify(body) + "\n", { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
-	if (request.method !== "POST") return say(405, { error: "POST only" });
-	let ask = false;
-	try { ask = (await request.json())?.action === "ask"; } catch {}
-	if (ask) {
-		if ((await openState(env)) !== "open") return say(409, { error: "vPages isn't open, and only an open app makes an export" });
-		const res = await env.DB.prepare("INSERT INTO export_job (id, asked) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET asked = 1 WHERE NOT (state = 'running' AND started_ms > ?)").bind(Date.now() - EXPORT_MOST).run();
-		if (!res.meta.changes) return say(409, { error: "an export is running" });
-	}
-	const job = await env.DB.prepare("SELECT asked, state, error FROM export_job WHERE id = 1").first();
-	return say(ask ? 202 : 200, job?.asked ? { state: "asked", error: "" } : { state: job?.state ?? "none", error: job?.error ?? "" });
 }
 
 function nonempty(v) { return typeof v === "string" && v.trim().length > 0; }
@@ -110,10 +65,6 @@ export default {
 	async fetch(request, env, ctx) {
 		requireSettings(env);
 		const url = new URL(request.url);
-		if (url.pathname === "/_load/export_now") {
-			const said = await exportNow(request, env);
-			if (said) return said;
-		}
 		const state = await openState(env);
 		if (state !== "open") {
 			return new Response(JSON.stringify({ error: { code: "unavailable", message: state === "closed" ? "vPages is closed" : "vPages is not open yet" } }) + "\n", {
@@ -144,26 +95,12 @@ export default {
 	async scheduled(event, env, ctx) {
 		requireSettings(env);
 		if ((await openState(env)) !== "open") return;
-		const cron = String(event.cron ?? "");
 		const at = event.scheduledTime ? Math.floor(new Date(event.scheduledTime).getTime() / 1000) : Math.floor(Date.now() / 1000);
-		const backup = () => exportOnce(env, async () => {
-			const out = await inside(env, ctx, "export", { now: at });
-			if (out.status !== 200) {
-				let detail = "";
-				try { detail = (await out.text()).slice(0, 200); } catch {}
-				throw new Error(`export failed with HTTP ${out.status}${detail ? `: ${detail}` : ""}`);
-			}
-		});
-		if (cron && cron !== "* * * * *") return backup();
-		// The operator waits for one. When it fails, the minute's own work is still done.
-		let failed;
-		if (await exportAsked(env)) await backup().catch((e) => { failed = e; });
 		const done = await inside(env, ctx, "tidy", { now: at });
 		// Letters that couldn't go out right away.
 		const sent = await inside(env, ctx, "mail", { now: at });
 		const drawn = await pictures(env, ctx, (path, more) => inside(env, ctx, path, { ...more, now: at }), (job, method, url) => shown(env, ctx, job, method, url));
 		if (done.status !== 200 || sent.status !== 200 || !drawn) throw new Error("the timer's work wasn't done, see the line above");
-		if (failed) throw failed;
 	},
 };
 
@@ -206,7 +143,7 @@ async function respond(request, env, ctx, url, home) {
 		const mcp = home && /^\/mcp\/?$/.test(url.pathname);
 		if (mcp) {
 			// The token is looked at before any of the body is read.
-			const first = await app.fetch(new Request(request.url, { method, headers: new Headers([...headers, ["x-vpages-bare", "1"]]) }), env, ctx);
+			const first = await appFetch(new Request(request.url, { method, headers: new Headers([...headers, ["x-vpages-bare", "1"]]) }), env, ctx);
 			if (first.status !== 204) response = first;
 		}
 		const most = mcp ? MOST_MCP : home && url.pathname.startsWith("/_dev/") && env.DEV === "1" ? MOST_DEV : picture ? MOST_PICTURE : MOST;
@@ -214,11 +151,11 @@ async function respond(request, env, ctx, url, home) {
 			const body = await start(request, most);
 			if (!body && !picture) return plain(413, "Too large\n");
 			if (!body) headers.set("x-vpages-over", "1");
-			return app.fetch(new Request(request.url, { method, headers, body }), env, ctx);
+			return appFetch(new Request(request.url, { method, headers, body }), env, ctx);
 		};
 		response ??= await (mcp ? inTurn(request, most, take) : take());
 	}
-	response ??= await app.fetch(new Request(request.url, { method, headers }), env, ctx);
+	response ??= await appFetch(new Request(request.url, { method, headers }), env, ctx);
 	const out = new Headers(response.headers);
 	const file = out.get("x-vpages-file"), seen = out.get("x-vpages-view"), mail = out.has("x-vpages-mail");
 	for (const name of [...out.keys()]) if (name.startsWith(OWN)) out.delete(name);
@@ -256,7 +193,7 @@ async function respond(request, env, ctx, url, home) {
 async function shown(env, ctx, { id, version }, method, url) {
 	const at = new URL(url);
 	at.protocol = new URL(env.APP_ORIGIN).protocol;
-	const got = await app.fetch(new Request(at, { method: method === "GET" ? "GET" : "HEAD", headers: { "x-vpages-now": seconds(), "x-vpages-draw": `${id}/${version}` } }), env, ctx);
+	const got = await appFetch(new Request(at, { method: method === "GET" ? "GET" : "HEAD", headers: { "x-vpages-now": seconds(), "x-vpages-draw": `${id}/${version}` } }), env, ctx);
 	const headers = new Headers(got.headers), file = headers.get("x-vpages-file");
 	for (const name of [...headers.keys()]) if (name.startsWith(OWN)) headers.delete(name);
 	if (!file) return { status: got.status, headers, size: 0, bytes: async () => new Uint8Array(await got.arrayBuffer()) };

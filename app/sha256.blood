@@ -1,0 +1,111 @@
+/// Pure-Blood SHA-256, HMAC-SHA-256, and constant-time byte equality (zero host calls).
+namespace vpages
+
+priv fn rotr32(x: u32, n: u32) -> u32 { (x >> n) | (x << (32u32 - n)) }
+
+priv fn sha256_k(i: u64) -> u32 {
+    let ks: Vec<u32> = [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32, 0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32, 0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32, 0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32, 0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32, 0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32, 0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32, 0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32, 0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+    ]
+    ks[i]
+}
+
+pub fn sha256_bytes(data: [u8]) -> Vec<u8> {
+    let h0: u32 = 0x6a09e667u32
+    let h1: u32 = 0xbb67ae85u32
+    let h2: u32 = 0x3c6ef372u32
+    let h3: u32 = 0xa54ff53au32
+    let h4: u32 = 0x510e527fu32
+    let h5: u32 = 0x9b05688cu32
+    let h6: u32 = 0x1f83d9abu32
+    let h7: u32 = 0x5be0cd19u32
+
+    let msg: Vec<u8> = data.to_vec()
+    let bit_len: u64 = data.len() * 8u64
+    msg.push(0x80u8)
+    while (msg.len() % 64u64) != 56u64 { msg.push(0u8) }
+    for shift in 0..8 {
+        let s: u64 = (7 - shift) * 8
+        msg.push(((bit_len >> s) & 0xffu64).to_u8())
+    }
+
+    let w: Vec<u32> = std.Vec.filled<u32>(64, 0u32)
+    let off: u64 = 0
+    while off < msg.len() {
+        for i in 0..16 {
+            let p = off + i * 4
+            w[i] = (msg[p].to_u32() << 24u32) | (msg[p + 1].to_u32() << 16u32) | (msg[p + 2].to_u32() << 8u32) | msg[p + 3].to_u32()
+        }
+        for i in 16..64 {
+            let s0 = rotr32(w[i - 15], 7u32) ^ rotr32(w[i - 15], 18u32) ^ (w[i - 15] >> 3u32)
+            let s1 = rotr32(w[i - 2], 17u32) ^ rotr32(w[i - 2], 19u32) ^ (w[i - 2] >> 10u32)
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1)
+        }
+        let a = h0; let b = h1; let c = h2; let d = h3
+        let e = h4; let f = h5; let g = h6; let h = h7
+        for i in 0..64 {
+            let s1 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+            let ch = (e & f) ^ ((e ^ 0xffffffffu32) & g)
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(sha256_k(i)).wrapping_add(w[i])
+            let s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let t2 = s0.wrapping_add(maj)
+            h = g; g = f; f = e; e = d.wrapping_add(t1)
+            d = c; c = b; b = a; a = t1.wrapping_add(t2)
+        }
+        h0 = h0.wrapping_add(a); h1 = h1.wrapping_add(b); h2 = h2.wrapping_add(c); h3 = h3.wrapping_add(d)
+        h4 = h4.wrapping_add(e); h5 = h5.wrapping_add(f); h6 = h6.wrapping_add(g); h7 = h7.wrapping_add(h)
+        off += 64
+    }
+
+    let hs: Vec<u32> = [h0, h1, h2, h3, h4, h5, h6, h7]
+    let out: Vec<u8> = []
+    for v in hs {
+        out.push(((v >> 24u32) & 0xffu32).to_u8())
+        out.push(((v >> 16u32) & 0xffu32).to_u8())
+        out.push(((v >> 8u32) & 0xffu32).to_u8())
+        out.push((v & 0xffu32).to_u8())
+    }
+    out
+}
+
+pub fn hmac_sha256(key: [u8], msg: [u8]) -> Vec<u8> {
+    let k: Vec<u8> = if key.len() > 64 { sha256_bytes(key) } else { key.to_vec() }
+    while k.len() < 64 { k.push(0u8) }
+    let inner: Vec<u8> = []
+    for i in 0..64 { inner.push(k[i] ^ 0x36u8) }
+    for b in msg { inner.push(b) }
+    let h1 = sha256_bytes(inner)
+    let outer: Vec<u8> = []
+    for i in 0..64 { outer.push(k[i] ^ 0x5cu8) }
+    for b in h1 { outer.push(b) }
+    sha256_bytes(outer)
+}
+
+/// Constant-time equality of two byte slices.
+pub fn ct_equal(a: [u8], b: [u8]) -> bool {
+    let diff: u64 = a.len() ^ b.len()
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n { diff = diff | (a[i] ^ b[i]).to_u64() }
+    diff == 0
+}
+
+pub fn hmac_sha256_ok(key: [u8], mac: [u8], msg: [u8]) -> bool {
+    ct_equal(hmac_sha256(key, msg), mac)
+}
+
+test "sha256 and hmac_sha256 match standard vectors" {
+    assert hex(sha256_bytes(std.bytes.of_str(""))) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert hex(sha256_bytes(std.bytes.of_str("abc"))) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert hex(hmac_sha256(std.bytes.of_str("Jefe"), std.bytes.of_str("what do ya want for nothing?"))) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    assert hmac_sha256_ok(std.bytes.of_str("Jefe"), hmac_sha256(std.bytes.of_str("Jefe"), std.bytes.of_str("what do ya want for nothing?")), std.bytes.of_str("what do ya want for nothing?"))
+    assert !ct_equal(std.bytes.of_str("secret"), std.bytes.of_str("secreX"))
+    assert !ct_equal(std.bytes.of_str("secret"), std.bytes.of_str("secret1"))
+}

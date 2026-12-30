@@ -240,20 +240,12 @@ pub struct ToolSaid { pub json: str, pub log: str }
 
 priv fn trouble_with(why: str, log: str) -> ToolSaid { ToolSaid { json: "{\"content\":[{\"type\":\"text\",\"text\":${quoted(why)}}],\"isError\":true", log: log.clone() } }
 
-/// Runs a tool as `c.person`, for the app named `client`. What can't be done is a result as well, so that the model reads why.
-pub fn call_tool(c: Ctx, client: str, name: str, args: std.json.Value) -> ToolSaid needs { Db, Files, cf.Crypto, cf.Vars } fails { cf.BindingError } {
-    let its: Option<Tool> = .None
-    for t in tools() { if t.name == name { its = .Some(t.clone()) } }
-    let .Some(t) = its else { return trouble_with("Unknown tool: ${name[0..name.floor_char_boundary(if name.len() > 100 { 100 } else { name.len() })]}", "") }
-    let said = try {
-        check_args(t, args)?
-        let data = run_tool(c, client, name, args)?
-        ToolSaid { json: "{\"content\":[{\"type\":\"text\",\"text\":${quoted(data)}}],\"structuredContent\":{\"result\":$data},\"isError\":false", log: "" }
-    } catch {
-        Refused { why } => trouble_with("Error executing tool $name: $why", ""),
-        cf.BindingError { binding, reason } => fail cf.BindingError { binding: binding.clone(), reason: reason.clone() },
-    }
-    said
+priv fn tool_ok_said(data: str) -> ToolSaid {
+    ToolSaid { json: "{\"content\":[{\"type\":\"text\",\"text\":${quoted(data)}}],\"structuredContent\":{\"result\":$data},\"isError\":false", log: "" }
+}
+
+priv fn tool_refused(name: str, why: str) -> ToolSaid {
+    trouble_with("Error executing tool $name: $why", "")
 }
 
 // --- Arguments -------------------------------------------------------------------------------------------------------
@@ -287,164 +279,491 @@ priv fn whole_number(v: std.json.Value) -> Option<i64> {
     .None
 }
 
-// --- What they do ----------------------------------------------------------------------------------------------------
+// --- Step sub-machine: call_tool ---
 
-/// What a project is now, and which of its addresses or folders can't be reached because of the profile page.
-priv fn with_warnings(c: Ctx, move o: Obj, id: str) -> str needs { Db } fails { cf.BindingError } {
-    let hidden = hidden_by(c, id)?
-    if hidden.len() > 0 { o.raw("warnings", json_texts(hidden)) }
-    o.done()
+pub enum ToolStep {
+    Call { action: web.worker.Response },
+    Done { said: ToolSaid },
+    Err { err: cf.BindingError },
 }
 
-priv fn run_tool(c: Ctx, client: str, name: str, a: std.json.Value) -> str needs { Db, Files, cf.Crypto, cf.Vars } fails { Refused, cf.BindingError } {
-    let ref = text_at(a, "project") ?? ""
-    let version: i64 = whole_number(value_at(a, "version") ?? std.json.Value.Null) ?? 0
-    match name {
-        "create_upload" => create_upload(c)?.done(),
-        "publish" => {
-            let p = publish(c, Publish { project: ref, files: list_at(a, "files") ?? [], mode: text_at(a, "mode") ?? "replace", visibility: text_at(a, "visibility") ?? "", title: text_at(a, "title"), slug_to: text_at(a, "slug"), client: client.clone() })?
-            with_warnings(c, summary(c, p.id)?, p.id)?
-        }
-        "list" => list_projects(c)?,
-        "create_view_link" => view_link(c, ref, text_at(a, "owner") ?? "", text_at(a, "path") ?? "", whole_number(value_at(a, "expires_in") ?? std.json.Value.Null))?.done(),
-        "read_file" => read_file(c, ref, text_at(a, "owner") ?? "", text_at(a, "path") ?? "", whole_number(value_at(a, "max_bytes") ?? std.json.Value.Null) ?? 200000, is_true(a, "include_base64"))?.done(),
-        "stats" => stats_json(c, ref, range_of(c.now, text_at(a, "range") ?? "", text_at(a, "from_date") ?? "", text_at(a, "to_date") ?? "")?, is_true(a, "daily") || value_at(a, "daily") is .None | .Some(.Null))?,
-        "list_versions" => list_versions(c, ref)?,
-        "restore_version" => {
-            let r = restore_by(c, ref, version, client)?
-            let o = summary(c, r.id)?
-            o.int("version", r.version)
-            o.int("restored_from", version)
-            with_warnings(c, o, r.id)?
-        }
-        "undo_restore" => {
-            let r = undo_restore(c, ref, version)?
-            let o = summary(c, r.id)?
-            o.int("version", r.version)
-            with_warnings(c, o, r.id)?
-        }
-        "keep_version" => {
-            let called = text_at(a, "name") ?? ""
-            keep_version(c, ref, version, called)?
-            let o = Obj.new()
-            o.int("version", version)
-            o.bool("kept", true)
-            o.maybe("name", one_line(called))
-            o.int("stored", stored(c.person)?)
-            o.int("stored_most", MAX_PERSON)
-            o.done()
-        }
-        "stop_keeping_version" => {
-            let gone = stop_keeping(c, ref, version)?
-            let o = Obj.new()
-            o.int("version", version)
-            o.bool("kept", false)
-            o.bool("deleted", gone)
-            o.text("message", if gone { "This version wasn't one of the last five, so it was deleted for good. It can't be restored." } else { "This version is one of the last five, so it stays until newer ones push it out." })
-            o.int("stored", stored(c.person)?)
-            o.int("stored_most", MAX_PERSON)
-            o.done()
-        }
-        "set_project" => {
-            let o = set_project(c, ref, text_at(a, "title"), text_at(a, "slug"))?
-            with_warnings(c, o, owned(c.person, ref)?.id)?
-        }
-        "set_visibility" => set_visibility(c, ref, text_at(a, "visibility") ?? "", texts_in(value_at(a, "allowlist") ?? std.json.Value.Null) ?? [])?.done(),
-        "get_profile" => profile_of(c)?,
-        "set_profile" => {
-            let ch = ProfileChange { display_name: text_at(a, "display_name"), bio: text_at(a, "bio"), project: text_at(a, "profile_project") }
-            if ch.display_name is .None && ch.bio is .None && ch.project is .None { fail Refused { why: "Pass display_name, bio, or profile_project to update." } }
-            update_profile(c, ch)?
-            profile_of(c)?
-        }
-        "delete" => {
-            let key = text_at(a, "confirm_token") ?? ""
-            if key.len() > 0 { return delete_project(c, ref, key)?.done() }
-            let p = owned(c.person, ref)?
-            let o = summary(c, p.id)?
-            o.text("confirm_token", delete_token(c, p.id)?)
-            o.bool("deleted", false)
-            o.done()
-        }
-        _ => fail Refused { why: "There is no such tool." },
-    }
-}
-
-/// What a person sees of their own public page.
-priv fn profile_of(c: Ctx) -> str needs { Db } fails { cf.BindingError } {
-    let r = Db.query("SELECT o.handle, o.display_name, o.bio, o.picture_key, p.id, p.slug, p.title FROM people o LEFT JOIN projects p ON p.id = o.profile_project AND p.visibility = 'public' WHERE o.id = ?", [int(c.person.id)])?[0].clone()
-    let root = c.root(r.text("handle"))
-    let picture = picture_path(r.text("picture_key"))
-    let o = Obj.new()
-    o.text("handle", r.text("handle"))
-    o.text("display_name", r.text("display_name"))
-    o.text("bio", r.text("bio"))
-    o.maybe("picture_url", if picture.len() > 0 { "$root${picture[1..]}" } else { "" })
-    o.text("profile_url", root)
-    o.text("profile_json_url", "${root}_profile.json")
-    if r.is_null("id") { o.raw("profile_project", "null") } else {
-        let p = Obj.new()
-        p.text("id", r.text("id"))
-        p.text("slug", r.text("slug"))
-        p.text("title", r.text("title"))
-        o.raw("profile_project", p.done())
-    }
-    let list: Vec<str> = []
-    for p in public_projects(c, c.person.id)? { list.push(card_json(p)) }
-    o.raw("projects", json_list(list))
-    o.done()
+pub enum ToolState {
+    Done,
+    Upload { name: str, sub: CreateUploadState },
+    Publish { ctx: Ctx, name: str, sub: PublishState },
+    PubSummary { ctx: Ctx, name: str, pid: str, version: i64, restored_from: i64, has_ver: bool, sub: ProjectOpState },
+    Warnings { obj: Obj },
+    ProjOp { ctx: Ctx, name: str, add_warnings: bool, sub: ProjectOpState },
+    HistOp { ctx: Ctx, name: str, version: i64, label: str, sub: HistoryOpState },
+    KeepStored { version: i64, label: str },
+    DropStored { version: i64, gone: bool },
+    SetProf { ctx: Ctx, name: str, sub: UpdateProfileState },
+    ProfOwner { ctx: Ctx },
+    ProfProjects { ctx: Ctx, row: cf.Row },
+    DelAskFind { ctx: Ctx, name: str, by_id: bool, raw_ref: str },
+    DelAskSummary { ctx: Ctx, name: str, pid: str, sub: ProjectOpState },
+    StatsFind { ctx: Ctx, name: str, by_id: bool, raw_ref: str, range: Range, each_day: bool },
+    StatsDaily { ctx: Ctx, project: Option<Project>, range: Range, each_day: bool },
+    StatsBefore { ctx: Ctx, project: Option<Project>, range: Range, each_day: bool, days: Vec<Day> },
+    StatsTopPages { ctx: Ctx, project: Project, range: Range, each_day: bool, days: Vec<Day>, before: Numbers },
+    StatsTopRefs { ctx: Ctx, project: Project, range: Range, each_day: bool, days: Vec<Day>, before: Numbers, pages: Vec<NameCount> },
+    StatsByProj { ctx: Ctx, range: Range, each_day: bool, days: Vec<Day>, before: Numbers },
 }
 
 priv fn numbers_json(n: Numbers) -> str { "{\"views\":${n.views},\"visits\":${n.visits}}" }
 
 priv fn day_json(d: Day) -> str { "{\"date\":\"${day_text(d.day)}\",\"views\":${d.views},\"visits\":${d.visits}}" }
 
-priv fn stats_json(c: Ctx, ref: str, r: Range, each_day: bool) -> str needs { Db } fails { Refused, cf.BindingError } {
-    let its: Option<Project> = if ref.len() > 0 { .Some(owned(c.person, ref)?) } else { .None }
-    let id: str = if its is .Some(p) { p.id.clone() } else { "" }
-    let days = daily(c.person, id, r)?
-    let now = total(days)
-    let before = total(daily(c.person, id, r.before())?)
-    let o = Obj.new()
-    if its is .Some(p) {
-        let about = Obj.new()
-        about.text("id", p.id)
-        about.text("slug", p.slug)
-        about.text("title", p.title)
-        about.text("visibility", if p.private { "private" } else { "public" })
-        o.raw("project", about.done())
+priv fn start_profile_of(ctx: Ctx) -> (ToolState, ToolStep) {
+    let q = cf.d1_query(1u32, "DB", "SELECT o.handle, o.display_name, o.bio, o.picture_key, p.id, p.slug, p.title FROM people o LEFT JOIN projects p ON p.id = o.profile_project AND p.visibility = 'public' WHERE o.id = ?", [int(ctx.person.id)])
+    (ToolState.ProfOwner { ctx: ctx.clone() }, ToolStep.Call { action: q })
+}
+
+priv fn finish_proj_op(ctx: Ctx, name: str, add_warnings: bool, move sub: ProjectOpState, st: ProjectOpStep) -> (ToolState, ToolStep) {
+    match st {
+        ProjectOpStep.Call { action } => (ToolState.ProjOp { ctx: ctx.clone(), name: name.clone(), add_warnings, sub: move sub }, ToolStep.Call { action: action.clone() }),
+        ProjectOpStep.Err { err } => (ToolState.Done, ToolStep.Err { err: err.clone() }),
+        ProjectOpStep.Refused { why } => (ToolState.Done, ToolStep.Done { said: tool_refused(name, why) }),
+        ProjectOpStep.DoneJson { json } => (ToolState.Done, ToolStep.Done { said: tool_ok_said(json) }),
+        ProjectOpStep.DoneObj { obj } => {
+            if add_warnings {
+                let id = text_at(parsed(obj.done()) ?? std.json.Value.Null, "id") ?? ""
+                return (ToolState.Warnings { obj: obj.clone() }, ToolStep.Call { action: hidden_by_query(ctx, id) })
+            }
+            (ToolState.Done, ToolStep.Done { said: tool_ok_said(obj.done()) })
+        },
+        _ => (ToolState.Done, ToolStep.Done { said: tool_ok_said("{}") }),
     }
-    o.raw("range", "{\"from\":\"${day_text(r.start)}\",\"to\":\"${day_text(r.end)}\",\"days\":${r.days()},\"timezone\":\"UTC\",\"today_partial\":${if r.end == r.today { "true" } else { "false" }}}")
-    o.raw("totals", numbers_json(now))
-    o.raw("previous", numbers_json(before))
-    o.raw("change", change(now.views, before.views))
-    o.raw("busiest_day", if busiest(days, r.today) is .Some(d) { day_json(d) } else { "null" })
-    let list: Vec<str> = []
-    if its is .Some(p) {
-        for g in top_pages(c.person, id, r, 10)? { list.push("{\"path\":${quoted(g.name)},\"views\":${g.views},\"visits\":${g.visits}}") }
-        o.raw("top_pages", json_list(list))
-        list = []
-        for h in top_referrers(c.person, id, r, 10)? { list.push("{\"host\":${if h.name.len() > 0 { quoted(h.name) } else { "null" }},\"visits\":${h.visits},\"views\":${h.views}}") }
-        o.raw("top_referrers", json_list(list))
-        o.text("stats_url", "${c.origin}/projects/${p.slug}/stats/")
-    } else {
-        for p in by_project(c.person, r)? {
-            let one = Obj.new()
-            one.text("id", p.id)
-            one.text("slug", p.slug)
-            one.text("title", p.title)
-            one.text("visibility", p.visibility)
-            one.int("views", p.views)
-            one.int("visits", p.visits)
-            one.raw("change", change(p.views, p.before))
-            list.push(one.done())
-        }
-        o.raw("projects", json_list(list))
+}
+
+priv fn finish_hist_op(ctx: Ctx, name: str, version: i64, label: str, move sub: HistoryOpState, st: HistoryOpStep) -> (ToolState, ToolStep) {
+    match st {
+        HistoryOpStep.Call { action } => (ToolState.HistOp { ctx: ctx.clone(), name: name.clone(), version, label: label.clone(), sub: move sub }, ToolStep.Call { action: action.clone() }),
+        HistoryOpStep.Err { err } => (ToolState.Done, ToolStep.Err { err: err.clone() }),
+        HistoryOpStep.Refused { why } => (ToolState.Done, ToolStep.Done { said: tool_refused(name, why) }),
+        HistoryOpStep.DoneJson { json } => (ToolState.Done, ToolStep.Done { said: tool_ok_said(json) }),
+        HistoryOpStep.DonePub { res } => {
+            let (ps, pst) = proj_summary_start(ctx.clone(), res.id.clone())
+            match pst {
+                ProjectOpStep.Call { action } => (ToolState.PubSummary { ctx: ctx.clone(), name: name.clone(), pid: res.id.clone(), version: res.version, restored_from: if name == "restore_version" { version } else { 0 }, has_ver: true, sub: ps }, ToolStep.Call { action: action.clone() }),
+                ProjectOpStep.Err { err } => (ToolState.Done, ToolStep.Err { err: err.clone() }),
+                ProjectOpStep.Refused { why } => (ToolState.Done, ToolStep.Done { said: tool_refused(name, why) }),
+                _ => (ToolState.Done, ToolStep.Done { said: tool_ok_said("{}") }),
+            }
+        },
+        HistoryOpStep.DoneBool { val } => (ToolState.DropStored { version, gone: val }, ToolStep.Call { action: stored_query(ctx.person) }),
+        HistoryOpStep.DoneEmpty => (ToolState.KeepStored { version, label: label.clone() }, ToolStep.Call { action: stored_query(ctx.person) }),
+        _ => (ToolState.Done, ToolStep.Done { said: tool_ok_said("{}") }),
     }
-    if each_day {
-        let rows: Vec<str> = []
-        for d in days { rows.push(day_json(d)) }
-        o.raw("daily", json_list(rows))
+}
+
+pub fn call_tool_start(c: Ctx, client: str, name: str, args: std.json.Value) -> (ToolState, ToolStep) {
+    let its: Option<Tool> = .None
+    for t in tools() { if t.name == name { its = .Some(t.clone()) } }
+    let .Some(t) = its else {
+        return (ToolState.Done, ToolStep.Done { said: trouble_with("Unknown tool: ${name[0..name.floor_char_boundary(if name.len() > 100 { 100 } else { name.len() })]}", "") })
     }
-    o.done()
+    if (try check_args(t, args)) is .Err(Refused { why }) {
+        return (ToolState.Done, ToolStep.Done { said: tool_refused(name, why) })
+    }
+    let ref_s = text_at(args, "project") ?? ""
+    let version: i64 = whole_number(value_at(args, "version") ?? std.json.Value.Null) ?? 0
+    match name {
+        "create_upload" => {
+            let (sub, act) = create_upload_start(c)
+            (ToolState.Upload { name: name.clone(), sub }, ToolStep.Call { action: act })
+        },
+        "publish" => {
+            let (sub, st) = publish_start(c.clone(), Publish { project: ref_s, files: list_at(args, "files") ?? [], mode: text_at(args, "mode") ?? "replace", visibility: text_at(args, "visibility") ?? "", title: text_at(args, "title"), slug_to: text_at(args, "slug"), client: client.clone() })
+            match st {
+                PublishStep.Call { action } => (ToolState.Publish { ctx: c.clone(), name: name.clone(), sub }, ToolStep.Call { action }),
+                PublishStep.Err { err } => (ToolState.Done, ToolStep.Err { err }),
+                PublishStep.Refused { why } => (ToolState.Done, ToolStep.Done { said: tool_refused(name, why) }),
+                PublishStep.Done { res } => {
+                    let (ps, pst) = proj_summary_start(c.clone(), res.id.clone())
+                    match pst {
+                        ProjectOpStep.Call { action } => (ToolState.PubSummary { ctx: c.clone(), name: name.clone(), pid: res.id, version: 0, restored_from: 0, has_ver: false, sub: ps }, ToolStep.Call { action }),
+                        ProjectOpStep.Err { err } => (ToolState.Done, ToolStep.Err { err }),
+                        ProjectOpStep.Refused { why } => (ToolState.Done, ToolStep.Done { said: tool_refused(name, why) }),
+                        _ => (ToolState.Done, ToolStep.Done { said: tool_ok_said("{}") }),
+                    }
+                },
+            }
+        },
+        "list" => {
+            let (sub, st) = proj_list_start(c.clone())
+            finish_proj_op(c, name, false, move sub, st)
+        },
+        "create_view_link" => {
+            let (sub, st) = proj_view_link_start(c.clone(), ref_s, text_at(args, "owner") ?? "", text_at(args, "path") ?? "", whole_number(value_at(args, "expires_in") ?? std.json.Value.Null))
+            finish_proj_op(c, name, false, move sub, st)
+        },
+        "read_file" => {
+            let (sub, st) = proj_read_file_start(c.clone(), ref_s, text_at(args, "owner") ?? "", text_at(args, "path") ?? "", whole_number(value_at(args, "max_bytes") ?? std.json.Value.Null) ?? 200000, is_true(args, "include_base64"))
+            finish_proj_op(c, name, false, move sub, st)
+        },
+        "stats" => {
+            let r = match try range_of(c.now, text_at(args, "range") ?? "", text_at(args, "from_date") ?? "", text_at(args, "to_date") ?? "") {
+                .Ok(x) => x,
+                .Err(Refused { why }) => return (ToolState.Done, ToolStep.Done { said: tool_refused(name, why) }),
+            }
+            let each_day = is_true(args, "daily") || value_at(args, "daily") is .None | .Some(.Null)
+            if ref_s.len() > 0 {
+                let (by_id, q) = match try find_project_query(c.person, ref_s) {
+                    .Ok(pair) => pair,
+                    .Err(Refused { why }) => return (ToolState.Done, ToolStep.Done { said: tool_refused(name, why) }),
+                }
+                return (ToolState.StatsFind { ctx: c.clone(), name: name.clone(), by_id, raw_ref: ref_s, range: r, each_day }, ToolStep.Call { action: q })
+            }
+            let q = daily_query(c.person, "", r)
+            (ToolState.StatsDaily { ctx: c.clone(), project: .None, range: r, each_day }, ToolStep.Call { action: q })
+        },
+        "list_versions" => {
+            let (sub, st) = hist_list_start(c.clone(), ref_s)
+            finish_hist_op(c, name, version, "", move sub, st)
+        },
+        "restore_version" => {
+            let (sub, st) = hist_restore_start(c.clone(), ref_s, version, client)
+            finish_hist_op(c, name, version, "", move sub, st)
+        },
+        "undo_restore" => {
+            let (sub, st) = hist_undo_start(c.clone(), ref_s, version)
+            finish_hist_op(c, name, version, "", move sub, st)
+        },
+        "keep_version" => {
+            let called = text_at(args, "name") ?? ""
+            let (sub, st) = hist_keep_start(c.clone(), ref_s, version, called.clone())
+            finish_hist_op(c, name, version, one_line(called), move sub, st)
+        },
+        "stop_keeping_version" => {
+            let (sub, st) = hist_stop_keeping_start(c.clone(), ref_s, version)
+            finish_hist_op(c, name, version, "", move sub, st)
+        },
+        "set_project" => {
+            let (sub, st) = proj_set_start(c.clone(), ref_s, text_at(args, "title"), text_at(args, "slug"))
+            finish_proj_op(c, name, true, move sub, st)
+        },
+        "set_visibility" => {
+            let (sub, st) = proj_set_vis_start(c.clone(), ref_s, text_at(args, "visibility") ?? "", texts_in(value_at(args, "allowlist") ?? std.json.Value.Null) ?? [])
+            finish_proj_op(c, name, false, move sub, st)
+        },
+        "get_profile" => start_profile_of(c),
+        "set_profile" => {
+            let ch = ProfileChange { display_name: text_at(args, "display_name"), bio: text_at(args, "bio"), project: text_at(args, "profile_project") }
+            if ch.display_name is .None && ch.bio is .None && ch.project is .None {
+                return (ToolState.Done, ToolStep.Done { said: tool_refused(name, "Pass display_name, bio, or profile_project to update.") })
+            }
+            let (sub, st) = update_profile_start(c.clone(), ch)
+            match st {
+                UpdateProfileStep.Call { action } => (ToolState.SetProf { ctx: c.clone(), name: name.clone(), sub }, ToolStep.Call { action }),
+                UpdateProfileStep.Err { err } => (ToolState.Done, ToolStep.Err { err }),
+                UpdateProfileStep.Refused { why } => (ToolState.Done, ToolStep.Done { said: tool_refused(name, why) }),
+                UpdateProfileStep.Done => start_profile_of(c),
+            }
+        },
+        "delete" => {
+            let key = text_at(args, "confirm_token") ?? ""
+            if key.len() > 0 {
+                let (sub, st) = proj_delete_start(c.clone(), ref_s, key)
+                return finish_proj_op(c, name, false, move sub, st)
+            }
+            let (by_id, q) = match try find_project_query(c.person, ref_s) {
+                .Ok(pair) => pair,
+                .Err(Refused { why }) => return (ToolState.Done, ToolStep.Done { said: tool_refused(name, why) }),
+            }
+            (ToolState.DelAskFind { ctx: c.clone(), name: name.clone(), by_id, raw_ref: ref_s }, ToolStep.Call { action: q })
+        },
+        _ => (ToolState.Done, ToolStep.Done { said: tool_refused(name, "There is no such tool.") }),
+    }
+}
+
+pub fn call_tool_step(move state: ToolState, status: u32, body: [u8]) -> (ToolState, ToolStep) {
+    match move state {
+        ToolState.Done => (ToolState.Done, ToolStep.Done { said: tool_ok_said("{}") }),
+        ToolState.Upload { name, sub } => {
+            let (ns, st) = create_upload_step(move sub, status, body)
+            match st {
+                CreateUploadStep.Call { action } => (ToolState.Upload { name, sub: ns }, ToolStep.Call { action }),
+                CreateUploadStep.Err { err } => (ToolState.Done, ToolStep.Err { err }),
+                CreateUploadStep.Refused { why } => (ToolState.Done, ToolStep.Done { said: tool_refused(name, why) }),
+                CreateUploadStep.Done { obj } => (ToolState.Done, ToolStep.Done { said: tool_ok_said(obj.done()) }),
+            }
+        },
+        ToolState.Publish { ctx, name, sub } => {
+            let (ns, st) = publish_step(move sub, status, body)
+            match st {
+                PublishStep.Call { action } => (ToolState.Publish { ctx, name, sub: ns }, ToolStep.Call { action }),
+                PublishStep.Err { err } => (ToolState.Done, ToolStep.Err { err }),
+                PublishStep.Refused { why } => (ToolState.Done, ToolStep.Done { said: tool_refused(name, why) }),
+                PublishStep.Done { res } => {
+                    let (ps, pst) = proj_summary_start(ctx.clone(), res.id.clone())
+                    match pst {
+                        ProjectOpStep.Call { action } => (ToolState.PubSummary { ctx, name, pid: res.id, version: 0, restored_from: 0, has_ver: false, sub: ps }, ToolStep.Call { action }),
+                        ProjectOpStep.Err { err } => (ToolState.Done, ToolStep.Err { err }),
+                        ProjectOpStep.Refused { why } => (ToolState.Done, ToolStep.Done { said: tool_refused(name, why) }),
+                        _ => (ToolState.Done, ToolStep.Done { said: tool_ok_said("{}") }),
+                    }
+                },
+            }
+        },
+        ToolState.PubSummary { ctx, name, pid, version, restored_from, has_ver, sub } => {
+            let (ns, st) = proj_op_step(move sub, status, body)
+            match st {
+                ProjectOpStep.Call { action } => (ToolState.PubSummary { ctx, name, pid, version, restored_from, has_ver, sub: ns }, ToolStep.Call { action }),
+                ProjectOpStep.Err { err } => (ToolState.Done, ToolStep.Err { err }),
+                ProjectOpStep.Refused { why } => (ToolState.Done, ToolStep.Done { said: tool_refused(name, why) }),
+                ProjectOpStep.DoneObj { obj } => {
+                    if has_ver { obj.int("version", version) }
+                    if restored_from > 0 { obj.int("restored_from", restored_from) }
+                    (ToolState.Warnings { obj }, ToolStep.Call { action: hidden_by_query(ctx, pid) })
+                },
+                _ => (ToolState.Done, ToolStep.Done { said: tool_ok_said("{}") }),
+            }
+        },
+        ToolState.Warnings { obj } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ToolState.Done, ToolStep.Err { err }),
+                .Ok(rows) => {
+                    let hidden = hidden_by_from_rows(rows)
+                    if hidden.len() > 0 { obj.raw("warnings", json_texts(hidden)) }
+                    (ToolState.Done, ToolStep.Done { said: tool_ok_said(obj.done()) })
+                },
+            }
+        },
+        ToolState.ProjOp { ctx, name, add_warnings, sub } => {
+            let (ns, st) = proj_op_step(move sub, status, body)
+            finish_proj_op(ctx, name, add_warnings, move ns, st)
+        },
+        ToolState.HistOp { ctx, name, version, label, sub } => {
+            let (ns, st) = hist_op_step(move sub, status, body)
+            finish_hist_op(ctx, name, version, label, move ns, st)
+        },
+        ToolState.KeepStored { version, label } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ToolState.Done, ToolStep.Err { err }),
+                .Ok(rows) => {
+                    let o = Obj.new()
+                    o.int("version", version)
+                    o.bool("kept", true)
+                    o.maybe("name", label)
+                    o.int("stored", rows[0].int("n"))
+                    o.int("stored_most", MAX_PERSON)
+                    (ToolState.Done, ToolStep.Done { said: tool_ok_said(o.done()) })
+                },
+            }
+        },
+        ToolState.DropStored { version, gone } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ToolState.Done, ToolStep.Err { err }),
+                .Ok(rows) => {
+                    let o = Obj.new()
+                    o.int("version", version)
+                    o.bool("kept", false)
+                    o.bool("deleted", gone)
+                    o.text("message", if gone { "This version wasn't one of the last five, so it was deleted for good. It can't be restored." } else { "This version is one of the last five, so it stays until newer ones push it out." })
+                    o.int("stored", rows[0].int("n"))
+                    o.int("stored_most", MAX_PERSON)
+                    (ToolState.Done, ToolStep.Done { said: tool_ok_said(o.done()) })
+                },
+            }
+        },
+        ToolState.SetProf { ctx, name, sub } => {
+            let (ns, st) = update_profile_step(move sub, status, body)
+            match st {
+                UpdateProfileStep.Call { action } => (ToolState.SetProf { ctx, name, sub: ns }, ToolStep.Call { action }),
+                UpdateProfileStep.Err { err } => (ToolState.Done, ToolStep.Err { err }),
+                UpdateProfileStep.Refused { why } => (ToolState.Done, ToolStep.Done { said: tool_refused(name, why) }),
+                UpdateProfileStep.Done => start_profile_of(ctx),
+            }
+        },
+        ToolState.ProfOwner { ctx } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ToolState.Done, ToolStep.Err { err }),
+                .Ok(rows) => {
+                    let q = public_projects_query(ctx.person.id)
+                    (ToolState.ProfProjects { ctx, row: rows[0].clone() }, ToolStep.Call { action: q })
+                },
+            }
+        },
+        ToolState.ProfProjects { ctx, row } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ToolState.Done, ToolStep.Err { err }),
+                .Ok(rows) => {
+                    let root = ctx.root(row.text("handle"))
+                    let picture = picture_path(row.text("picture_key"))
+                    let o = Obj.new()
+                    o.text("handle", row.text("handle"))
+                    o.text("display_name", row.text("display_name"))
+                    o.text("bio", row.text("bio"))
+                    o.maybe("picture_url", if picture.len() > 0 { "$root${picture[1..]}" } else { "" })
+                    o.text("profile_url", root)
+                    o.text("profile_json_url", "${root}_profile.json")
+                    if row.is_null("id") { o.raw("profile_project", "null") } else {
+                        let p = Obj.new()
+                        p.text("id", row.text("id"))
+                        p.text("slug", row.text("slug"))
+                        p.text("title", row.text("title"))
+                        o.raw("profile_project", p.done())
+                    }
+                    let list: Vec<str> = []
+                    for p in public_projects_from_rows(ctx, rows) { list.push(card_json(p)) }
+                    o.raw("projects", json_list(list))
+                    (ToolState.Done, ToolStep.Done { said: tool_ok_said(o.done()) })
+                },
+            }
+        },
+        ToolState.DelAskFind { ctx, name, by_id, raw_ref } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ToolState.Done, ToolStep.Err { err }),
+                .Ok(rows) => {
+                    if rows.len() != 1 {
+                        let why = if by_id { "No project with that id." } else { "No project named ${shown(to_label(raw_ref))}." }
+                        return (ToolState.Done, ToolStep.Done { said: tool_refused(name, why) })
+                    }
+                    let p = project_of(rows[0])
+                    let (ps, pst) = proj_summary_start(ctx.clone(), p.id.clone())
+                    match pst {
+                        ProjectOpStep.Call { action } => (ToolState.DelAskSummary { ctx, name, pid: p.id, sub: ps }, ToolStep.Call { action }),
+                        ProjectOpStep.Err { err } => (ToolState.Done, ToolStep.Err { err }),
+                        ProjectOpStep.Refused { why } => (ToolState.Done, ToolStep.Done { said: tool_refused(name, why) }),
+                        _ => (ToolState.Done, ToolStep.Done { said: tool_ok_said("{}") }),
+                    }
+                },
+            }
+        },
+        ToolState.DelAskSummary { ctx, name, pid, sub } => {
+            let (ns, st) = proj_op_step(move sub, status, body)
+            match st {
+                ProjectOpStep.Call { action } => (ToolState.DelAskSummary { ctx, name, pid, sub: ns }, ToolStep.Call { action }),
+                ProjectOpStep.Err { err } => (ToolState.Done, ToolStep.Err { err }),
+                ProjectOpStep.Refused { why } => (ToolState.Done, ToolStep.Done { said: tool_refused(name, why) }),
+                ProjectOpStep.DoneObj { obj } => {
+                    let tok = Obj.new()
+                    tok.int("u", ctx.person.id)
+                    tok.text("p", pid)
+                    obj.text("confirm_token", ctx.sign_token("delete", tok, ctx.now + DELETE_SECONDS))
+                    obj.bool("deleted", false)
+                    (ToolState.Done, ToolStep.Done { said: tool_ok_said(obj.done()) })
+                },
+                _ => (ToolState.Done, ToolStep.Done { said: tool_ok_said("{}") }),
+            }
+        },
+        ToolState.StatsFind { ctx, name, by_id, raw_ref, range, each_day } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ToolState.Done, ToolStep.Err { err }),
+                .Ok(rows) => {
+                    if rows.len() != 1 {
+                        let why = if by_id { "No project with that id." } else { "No project named ${shown(to_label(raw_ref))}." }
+                        return (ToolState.Done, ToolStep.Done { said: tool_refused(name, why) })
+                    }
+                    let p = project_of(rows[0])
+                    let q = daily_query(ctx.person, p.id.clone(), range)
+                    (ToolState.StatsDaily { ctx, project: .Some(p), range, each_day }, ToolStep.Call { action: q })
+                },
+            }
+        },
+        ToolState.StatsDaily { ctx, project, range, each_day } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ToolState.Done, ToolStep.Err { err }),
+                .Ok(rows) => {
+                    let days = daily_from_rows(range, rows)
+                    let id = if project is .Some(p) { p.id.clone() } else { "" }
+                    let q = daily_query(ctx.person, id, range.before())
+                    (ToolState.StatsBefore { ctx, project, range, each_day, days }, ToolStep.Call { action: q })
+                },
+            }
+        },
+        ToolState.StatsBefore { ctx, project, range, each_day, days } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ToolState.Done, ToolStep.Err { err }),
+                .Ok(rows) => {
+                    let before = total(daily_from_rows(range.before(), rows))
+                    if project is .Some(p) {
+                        let q = top_pages_query(ctx.person, p.id.clone(), range, 10)
+                        return (ToolState.StatsTopPages { ctx, project: p, range, each_day, days, before }, ToolStep.Call { action: q })
+                    }
+                    let q = by_project_query(ctx.person, range)
+                    (ToolState.StatsByProj { ctx, range, each_day, days, before }, ToolStep.Call { action: q })
+                },
+            }
+        },
+        ToolState.StatsTopPages { ctx, project, range, each_day, days, before } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ToolState.Done, ToolStep.Err { err }),
+                .Ok(rows) => {
+                    let pages = ranked_from_rows(rows)
+                    let q = top_referrers_query(ctx.person, project.id.clone(), range, 10)
+                    (ToolState.StatsTopRefs { ctx, project, range, each_day, days, before, pages }, ToolStep.Call { action: q })
+                },
+            }
+        },
+        ToolState.StatsTopRefs { ctx, project, range, each_day, days, before, pages } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ToolState.Done, ToolStep.Err { err }),
+                .Ok(rows) => {
+                    let refs = ranked_from_rows(rows)
+                    let now = total(days)
+                    let o = Obj.new()
+                    let about = Obj.new()
+                    about.text("id", project.id)
+                    about.text("slug", project.slug)
+                    about.text("title", project.title)
+                    about.text("visibility", if project.private { "private" } else { "public" })
+                    o.raw("project", about.done())
+                    o.raw("range", "{\"from\":\"${day_text(range.start)}\",\"to\":\"${day_text(range.end)}\",\"days\":${range.days()},\"timezone\":\"UTC\",\"today_partial\":${if range.end == range.today { "true" } else { "false" }}}")
+                    o.raw("totals", numbers_json(now))
+                    o.raw("previous", numbers_json(before))
+                    o.raw("change", change(now.views, before.views))
+                    o.raw("busiest_day", if busiest(days, range.today) is .Some(d) { day_json(d) } else { "null" })
+                    let list: Vec<str> = []
+                    for g in pages { list.push("{\"path\":${quoted(g.name)},\"views\":${g.views},\"visits\":${g.visits}}") }
+                    o.raw("top_pages", json_list(list))
+                    let rlist: Vec<str> = []
+                    for h in refs { rlist.push("{\"host\":${if h.name.len() > 0 { quoted(h.name) } else { "null" }},\"visits\":${h.visits},\"views\":${h.views}}") }
+                    o.raw("top_referrers", json_list(rlist))
+                    o.text("stats_url", "${ctx.origin}/projects/${project.slug}/stats/")
+                    if each_day {
+                        let drows: Vec<str> = []
+                        for d in days { drows.push(day_json(d)) }
+                        o.raw("daily", json_list(drows))
+                    }
+                    (ToolState.Done, ToolStep.Done { said: tool_ok_said(o.done()) })
+                },
+            }
+        },
+        ToolState.StatsByProj { ctx, range, each_day, days, before } => {
+            let _ = ctx
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ToolState.Done, ToolStep.Err { err }),
+                .Ok(rows) => {
+                    let now = total(days)
+                    let o = Obj.new()
+                    o.raw("range", "{\"from\":\"${day_text(range.start)}\",\"to\":\"${day_text(range.end)}\",\"days\":${range.days()},\"timezone\":\"UTC\",\"today_partial\":${if range.end == range.today { "true" } else { "false" }}}")
+                    o.raw("totals", numbers_json(now))
+                    o.raw("previous", numbers_json(before))
+                    o.raw("change", change(now.views, before.views))
+                    o.raw("busiest_day", if busiest(days, range.today) is .Some(d) { day_json(d) } else { "null" })
+                    let list: Vec<str> = []
+                    for p in by_project_from_rows(rows) {
+                        let one = Obj.new()
+                        one.text("id", p.id)
+                        one.text("slug", p.slug)
+                        one.text("title", p.title)
+                        one.text("visibility", p.visibility)
+                        one.int("views", p.views)
+                        one.int("visits", p.visits)
+                        one.raw("change", change(p.views, p.before))
+                        list.push(one.done())
+                    }
+                    o.raw("projects", json_list(list))
+                    if each_day {
+                        let drows: Vec<str> = []
+                        for d in days { drows.push(day_json(d)) }
+                        o.raw("daily", json_list(drows))
+                    }
+                    (ToolState.Done, ToolStep.Done { said: tool_ok_said(o.done()) })
+                },
+            }
+        },
+    }
 }
