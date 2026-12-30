@@ -7,91 +7,33 @@ const SLACK: i64 = 60
 
 priv fn trip_cookie(c: Ctx) -> str { host_cookie(c, "vpages_trip") }
 
-/// Reads JSON from the sign-in server.
-priv fn ask(req: cf.Request) -> std.json.Value needs { cf.Fetch } fails { Refused, cf.BindingError } {
-    let res = cf.Fetch.send(req)?
-    if res.status != 200 { fail Refused { why: "${req.url} answered ${res.status}" } }
-    let .Some(v) = parsed(res.text_body()) else { fail Refused { why: "${req.url} didn't answer in JSON" } }
-    v
+pub struct OidcServer { pub issuer: str, pub authorize: str, pub token: str, pub userinfo: str, pub jwks: str }
+
+priv fn parse_oidc_server(issuer: str, v: std.json.Value) -> Result<OidcServer, Refused> {
+    if text_at(v, "issuer") != .Some(issuer.clone()) { return .Err(Refused { why: "the sign-in server says it is another one" }) }
+    let s = OidcServer { issuer: issuer.clone(), authorize: text_at(v, "authorization_endpoint") ?? "", token: text_at(v, "token_endpoint") ?? "", userinfo: text_at(v, "userinfo_endpoint") ?? "", jwks: text_at(v, "jwks_uri") ?? "" }
+    let start: str = if issuer.starts_with("https://") { "https://" } else { "http" }
+    for u in [s.authorize.clone(), s.token.clone(), s.userinfo.clone(), s.jwks.clone()] {
+        if !u.starts_with(start) { return .Err(Refused { why: "the sign-in server has an address that isn't https" }) }
+    }
+    .Ok(s)
 }
 
-priv struct Server { issuer: str, authorize: str, token: str, userinfo: str, jwks: str }
-
-priv fn server() -> Server needs { cf.Fetch, cf.Vars } fails { Refused, cf.BindingError } {
-    let issuer = cf.Vars.get("ISSUER") ?? ""
-    let v = ask(cf.Request { url: "$issuer/.well-known/openid-configuration" })?
-    if text_at(v, "issuer") != .Some(issuer.clone()) { fail Refused { why: "the sign-in server says it is another one" } }
-    let s = Server { issuer: issuer.clone(), authorize: text_at(v, "authorization_endpoint") ?? "", token: text_at(v, "token_endpoint") ?? "", userinfo: text_at(v, "userinfo_endpoint") ?? "", jwks: text_at(v, "jwks_uri") ?? "" }
-    let start: str = if issuer.starts_with("https://") { "https://" } else { "http" }
-    for u in [s.authorize.clone(), s.token.clone(), s.userinfo.clone(), s.jwks.clone()] { if !u.starts_with(start) { fail Refused { why: "the sign-in server has an address that isn't https" } } }
-    s
+priv fn parse_fetch_json(url: str, status: u32, body: [u8]) -> Result<std.json.Value, Refused> {
+    match cf.parse_fetch(status, body) {
+        .Err(err) => .Err(Refused { why: err.reason }),
+        .Ok(res) => {
+            if res.status != 200 { return .Err(Refused { why: "$url answered ${res.status}" }) }
+            let .Some(v) = parsed(res.text_body()) else { return .Err(Refused { why: "$url didn't answer in JSON" }) }
+            .Ok(v)
+        },
+    }
 }
 
 priv fn trouble(c: Ctx, why: str) -> cf.Response {
     let res = say(c, 502, "Signing in didn't work", "Nothing is wrong with your account. Try again in a moment.", "/login/", "Try again")
     res.log = "sign-in: $why"
     res
-}
-
-/// Off to the sign-in server. What has to be the same when they come back goes into a sealed cookie.
-pub fn login(c: Ctx) -> cf.Response needs { cf.Fetch, cf.Crypto, cf.Vars } fails { cf.BindingError } {
-    let back = safe_back(c.req.query("next") ?? "/")
-    if c.signed_in() { return go(back) }
-    let s = server() catch {
-        Refused { why } => return trouble(c, why),
-        cf.BindingError { reason, .. } => return trouble(c, reason),
-    }
-    let state = new_secret()?
-    let nonce = new_secret()?
-    let verifier = new_secret()?
-    let o = Obj.new()
-    o.text("state", state)
-    o.text("nonce", nonce)
-    o.text("verifier", verifier)
-    o.text("back", back)
-    o.int("exp", c.now + TRIP_SECONDS)
-    let mark: str = if s.authorize.contains("?") { "&" } else { "?" }
-    let res = go("${s.authorize}${mark}response_type=code&client_id=${cf.url_encode(cf.Vars.get("OIDC_CLIENT_ID") ?? "")}&redirect_uri=${cf.url_encode("${c.origin}/login/callback")}&scope=openid%20profile%20email&state=$state&nonce=$nonce&code_challenge=${hash(verifier)?}&code_challenge_method=S256")
-    res.headers.add("set-cookie", cookie(trip_cookie(c), sealed("trip", o.done())?, "/", TRIP_SECONDS, c.secure()))
-    no_store(mut res)
-    res
-}
-
-/// Checks an ID token as OpenID Connect Core 3.1.3.7 says, and gives its `sub`.
-pub fn check_id_token(jwt: str, keys: std.json.Value, issuer: str, client: str, nonce: str, now: i64) -> str needs { cf.Crypto } fails { Refused, cf.BindingError } {
-    let parts = jwt.split(".")
-    if parts.len() != 3 || jwt.len() > 20000 { fail Refused { why: "the ID token isn't one" } }
-    let head = parsed(std.text.from_utf8_lossy(unb64(parts[0]) ?? [])) ?? std.json.Value.Null
-    // The only one we take. Never what the token would like.
-    if text_at(head, "alg") != .Some("RS256") { fail Refused { why: "the ID token isn't signed with RS256" } }
-    let kid = text_at(head, "kid")
-    let found: Vec<str> = []
-    for k in list_at(keys, "keys") ?? [] {
-        if text_at(k, "kty") != .Some("RSA") || (text_at(k, "use") ?? "sig") != "sig" || (text_at(k, "alg") ?? "RS256") != "RS256" { continue }
-        if kid is .Some(id) { if text_at(k, "kid") != .Some(id.clone()) { continue } }
-        let o = Obj.new()
-        o.text("kty", "RSA")
-        o.text("n", text_at(k, "n") ?? "")
-        o.text("e", text_at(k, "e") ?? "")
-        found.push(o.done())
-    }
-    if found.len() != 1 { fail Refused { why: "the ID token is signed with a key the server doesn't list" } }
-    let .Some(sig) = unb64(parts[2]) else { fail Refused { why: "the ID token has no signature" } }
-    if !cf.verify("RS256", found[0], sig, std.bytes.of_str("${parts[0]}.${parts[1]}"))? { fail Refused { why: "the ID token's signature is wrong" } }
-    let v = parsed(std.text.from_utf8_lossy(unb64(parts[1]) ?? [])) ?? std.json.Value.Null
-    if text_at(v, "iss") != .Some(issuer.clone()) { fail Refused { why: "the ID token is from another server" } }
-    let ours = text_at(v, "aud") == .Some(client.clone())
-    if list_at(v, "aud") is .Some(list) {
-        for a in list { if a is .Str { value } { if value == client { ours = true } } }
-        if list.len() > 1 && text_at(v, "azp") != .Some(client.clone()) { ours = false }
-    }
-    if !ours || (text_at(v, "azp") ?? client) != client { fail Refused { why: "the ID token is for another app" } }
-    if (int_at(v, "exp") ?? 0) <= now - SLACK { fail Refused { why: "the ID token is too old" } }
-    if (int_at(v, "iat") ?? 0) > now + SLACK { fail Refused { why: "the ID token is from the future" } }
-    if nonce.len() == 0 || text_at(v, "nonce") != .Some(nonce.clone()) { fail Refused { why: "the ID token is for another sign-in" } }
-    let sub = text_at(v, "sub") ?? ""
-    if sub.len() == 0 || sub.len() > 255 { fail Refused { why: "the ID token doesn't say who it is" } }
-    sub
 }
 
 /// What the sign-in server says about someone. An email only counts when it says that it is theirs.
@@ -104,81 +46,423 @@ pub fn claims_of(sub: str, v: std.json.Value) -> Claims {
     Claims { sub: sub.clone(), username: text_at(v, "preferred_username") ?? "", name: name[0..name.floor_char_boundary(if name.len() > 300 { 300 } else { name.len() })].clone(), email }
 }
 
-/// The person this is, new or known, or nothing when they are locked out.
-pub fn person_for(c: Ctx, who: Claims) -> Option<i64> needs { Db, cf.Crypto } fails { Refused, cf.BindingError } {
-    let known: str = "UPDATE people SET email = CASE WHEN ?2 != '' THEN ?2 ELSE email END, name = CASE WHEN ?3 != '' THEN ?3 ELSE name END WHERE sub = ?1 RETURNING id, off"
-    let existing = Db.query(known, [text(who.sub.clone()), text(who.email.clone()), text(who.name.clone())])?
-    if existing.len() == 1 { return if existing[0].int("off") == 1 { .None } else { .Some(existing[0].int("id")) } }
-    // A verified email may link once to exactly one account that has no Antigen link yet.
-    if who.email.len() > 0 {
-        let same = Db.query("SELECT id, off, sub FROM people WHERE lower(email) = ? AND email != '' ORDER BY id", [text(who.email.clone())])?
-        if same.len() > 0 {
-            let unlinked = Db.query("SELECT id, off FROM people WHERE lower(email) = ?1 AND email != '' AND (sub IS NULL OR sub = '') ORDER BY id", [text(who.email.clone())])?
-            if same.len() == 1 && unlinked.len() == 1 {
-                // The UPDATE only wins while the account is still unlinked, so two first sign-ins cannot both link it.
-                let linked = Db.query("UPDATE people SET sub = ?2, email = CASE WHEN ?3 != '' THEN ?3 ELSE email END, name = CASE WHEN ?4 != '' THEN ?4 ELSE name END WHERE id = ?1 AND (sub IS NULL OR sub = '') RETURNING id, off", [
-                    int(unlinked[0].int("id")), text(who.sub.clone()), text(who.email.clone()), text(who.name.clone()),
-                ])?
-                if linked.len() == 1 { return if linked[0].int("off") == 1 { .None } else { .Some(linked[0].int("id")) } }
+/// Pure part of ID token check before RS256 signature verification.
+priv struct PendingJwt { jwk: str, sig: Vec<u8>, signing_input: Vec<u8>, payload: std.json.Value }
+
+priv fn prepare_id_token(jwt: str, keys: std.json.Value) -> Result<PendingJwt, Refused> {
+    let parts = jwt.split(".")
+    if parts.len() != 3 || jwt.len() > 20000 { return .Err(Refused { why: "the ID token isn't one" }) }
+    let head = parsed(std.text.from_utf8_lossy(unb64(parts[0]) ?? [])) ?? std.json.Value.Null
+    if text_at(head, "alg") != .Some("RS256") { return .Err(Refused { why: "the ID token isn't signed with RS256" }) }
+    let kid = text_at(head, "kid")
+    let found: Vec<str> = []
+    for k in list_at(keys, "keys") ?? [] {
+        if text_at(k, "kty") != .Some("RSA") || (text_at(k, "use") ?? "sig") != "sig" || (text_at(k, "alg") ?? "RS256") != "RS256" { continue }
+        if kid is .Some(id) { if text_at(k, "kid") != .Some(id.clone()) { continue } }
+        let o = Obj.new()
+        o.text("kty", "RSA")
+        o.text("n", text_at(k, "n") ?? "")
+        o.text("e", text_at(k, "e") ?? "")
+        found.push(o.done())
+    }
+    if found.len() != 1 { return .Err(Refused { why: "the ID token is signed with a key the server doesn't list" }) }
+    let .Some(sig) = unb64(parts[2]) else { return .Err(Refused { why: "the ID token has no signature" }) }
+    let payload = parsed(std.text.from_utf8_lossy(unb64(parts[1]) ?? [])) ?? std.json.Value.Null
+    .Ok(PendingJwt { jwk: found[0].clone(), sig, signing_input: std.bytes.of_str("${parts[0]}.${parts[1]}"), payload })
+}
+
+priv fn validate_id_token_claims(v: std.json.Value, issuer: str, client: str, nonce: str, now: i64) -> Result<str, Refused> {
+    if text_at(v, "iss") != .Some(issuer.clone()) { return .Err(Refused { why: "the ID token is from another server" }) }
+    let ours = text_at(v, "aud") == .Some(client.clone())
+    if list_at(v, "aud") is .Some(list) {
+        for a in list { if a is .Str { value } { if value == client { ours = true } } }
+        if list.len() > 1 && text_at(v, "azp") != .Some(client.clone()) { ours = false }
+    }
+    if !ours || (text_at(v, "azp") ?? client) != client { return .Err(Refused { why: "the ID token is for another app" }) }
+    if (int_at(v, "exp") ?? 0) <= now - SLACK { return .Err(Refused { why: "the ID token is too old" }) }
+    if (int_at(v, "iat") ?? 0) > now + SLACK { return .Err(Refused { why: "the ID token is from the future" }) }
+    if nonce.len() == 0 || text_at(v, "nonce") != .Some(nonce.clone()) { return .Err(Refused { why: "the ID token is for another sign-in" }) }
+    let sub = text_at(v, "sub") ?? ""
+    if sub.len() == 0 || sub.len() > 255 { return .Err(Refused { why: "the ID token doesn't say who it is" }) }
+    .Ok(sub)
+}
+
+// --- Reusable sub-machine: person_for ---
+
+const KNOWN_PERSON_SQL: str = "UPDATE people SET email = CASE WHEN ?2 != '' THEN ?2 ELSE email END, name = CASE WHEN ?3 != '' THEN ?3 ELSE name END WHERE sub = ?1 RETURNING id, off"
+
+pub enum PersonForStep {
+    Call { action: web.worker.Response },
+    Done { id: Option<i64> },
+    Refused { why: str },
+    Err { err: cf.BindingError },
+}
+
+pub enum PersonForState {
+    Done,
+    Existing { ctx: Ctx, who: Claims },
+    SameEmail { ctx: Ctx, who: Claims },
+    UnlinkedEmail { ctx: Ctx, who: Claims, same_len: u64 },
+    LinkUpdate { ctx: Ctx, who: Claims },
+    TryHandleKnown { ctx: Ctx, who: Claims, handles: Vec<str>, idx: u64 },
+    TryHandleInsert { ctx: Ctx, who: Claims, handles: Vec<str>, idx: u64 },
+    FinalKnown,
+}
+
+pub fn person_for_start(ctx: Ctx, who: Claims) -> (PersonForState, web.worker.Response) {
+    let q = cf.d1_query(1u32, "DB", KNOWN_PERSON_SQL, [text(who.sub.clone()), text(who.email.clone()), text(who.name.clone())])
+    (PersonForState.Existing { ctx: ctx.clone(), who: who.clone() }, q)
+}
+
+priv fn start_handles(ctx: Ctx, who: Claims) -> (PersonForState, PersonForStep) {
+    let handles = handles_for(who.username.clone(), who.email.clone(), who.sub.clone())
+    if handles.len() == 0 {
+        let q = cf.d1_query(1u32, "DB", KNOWN_PERSON_SQL, [text(who.sub.clone()), text(who.email.clone()), text(who.name.clone())])
+        return (PersonForState.FinalKnown, PersonForStep.Call { action: q })
+    }
+    let q = cf.d1_query(1u32, "DB", KNOWN_PERSON_SQL, [text(who.sub.clone()), text(who.email.clone()), text(who.name.clone())])
+    (PersonForState.TryHandleKnown { ctx: ctx.clone(), who: who.clone(), handles, idx: 0 }, PersonForStep.Call { action: q })
+}
+
+pub fn person_for_step(move state: PersonForState, status: u32, body: [u8]) -> (PersonForState, PersonForStep) {
+    match move state {
+        PersonForState.Done => (PersonForState.Done, PersonForStep.Done { id: .None }),
+        PersonForState.Existing { ctx, who } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (PersonForState.Done, PersonForStep.Err { err }),
+                .Ok(existing) => {
+                    if existing.len() == 1 {
+                        let res: Option<i64> = if existing[0].int("off") == 1 { .None } else { .Some(existing[0].int("id")) }
+                        return (PersonForState.Done, PersonForStep.Done { id: res })
+                    }
+                    if who.email.len() > 0 {
+                        let q = cf.d1_query(1u32, "DB", "SELECT id, off, sub FROM people WHERE lower(email) = ? AND email != '' ORDER BY id", [text(who.email.clone())])
+                        return (PersonForState.SameEmail { ctx, who }, PersonForStep.Call { action: q })
+                    }
+                    start_handles(ctx, who)
+                },
             }
-            fail Refused { why: "An account with this email is already linked to another sign-in, or more than one account uses it. An admin has to link the accounts." }
-        }
-    }
-    for handle in handles_for(who.username.clone(), who.email.clone(), who.sub.clone())? {
-        let rows = Db.query(known, [text(who.sub.clone()), text(who.email.clone()), text(who.name.clone())])?
-        if rows.len() == 1 { return if rows[0].int("off") == 1 { .None } else { .Some(rows[0].int("id")) } }
-        // A name that someone on the waitlist has confirmed is theirs.
-        let made = Db.query("INSERT OR IGNORE INTO people (sub, handle, email, name, made_at) SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM waitlist WHERE username = ?2 AND confirmed_at > 0 AND lower(email) != ?3) RETURNING id", [text(who.sub.clone()), text(handle), text(who.email.clone()), text(who.name.clone()), int(c.now)])?
-        if made.len() == 1 { return .Some(made[0].int("id")) }
-    }
-    let rows = Db.query(known, [text(who.sub.clone()), text(who.email.clone()), text(who.name.clone())])?
-    if rows.len() == 1 { return if rows[0].int("off") == 1 { .None } else { .Some(rows[0].int("id")) } }
-    fail cf.BindingError { binding: "DB", reason: "no free handle for a new person" }
-}
-
-/// Back from the sign-in server.
-pub fn callback(c: Ctx) -> cf.Response needs { Db, cf.Fetch, cf.Crypto, cf.Vars } fails { cf.BindingError } {
-    let res = come_back(c) catch {
-        Refused { why } => {
-            if why.starts_with("An account with this email") { say(c, 403, "Can't sign in", why, "/login/", "Try again") }
-            else { trouble(c, why) }
         },
-        cf.BindingError { binding, reason } => { if binding == "fetch" { trouble(c, reason) } else { fail cf.BindingError { binding: binding.clone(), reason: reason.clone() } } }
+        PersonForState.SameEmail { ctx, who } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (PersonForState.Done, PersonForStep.Err { err }),
+                .Ok(same) => {
+                    if same.len() == 0 { return start_handles(ctx, who) }
+                    let q = cf.d1_query(1u32, "DB", "SELECT id, off FROM people WHERE lower(email) = ?1 AND email != '' AND (sub IS NULL OR sub = '') ORDER BY id", [text(who.email.clone())])
+                    (PersonForState.UnlinkedEmail { ctx, who, same_len: same.len() }, PersonForStep.Call { action: q })
+                },
+            }
+        },
+        PersonForState.UnlinkedEmail { ctx, who, same_len } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (PersonForState.Done, PersonForStep.Err { err }),
+                .Ok(unlinked) => {
+                    if same_len == 1 && unlinked.len() == 1 {
+                        let q = cf.d1_query(1u32, "DB", "UPDATE people SET sub = ?2, email = CASE WHEN ?3 != '' THEN ?3 ELSE email END, name = CASE WHEN ?4 != '' THEN ?4 ELSE name END WHERE id = ?1 AND (sub IS NULL OR sub = '') RETURNING id, off",
+                            [int(unlinked[0].int("id")), text(who.sub.clone()), text(who.email.clone()), text(who.name.clone())])
+                        return (PersonForState.LinkUpdate { ctx, who }, PersonForStep.Call { action: q })
+                    }
+                    (PersonForState.Done, PersonForStep.Refused { why: "An account with this email is already linked to another sign-in, or more than one account uses it. An admin has to link the accounts." })
+                },
+            }
+        },
+        PersonForState.LinkUpdate { ctx, who } => {
+            let _ = (ctx, who)
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (PersonForState.Done, PersonForStep.Err { err }),
+                .Ok(linked) => {
+                    if linked.len() == 1 {
+                        let res: Option<i64> = if linked[0].int("off") == 1 { .None } else { .Some(linked[0].int("id")) }
+                        return (PersonForState.Done, PersonForStep.Done { id: res })
+                    }
+                    (PersonForState.Done, PersonForStep.Refused { why: "An account with this email is already linked to another sign-in, or more than one account uses it. An admin has to link the accounts." })
+                },
+            }
+        },
+        PersonForState.TryHandleKnown { ctx, who, handles, idx } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (PersonForState.Done, PersonForStep.Err { err }),
+                .Ok(rows) => {
+                    if rows.len() == 1 {
+                        let res: Option<i64> = if rows[0].int("off") == 1 { .None } else { .Some(rows[0].int("id")) }
+                        return (PersonForState.Done, PersonForStep.Done { id: res })
+                    }
+                    let q = cf.d1_query(1u32, "DB", "INSERT OR IGNORE INTO people (sub, handle, email, name, made_at) SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM waitlist WHERE username = ?2 AND confirmed_at > 0 AND lower(email) != ?3) RETURNING id",
+                        [text(who.sub.clone()), text(handles[idx].clone()), text(who.email.clone()), text(who.name.clone()), int(ctx.now)])
+                    (PersonForState.TryHandleInsert { ctx, who, handles, idx }, PersonForStep.Call { action: q })
+                },
+            }
+        },
+        PersonForState.TryHandleInsert { ctx, who, handles, idx } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (PersonForState.Done, PersonForStep.Err { err }),
+                .Ok(made) => {
+                    if made.len() == 1 { return (PersonForState.Done, PersonForStep.Done { id: .Some(made[0].int("id")) }) }
+                    let next = idx + 1
+                    let q = cf.d1_query(1u32, "DB", KNOWN_PERSON_SQL, [text(who.sub.clone()), text(who.email.clone()), text(who.name.clone())])
+                    if next < handles.len() {
+                        return (PersonForState.TryHandleKnown { ctx, who, handles, idx: next }, PersonForStep.Call { action: q })
+                    }
+                    (PersonForState.FinalKnown, PersonForStep.Call { action: q })
+                },
+            }
+        },
+        PersonForState.FinalKnown => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (PersonForState.Done, PersonForStep.Err { err }),
+                .Ok(rows) => {
+                    if rows.len() == 1 {
+                        let res: Option<i64> = if rows[0].int("off") == 1 { .None } else { .Some(rows[0].int("id")) }
+                        return (PersonForState.Done, PersonForStep.Done { id: res })
+                    }
+                    (PersonForState.Done, PersonForStep.Err { err: cf.BindingError { binding: "DB", reason: "no free handle for a new person" } })
+                },
+            }
+        },
     }
-    // Whatever came of it, it can't be used again.
-    res.headers.add("set-cookie", cookie(trip_cookie(c), "", "/", 0, c.secure()))
+}
+
+// --- Route sub-machine: /login/, /login/callback, /logout/ ---
+
+pub enum SigninState {
+    Done,
+    LoginVarIssuer { ctx: Ctx, back: str },
+    LoginFetchDisc { ctx: Ctx, back: str, issuer: str },
+    LoginVarClient { ctx: Ctx, back: str, srv: OidcServer },
+    LoginRand { ctx: Ctx, back: str, srv: OidcServer, client: str },
+    LoginSeal { ctx: Ctx, res: cf.Response },
+    CbOpenTrip { ctx: Ctx },
+    CbVarIssuer { ctx: Ctx, trip: std.json.Value },
+    CbFetchDisc { ctx: Ctx, trip: std.json.Value, issuer: str },
+    CbVarClient { ctx: Ctx, trip: std.json.Value, srv: OidcServer },
+    CbVarSecret { ctx: Ctx, trip: std.json.Value, srv: OidcServer, client: str },
+    CbFetchToken { ctx: Ctx, trip: std.json.Value, srv: OidcServer, client: str },
+    CbFetchJwks { ctx: Ctx, trip: std.json.Value, srv: OidcServer, client: str, id_token: str, access_token: str },
+    CbVerifyJwt { ctx: Ctx, trip: std.json.Value, srv: OidcServer, client: str, access_token: str, payload: std.json.Value },
+    CbFetchUserinfo { ctx: Ctx, trip: std.json.Value, sub: str },
+    CbPersonFor { ctx: Ctx, back: str, sub: PersonForState },
+    CbBeginSession { ctx: Ctx, sub: BeginSessionState },
+    LogoutDel { ctx: Ctx },
+}
+
+priv fn cb_finish(ctx: Ctx, res_in: cf.Response) -> (SigninState, Step) {
+    let res = res_in.clone()
+    res.headers.add("set-cookie", cookie(trip_cookie(ctx), "", "/", 0, ctx.secure()))
     no_store(mut res)
-    res
+    (SigninState.Done, step_reply(res))
 }
 
-priv fn come_back(c: Ctx) -> cf.Response needs { Db, cf.Fetch, cf.Crypto, cf.Vars } fails { Refused, cf.BindingError } {
-    let trip = parsed(unsealed("trip", c.req.cookie(trip_cookie(c)) ?? "")? ?? "") ?? std.json.Value.Null
-    let state = text_at(trip, "state") ?? ""
-    if state.len() == 0 || (int_at(trip, "exp") ?? 0) <= c.now || c.req.query("state") != .Some(state) { return say(c, 400, "That sign-in is over", "It took too long, or it was started in another window.", "/login/", "Sign in again") }
-    if c.req.query("error") is .Some(_) { return say(c, 403, "You're not signed in", "The sign-in was stopped before it was done.", "/login/", "Try again") }
-    let s = server()?
-    // Which server the code is from, where servers say so (RFC 9207).
-    if (c.req.query("iss") ?? s.issuer) != s.issuer { fail Refused { why: "the answer is from another server" } }
-    let client = cf.Vars.get("OIDC_CLIENT_ID") ?? ""
-    let headers = cf.Headers.new()
-    headers.set("content-type", "application/x-www-form-urlencoded")
-    headers.set("accept", "application/json")
-    let form = "grant_type=authorization_code&code=${cf.url_encode(c.req.query("code") ?? "")}&redirect_uri=${cf.url_encode("${c.origin}/login/callback")}&client_id=${cf.url_encode(client)}&client_secret=${cf.url_encode(cf.Vars.get("OIDC_CLIENT_SECRET") ?? "")}&code_verifier=${text_at(trip, "verifier") ?? ""}"
-    let given = ask(cf.Request { method: "POST", url: s.token.clone(), headers, body: std.bytes.of_str(form) })?
-    let sub = check_id_token(text_at(given, "id_token") ?? "", ask(cf.Request { url: s.jwks.clone() })?, s.issuer, client, text_at(trip, "nonce") ?? "", c.now)?
-    let bearer = cf.Headers.new()
-    bearer.set("authorization", "Bearer ${text_at(given, "access_token") ?? ""}")
-    let about = ask(cf.Request { url: s.userinfo.clone(), headers: bearer })?
-    if text_at(about, "sub") != .Some(sub.clone()) { fail Refused { why: "/userinfo is about someone else" } }
-    let res = go(safe_back(text_at(trip, "back") ?? "/"))
-    if person_for(c, claims_of(sub, about))? is .Some(id) { if begin_session(c, mut res, id)? { return res } }
-    say(c, 403, "This account is locked", "If you think that's a mistake, write to whoever runs this site.", "", "")
+priv fn cb_refused(ctx: Ctx, why: str) -> (SigninState, Step) {
+    let res = if why.starts_with("An account with this email") { say(ctx, 403, "Can't sign in", why, "/login/", "Try again") } else { trouble(ctx, why) }
+    cb_finish(ctx, res)
 }
 
-pub fn logout(c: Ctx) -> cf.Response needs { Db } fails { Stop, cf.BindingError } {
-    need_own_form(c)?
+pub fn login_start(ctx: Ctx) -> (SigninState, Step) {
+    let back = safe_back(ctx.req.query("next") ?? "/")
+    if ctx.signed_in() { return (SigninState.Done, step_reply(go(back))) }
+    (SigninState.LoginVarIssuer { ctx: ctx.clone(), back }, step_var("ISSUER"))
+}
+
+pub fn callback_start(ctx: Ctx) -> (SigninState, Step) {
+    let raw = unb64(ctx.req.cookie(trip_cookie(ctx)) ?? "") ?? []
+    if raw.len() < 28 {
+        return cb_finish(ctx, say(ctx, 400, "That sign-in is over", "It took too long, or it was started in another window.", "/login/", "Sign in again"))
+    }
+    let act = cf.crypto_open(1u32, ctx.sealing_key(), std.bytes.of_str("trip"), raw)
+    (SigninState.CbOpenTrip { ctx: ctx.clone() }, step_call(act))
+}
+
+pub fn logout_start(ctx: Ctx) -> (SigninState, Step) {
+    if check_own_form(ctx) is .Some(res) { return (SigninState.Done, step_reply(res)) }
+    if ctx.session.len() > 0 {
+        let q = cf.d1_run(1u32, "DB", "DELETE FROM sessions WHERE hash = ?", [text(ctx.session)])
+        return (SigninState.LogoutDel { ctx: ctx.clone() }, step_call(q))
+    }
     let res = go("/")
-    end_session(c, mut res)?
+    res.headers.add("set-cookie", cookie(session_cookie(ctx), "", "/", 0, ctx.secure()))
     no_store(mut res)
-    res
+    (SigninState.Done, step_reply(res))
+}
+
+pub fn signin_step(move state: SigninState, status: u32, body: [u8]) -> (SigninState, Step) {
+    match move state {
+        SigninState.Done => (SigninState.Done, step_reply(cf.Response.not_found())),
+        SigninState.LoginVarIssuer { ctx, back } => {
+            let issuer = parse_var(status, body)
+            (SigninState.LoginFetchDisc { ctx, back, issuer: issuer.clone() }, step_fetch(cf.Request { url: "$issuer/.well-known/openid-configuration" }))
+        },
+        SigninState.LoginFetchDisc { ctx, back, issuer } => {
+            let v = match parse_fetch_json("$issuer/.well-known/openid-configuration", status, body) {
+                .Ok(v) => v,
+                .Err(Refused { why }) => return (SigninState.Done, step_reply(trouble(ctx, why))),
+            }
+            let srv = match parse_oidc_server(issuer, v) {
+                .Ok(s) => s,
+                .Err(Refused { why }) => return (SigninState.Done, step_reply(trouble(ctx, why))),
+            }
+            (SigninState.LoginVarClient { ctx, back, srv }, step_var("OIDC_CLIENT_ID"))
+        },
+        SigninState.LoginVarClient { ctx, back, srv } => {
+            let client = parse_var(status, body)
+            (SigninState.LoginRand { ctx, back, srv, client }, step_random(96))
+        },
+        SigninState.LoginRand { ctx, back, srv, client } => {
+            match cf.parse_bytes("crypto", status, body) {
+                .Err(err) => (SigninState.Done, step_err(err)),
+                .Ok(b) => {
+                    let st = b64(b[0..32])
+                    let nonce = b64(b[32..64])
+                    let verifier = b64(b[64..96])
+                    let o = Obj.new()
+                    o.text("state", st.clone())
+                    o.text("nonce", nonce.clone())
+                    o.text("verifier", verifier.clone())
+                    o.text("back", back)
+                    o.int("exp", ctx.now + TRIP_SECONDS)
+                    let mark: str = if srv.authorize.contains("?") { "&" } else { "?" }
+                    let res = go("${srv.authorize}${mark}response_type=code&client_id=${cf.url_encode(client)}&redirect_uri=${cf.url_encode("${ctx.origin}/login/callback")}&scope=openid%20profile%20email&state=$st&nonce=$nonce&code_challenge=${hash(verifier)}&code_challenge_method=S256")
+                    let act = cf.crypto_seal(1u32, ctx.sealing_key(), std.bytes.of_str("trip"), std.bytes.of_str(o.done()))
+                    (SigninState.LoginSeal { ctx, res }, step_call(act))
+                },
+            }
+        },
+        SigninState.LoginSeal { ctx, res } => {
+            match cf.parse_bytes("crypto", status, body) {
+                .Err(err) => (SigninState.Done, step_err(err)),
+                .Ok(sealed_bytes) => {
+                    res.headers.add("set-cookie", cookie(trip_cookie(ctx), b64(sealed_bytes), "/", TRIP_SECONDS, ctx.secure()))
+                    no_store(mut res)
+                    (SigninState.Done, step_reply(res))
+                },
+            }
+        },
+        SigninState.CbOpenTrip { ctx } => {
+            let trip_str = match cf.parse_bytes("crypto", status, body) {
+                .Ok(b) => std.text.from_utf8_lossy(b),
+                .Err(_) => "",
+            }
+            let trip = parsed(trip_str) ?? std.json.Value.Null
+            let st = text_at(trip, "state") ?? ""
+            if st.len() == 0 || (int_at(trip, "exp") ?? 0) <= ctx.now || ctx.req.query("state") != .Some(st) {
+                return cb_finish(ctx, say(ctx, 400, "That sign-in is over", "It took too long, or it was started in another window.", "/login/", "Sign in again"))
+            }
+            if ctx.req.query("error") is .Some(_) {
+                return cb_finish(ctx, say(ctx, 403, "You're not signed in", "The sign-in was stopped before it was done.", "/login/", "Try again"))
+            }
+            (SigninState.CbVarIssuer { ctx, trip }, step_var("ISSUER"))
+        },
+        SigninState.CbVarIssuer { ctx, trip } => {
+            let issuer = parse_var(status, body)
+            (SigninState.CbFetchDisc { ctx, trip, issuer: issuer.clone() }, step_fetch(cf.Request { url: "$issuer/.well-known/openid-configuration" }))
+        },
+        SigninState.CbFetchDisc { ctx, trip, issuer } => {
+            let v = match parse_fetch_json("$issuer/.well-known/openid-configuration", status, body) {
+                .Ok(v) => v,
+                .Err(Refused { why }) => return cb_refused(ctx, why),
+            }
+            let srv = match parse_oidc_server(issuer, v) {
+                .Ok(s) => s,
+                .Err(Refused { why }) => return cb_refused(ctx, why),
+            }
+            if (ctx.req.query("iss") ?? srv.issuer) != srv.issuer { return cb_refused(ctx, "the answer is from another server") }
+            (SigninState.CbVarClient { ctx, trip, srv }, step_var("OIDC_CLIENT_ID"))
+        },
+        SigninState.CbVarClient { ctx, trip, srv } => {
+            let client = parse_var(status, body)
+            (SigninState.CbVarSecret { ctx, trip, srv, client }, step_var("OIDC_CLIENT_SECRET"))
+        },
+        SigninState.CbVarSecret { ctx, trip, srv, client } => {
+            let secret = parse_var(status, body)
+            let headers = cf.Headers.new()
+            headers.set("content-type", "application/x-www-form-urlencoded")
+            headers.set("accept", "application/json")
+            let form = "grant_type=authorization_code&code=${cf.url_encode(ctx.req.query("code") ?? "")}&redirect_uri=${cf.url_encode("${ctx.origin}/login/callback")}&client_id=${cf.url_encode(client)}&client_secret=${cf.url_encode(secret)}&code_verifier=${text_at(trip, "verifier") ?? ""}"
+            let req = cf.Request { method: "POST", url: srv.token.clone(), headers, body: std.bytes.of_str(form) }
+            (SigninState.CbFetchToken { ctx, trip, srv, client }, step_fetch(req))
+        },
+        SigninState.CbFetchToken { ctx, trip, srv, client } => {
+            let given = match parse_fetch_json(srv.token, status, body) {
+                .Ok(v) => v,
+                .Err(Refused { why }) => return cb_refused(ctx, why),
+            }
+            let id_token = text_at(given, "id_token") ?? ""
+            let access_token = text_at(given, "access_token") ?? ""
+            (SigninState.CbFetchJwks { ctx, trip, srv: srv.clone(), client, id_token, access_token }, step_fetch(cf.Request { url: srv.jwks.clone() }))
+        },
+        SigninState.CbFetchJwks { ctx, trip, srv, client, id_token, access_token } => {
+            let keys = match parse_fetch_json(srv.jwks, status, body) {
+                .Ok(v) => v,
+                .Err(Refused { why }) => return cb_refused(ctx, why),
+            }
+            let pj = match prepare_id_token(id_token, keys) {
+                .Ok(x) => x,
+                .Err(Refused { why }) => return cb_refused(ctx, why),
+            }
+            let act = cf.crypto_verify(1u32, "RS256", pj.jwk, pj.sig, pj.signing_input)
+            (SigninState.CbVerifyJwt { ctx, trip, srv, client, access_token, payload: pj.payload }, step_call(act))
+        },
+        SigninState.CbVerifyJwt { ctx, trip, srv, client, access_token, payload } => {
+            match cf.parse_bool("crypto", status, body) {
+                .Err(err) => return (SigninState.Done, step_err(err)),
+                .Ok(ok) => {
+                    if !ok { return cb_refused(ctx, "the ID token's signature is wrong") }
+                    let sub = match validate_id_token_claims(payload, srv.issuer, client, text_at(trip, "nonce") ?? "", ctx.now) {
+                        .Ok(s) => s,
+                        .Err(Refused { why }) => return cb_refused(ctx, why),
+                    }
+                    let bearer = cf.Headers.new()
+                    bearer.set("authorization", "Bearer $access_token")
+                    let req = cf.Request { url: srv.userinfo.clone(), headers: bearer }
+                    (SigninState.CbFetchUserinfo { ctx, trip, sub }, step_fetch(req))
+                },
+            }
+        },
+        SigninState.CbFetchUserinfo { ctx, trip, sub } => {
+            let about = match parse_fetch_json("userinfo", status, body) {
+                .Ok(v) => v,
+                .Err(Refused { why }) => return cb_refused(ctx, why),
+            }
+            if text_at(about, "sub") != .Some(sub.clone()) { return cb_refused(ctx, "/userinfo is about someone else") }
+            let back = safe_back(text_at(trip, "back") ?? "/")
+            let (p_sub, act) = person_for_start(ctx.clone(), claims_of(sub, about))
+            (SigninState.CbPersonFor { ctx, back, sub: p_sub }, step_call(act))
+        },
+        SigninState.CbPersonFor { ctx, back, sub } => {
+            let (ns, st) = person_for_step(move sub, status, body)
+            match st {
+                PersonForStep.Call { action } => (SigninState.CbPersonFor { ctx, back, sub: ns }, step_call(action)),
+                PersonForStep.Err { err } => (SigninState.Done, step_err(err)),
+                PersonForStep.Refused { why } => cb_refused(ctx, why),
+                PersonForStep.Done { id } => {
+                    if id is .Some(pid) {
+                        let (bs, act) = begin_session_start(ctx.clone(), go(back), pid)
+                        return (SigninState.CbBeginSession { ctx, sub: bs }, step_call(act))
+                    }
+                    cb_finish(ctx, say(ctx, 403, "This account is locked", "If you think that's a mistake, write to whoever runs this site.", "", ""))
+                },
+            }
+        },
+        SigninState.CbBeginSession { ctx, sub } => {
+            let (ns, st) = begin_session_step(move sub, status, body)
+            match st {
+                BeginSessionStep.Call { action } => (SigninState.CbBeginSession { ctx, sub: ns }, step_call(action)),
+                BeginSessionStep.Err { err } => (SigninState.Done, step_err(err)),
+                BeginSessionStep.Done { ok, res } => {
+                    if ok { return cb_finish(ctx, res) }
+                    cb_finish(ctx, say(ctx, 403, "This account is locked", "If you think that's a mistake, write to whoever runs this site.", "", ""))
+                },
+            }
+        },
+        SigninState.LogoutDel { ctx } => {
+            match cf.parse_run("DB", status, body) {
+                .Err(err) => (SigninState.Done, step_err(err)),
+                .Ok(_) => {
+                    let res = go("/")
+                    res.headers.add("set-cookie", cookie(session_cookie(ctx), "", "/", 0, ctx.secure()))
+                    no_store(mut res)
+                    (SigninState.Done, step_reply(res))
+                },
+            }
+        },
+    }
 }

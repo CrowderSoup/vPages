@@ -44,27 +44,143 @@ pub struct ProfileChange {
     pub project: Option<str> = .None
 }
 
-pub fn update_profile(c: Ctx, ch: ProfileChange) needs { Db, Files, cf.Crypto } fails { Refused, cf.BindingError } {
-    let name: Option<str> = if ch.display_name is .Some(n) { .Some(check_name(n)?) } else { .None }
-    let bio: Option<str> = if ch.bio is .Some(b) { .Some(check_bio(b)?) } else { .None }
-    let kind: str = if ch.picture.len() > 0 { picture_type(ch.picture)? } else { "" }
-    let chosen: Option<str> = .None
-    let slug: str = ""
-    if ch.project is .Some(ref) {
-        chosen = .Some("")
-        if ref.trim().len() > 0 {
-            let p = owned(c.person, ref)?
-            if p.private { fail Refused { why: "${p.slug} is private. Make it public before setting it as your profile page." } }
-            chosen = .Some(p.id.clone())
-            slug = p.slug.clone()
+// --- Reusable sub-machine: update_profile ---
+
+pub enum UpdateProfileStep {
+    Call { action: web.worker.Response },
+    Done,
+    Refused { why: str },
+    Err { err: cf.BindingError },
+}
+
+pub struct ProfData {
+    pub ctx: Ctx
+    pub name: Option<str>
+    pub bio: Option<str>
+    pub picture: Vec<u8>
+    pub kind: str
+    pub remove_picture: bool
+    pub chosen: Option<str>
+    pub slug: str
+    pub key: Option<str>
+    pub before: str
+}
+
+pub enum UpdateProfileState {
+    Done,
+    FindProj { d: ProfData, by_id: bool, raw_ref: str },
+    KeepPic { d: ProfData, sub: KeepBytesState },
+    ReadBefore { d: ProfData },
+    UpdatePerson { d: ProfData },
+    TouchPreviews,
+}
+
+priv fn prof_after_project(d_in: ProfData) -> (UpdateProfileState, UpdateProfileStep) {
+    let d = d_in.clone()
+    if d.kind.len() > 0 {
+        let (sub, st) = keep_bytes_start(d.ctx.clone(), "profiles/${d.ctx.person.id}", [Body { data: d.picture.clone(), kind: d.kind.clone() }])
+        match st {
+            KeepBytesStep.Call { action } => return (UpdateProfileState.KeepPic { d, sub }, UpdateProfileStep.Call { action }),
+            KeepBytesStep.Err { err } => return (UpdateProfileState.Done, UpdateProfileStep.Err { err }),
+            KeepBytesStep.Done { keys } => {
+                let mut_d = d
+                mut_d.key = if keys.len() > 0 { .Some(keys[0].clone()) } else { .None }
+                let q = cf.d1_query(1u32, "DB", "SELECT COALESCE(profile_project, '') AS project FROM people WHERE id = ?", [int(mut_d.ctx.person.id)])
+                return (UpdateProfileState.ReadBefore { d: mut_d }, UpdateProfileStep.Call { action: q })
+            },
         }
     }
-    let key: Option<str> = .None
-    if kind.len() > 0 { key = .Some(keep_bytes(c, "profiles/${c.person.id}", [Body { data: ch.picture.clone(), kind: kind.clone() }])?[0].clone()) }
-    let before = Db.query("SELECT COALESCE(profile_project, '') AS project FROM people WHERE id = ?", [int(c.person.id)])?[0].text("project")
-    let done = Db.query("UPDATE people SET display_name = COALESCE(?2, display_name), bio = COALESCE(?3, bio), picture_key = CASE WHEN ?4 IS NOT NULL THEN ?4 WHEN ?7 = 1 THEN NULL ELSE picture_key END, picture_type = CASE WHEN ?4 IS NOT NULL THEN ?5 WHEN ?7 = 1 THEN '' ELSE picture_type END, picture_size = CASE WHEN ?4 IS NOT NULL THEN ?6 WHEN ?7 = 1 THEN 0 ELSE picture_size END, profile_project = CASE WHEN ?8 IS NULL THEN profile_project ELSE NULLIF(?8, '') END WHERE id = ?1 AND (COALESCE(?8, '') = '' OR EXISTS (SELECT 1 FROM projects WHERE id = ?8 AND person = ?1 AND visibility = 'public')) RETURNING COALESCE(profile_project, '') AS project",
-        [int(c.person.id), maybe(name), maybe(bio), maybe(key), text(kind), int(ch.picture.len().to_i64()), int(if ch.remove_picture { 1 } else { 0 }), maybe(chosen)])?
-    if done.len() != 1 { fail Refused { why: "$slug is private. Make it public before setting it as your profile page." } }
-    // The page at the root usually shows what was changed here, and another page may be there now.
-    let _ = Db.run("UPDATE projects SET preview_due_at = ?1 + $PREVIEW_WAIT WHERE person = ?2 AND ((?3 != ?4 AND id IN (?3, ?4)) OR (id = ?4 AND ?5 = 1))", [int(c.now), int(c.person.id), text(before), text(done[0].text("project")), int(if name is .Some(_) || bio is .Some(_) || kind.len() > 0 || ch.remove_picture { 1 } else { 0 })])?
+    let q = cf.d1_query(1u32, "DB", "SELECT COALESCE(profile_project, '') AS project FROM people WHERE id = ?", [int(d.ctx.person.id)])
+    (UpdateProfileState.ReadBefore { d }, UpdateProfileStep.Call { action: q })
+}
+
+pub fn update_profile_start(ctx: Ctx, ch: ProfileChange) -> (UpdateProfileState, UpdateProfileStep) {
+    let name: Option<str> = if ch.display_name is .Some(n) {
+        match try check_name(n) { .Ok(v) => .Some(v), .Err(Refused { why }) => return (UpdateProfileState.Done, UpdateProfileStep.Refused { why }) }
+    } else { .None }
+    let bio: Option<str> = if ch.bio is .Some(b) {
+        match try check_bio(b) { .Ok(v) => .Some(v), .Err(Refused { why }) => return (UpdateProfileState.Done, UpdateProfileStep.Refused { why }) }
+    } else { .None }
+    let kind: str = if ch.picture.len() > 0 {
+        match try picture_type(ch.picture) { .Ok(v) => v, .Err(Refused { why }) => return (UpdateProfileState.Done, UpdateProfileStep.Refused { why }) }
+    } else { "" }
+    let d = ProfData { ctx: ctx.clone(), name, bio, picture: ch.picture.clone(), kind, remove_picture: ch.remove_picture, chosen: .None, slug: "", key: .None, before: "" }
+    if ch.project is .Some(ref_s) {
+        d.chosen = .Some("")
+        if ref_s.trim().len() > 0 {
+            let (by_id, q) = match try find_project_query(ctx.person, ref_s) {
+                .Ok(pair) => pair,
+                .Err(Refused { why }) => return (UpdateProfileState.Done, UpdateProfileStep.Refused { why }),
+            }
+            return (UpdateProfileState.FindProj { d, by_id, raw_ref: ref_s.clone() }, UpdateProfileStep.Call { action: q })
+        }
+    }
+    prof_after_project(d)
+}
+
+pub fn update_profile_step(move state: UpdateProfileState, status: u32, body: [u8]) -> (UpdateProfileState, UpdateProfileStep) {
+    match move state {
+        UpdateProfileState.Done => (UpdateProfileState.Done, UpdateProfileStep.Done),
+        UpdateProfileState.FindProj { d, by_id, raw_ref } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (UpdateProfileState.Done, UpdateProfileStep.Err { err }),
+                .Ok(rows) => {
+                    if rows.len() != 1 {
+                        let why = if by_id { "No project with that id." } else { "No project named ${shown(to_label(raw_ref))}." }
+                        return (UpdateProfileState.Done, UpdateProfileStep.Refused { why })
+                    }
+                    let p = project_of(rows[0])
+                    if p.private {
+                        return (UpdateProfileState.Done, UpdateProfileStep.Refused { why: "${p.slug} is private. Make it public before setting it as your profile page." })
+                    }
+                    d.chosen = .Some(p.id.clone())
+                    d.slug = p.slug.clone()
+                    prof_after_project(d)
+                },
+            }
+        },
+        UpdateProfileState.KeepPic { d, sub } => {
+            let (ns, st) = keep_bytes_step(move sub, status, body)
+            match st {
+                KeepBytesStep.Call { action } => (UpdateProfileState.KeepPic { d, sub: ns }, UpdateProfileStep.Call { action }),
+                KeepBytesStep.Err { err } => (UpdateProfileState.Done, UpdateProfileStep.Err { err }),
+                KeepBytesStep.Done { keys } => {
+                    d.key = if keys.len() > 0 { .Some(keys[0].clone()) } else { .None }
+                    let q = cf.d1_query(1u32, "DB", "SELECT COALESCE(profile_project, '') AS project FROM people WHERE id = ?", [int(d.ctx.person.id)])
+                    (UpdateProfileState.ReadBefore { d }, UpdateProfileStep.Call { action: q })
+                },
+            }
+        },
+        UpdateProfileState.ReadBefore { d } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (UpdateProfileState.Done, UpdateProfileStep.Err { err }),
+                .Ok(rows) => {
+                    d.before = rows[0].text("project")
+                    let q = cf.d1_query(1u32, "DB", "UPDATE people SET display_name = COALESCE(?2, display_name), bio = COALESCE(?3, bio), picture_key = CASE WHEN ?4 IS NOT NULL THEN ?4 WHEN ?7 = 1 THEN NULL ELSE picture_key END, picture_type = CASE WHEN ?4 IS NOT NULL THEN ?5 WHEN ?7 = 1 THEN '' ELSE picture_type END, picture_size = CASE WHEN ?4 IS NOT NULL THEN ?6 WHEN ?7 = 1 THEN 0 ELSE picture_size END, profile_project = CASE WHEN ?8 IS NULL THEN profile_project ELSE NULLIF(?8, '') END WHERE id = ?1 AND (COALESCE(?8, '') = '' OR EXISTS (SELECT 1 FROM projects WHERE id = ?8 AND person = ?1 AND visibility = 'public')) RETURNING COALESCE(profile_project, '') AS project",
+                        [int(d.ctx.person.id), maybe(d.name), maybe(d.bio), maybe(d.key), text(d.kind.clone()), int(d.picture.len().to_i64()), int(if d.remove_picture { 1 } else { 0 }), maybe(d.chosen)])
+                    (UpdateProfileState.UpdatePerson { d }, UpdateProfileStep.Call { action: q })
+                },
+            }
+        },
+        UpdateProfileState.UpdatePerson { d } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (UpdateProfileState.Done, UpdateProfileStep.Err { err }),
+                .Ok(done) => {
+                    if done.len() != 1 {
+                        return (UpdateProfileState.Done, UpdateProfileStep.Refused { why: "${d.slug} is private. Make it public before setting it as your profile page." })
+                    }
+                    let changed_card = if d.name is .Some(_) || d.bio is .Some(_) || d.kind.len() > 0 || d.remove_picture { 1 } else { 0 }
+                    let q = cf.d1_run(1u32, "DB", "UPDATE projects SET preview_due_at = ?1 + $PREVIEW_WAIT WHERE person = ?2 AND ((?3 != ?4 AND id IN (?3, ?4)) OR (id = ?4 AND ?5 = 1))",
+                        [int(d.ctx.now), int(d.ctx.person.id), text(d.before), text(done[0].text("project")), int(changed_card)])
+                    (UpdateProfileState.TouchPreviews, UpdateProfileStep.Call { action: q })
+                },
+            }
+        },
+        UpdateProfileState.TouchPreviews => {
+            match cf.parse_run("DB", status, body) {
+                .Err(err) => (UpdateProfileState.Done, UpdateProfileStep.Err { err }),
+                .Ok(_) => (UpdateProfileState.Done, UpdateProfileStep.Done),
+            }
+        },
+    }
 }

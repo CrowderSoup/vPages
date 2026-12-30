@@ -10,21 +10,14 @@ const SCOPE: str = "vpages"
 const CODE_SECONDS: i64 = 60
 const ACCESS_SECONDS: i64 = 3600
 const REFRESH_SECONDS: i64 = 2592000
-/// A refresh never cuts short the access token before it: another agent may be using that one, and nothing tells us. Only
-/// when a connection has more than this many does the oldest one get two more minutes instead of its hour. Whoever held
-/// it refreshes, as after any hour, and isn't logged out.
 const ACCESS_FULL: i64 = 50
 const ACCESS_LEFT: i64 = 120
-/// And never more than this many that work. That takes 150 refreshes in two minutes, which is a program gone wrong. It is
-/// told to wait, and what the others hold keeps working.
 const ACCESS_MOST: i64 = 200
 
 const MAX_REDIRECTS: u64 = 10
 const MAX_REGISTRATION: u64 = 20000
-/// Apps that may register from one address in an hour, and how many may wait for someone to connect them.
 const REGISTRATIONS_HOUR: i64 = 60
 const MAX_WAITING: i64 = 10000
-/// How long an app nobody connected stays known, and one that nobody has connected any more.
 const WAITING_SECONDS: i64 = 604800
 const LEFT_SECONDS: i64 = 7776000
 
@@ -34,12 +27,15 @@ const APP_SCHEMES: [str; 8] = ["cursor", "vscode", "vscode-insiders", "windsurf"
 /// Where the tokens work.
 pub fn Ctx.resource(c: Ctx) -> str { "${c.origin}/mcp" }
 
-priv fn is_resource(c: Ctx, s: str) -> bool { s == c.resource() || s == "${c.resource()}/" }
+pub fn is_resource(c: Ctx, s: str) -> bool { s == c.resource() || s == "${c.resource()}/" }
 
 pub struct Client { pub id: str, pub name: str, pub redirects: Vec<str>, pub method: str, pub secret: str }
 
-priv fn client_with(id: str) -> Option<Client> needs { Db } fails { cf.BindingError } {
-    let rows = Db.query("SELECT id, name, redirects, method, secret FROM oauth_clients WHERE id = ?", [text(id)])?
+pub fn client_query(id: str) -> web.worker.Response {
+    cf.d1_query(1u32, "DB", "SELECT id, name, redirects, method, secret FROM oauth_clients WHERE id = ?", [text(id)])
+}
+
+pub fn client_from_rows(rows: Vec<cf.Row>) -> Option<Client> {
     if rows.len() != 1 { return .None }
     let to: Vec<str> = []
     for v in items_of(parsed(rows[0].text("redirects")) ?? std.json.Value.Null) { if v is .Str { value } { to.push(value.clone()) } }
@@ -54,13 +50,10 @@ pub fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
 
 // --- Addresses to send people back to --------------------------------------------------------------------------------
 
-/// An address split up. `port` has its colon, or is "".
 pub struct Redirect { pub scheme: str, pub host: str, pub port: str, pub rest: str }
 
 pub fn Redirect.is_here(r: Redirect) -> bool { r.host == "localhost" || r.host == "127.0.0.1" || r.host == "[::1]" }
 
-/// `uri` if people may be sent there: https to a real host, http to this computer, or a desktop app we know. Nothing that
-/// two programs could read in two ways gets through: no user names, fragments, backslashes, spaces or odd characters.
 pub fn redirect_of(uri: str) -> Option<Redirect> {
     if uri.len() == 0 || uri.len() > 1000 { return .None }
     for i in 0..uri.len() {
@@ -74,7 +67,6 @@ pub fn redirect_of(uri: str) -> Option<Redirect> {
     let web = scheme == "https" || scheme == "http"
     if !web && !APP_SCHEMES.to_vec().contains(scheme) { return .None }
     if !after.starts_with("//") {
-        // app:/callback
         return if !web && after.starts_with("/") { .Some(Redirect { scheme, host: "", port: "", rest: after }) } else { .None }
     }
     let end: u64 = after.len()
@@ -99,8 +91,6 @@ pub fn redirect_of(uri: str) -> Option<Redirect> {
     .Some(r)
 }
 
-/// Whether an app that registered `known` may use `asked`. They have to be the same, but for the port on this computer:
-/// programs take whichever is free (RFC 8252, 7.3).
 pub fn redirect_fits(known: str, asked: str) -> bool {
     let .Some(a) = redirect_of(asked) else { return false }
     if known == asked { return true }
@@ -108,9 +98,8 @@ pub fn redirect_fits(known: str, asked: str) -> bool {
     k.scheme == "http" && a.scheme == "http" && k.is_here() && k.host == a.host && k.rest == a.rest
 }
 
-priv fn with_query(address: str, query: str) -> str { if address.contains("?") { "$address&$query" } else { "$address?$query" } }
+pub fn with_query(address: str, query: str) -> str { if address.contains("?") { "$address&$query" } else { "$address?$query" } }
 
-/// Every value of `name` in a query or form.
 pub fn all_of(form: str, name: str) -> Vec<str> {
     let out: Vec<str> = []
     if form.len() == 0 { return out }
@@ -121,7 +110,6 @@ pub fn all_of(form: str, name: str) -> Vec<str> {
     out
 }
 
-/// A name to show: one line, no characters that hide or turn around what comes after them, and not too long.
 pub fn shown_name(raw: str) -> str {
     let out: str = ""
     let n: u64 = 0
@@ -134,7 +122,7 @@ pub fn shown_name(raw: str) -> str {
     out.trim()
 }
 
-// --- What it says about itself ---------------------------------------------------------------------------------------
+// --- Metadata --------------------------------------------------------------------------------------------------------
 
 priv fn metadata(json: str) -> cf.Response {
     let res = cf.Response.json(200, json)
@@ -143,15 +131,10 @@ priv fn metadata(json: str) -> cf.Response {
     res
 }
 
-/// Who we say we are. The issuer in the metadata has to be the address it was asked for at (RFC 8414), and an app also
-/// compares it with the `iss` that comes with the code (RFC 9207). There are two such addresses, so each has a page of its
-/// own to say yes on, and that page knows which one the app started from. It is another path and not a query, because the
-/// official client puts its own "?" behind whatever it is given.
 pub fn Ctx.issuer(c: Ctx) -> str { if c.req.path() == ROOT_AUTHORIZE { c.origin.clone() } else { "${c.origin}/o" } }
 
 const ROOT_AUTHORIZE: str = "/authorize/"
 
-/// RFC 8414.
 priv fn server_metadata(c: Ctx, issuer: str, authorize: str) -> cf.Response {
     let at = "${c.origin}/o"
     let methods = json_texts(["none", "client_secret_basic", "client_secret_post"])
@@ -173,7 +156,6 @@ priv fn server_metadata(c: Ctx, issuer: str, authorize: str) -> cf.Response {
     metadata(o.done())
 }
 
-/// RFC 9728.
 priv fn resource_metadata(c: Ctx) -> cf.Response {
     let o = Obj.new()
     o.text("resource", c.resource())
@@ -183,36 +165,7 @@ priv fn resource_metadata(c: Ctx) -> cf.Response {
     metadata(o.done())
 }
 
-/// Everything of OAuth and MCP at the dashboard's address, or nothing when it is another page.
-pub fn oauth_route(c: Ctx) -> Option<cf.Response> needs { Db, Files, cf.Crypto, cf.Vars } fails { Stop, cf.BindingError } {
-    let path = c.req.path()
-    if path == "/mcp" || path == "/mcp/" { return .Some(mcp(c)?) }
-    let post = c.req.method == "POST"
-    match path {
-        "/o/authorize/" | "/authorize/" => return .Some(if post { decide(c)? } else { authorize(c)? }),
-        _ => {}
-    }
-    if path == "/o/token/" || path == "/o/register/" || path == "/o/revoke_token/" {
-        if !post {
-            let res = cf.Response.text(405, "Method Not Allowed\n")
-            res.headers.set("allow", "POST")
-            return .Some(res)
-        }
-        return .Some(if path == "/o/token/" { token(c)? } else if path == "/o/register/" { register(c)? } else { revoke_token(c)? })
-    }
-    if post { return .None }
-    match path {
-        "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/mcp" => .Some(resource_metadata(c)),
-        "/.well-known/oauth-authorization-server" => .Some(server_metadata(c, c.origin, ROOT_AUTHORIZE)),
-        "/.well-known/oauth-authorization-server/o" | "/o/.well-known/oauth-authorization-server" => .Some(server_metadata(c, "${c.origin}/o", "/o/authorize/")),
-        _ => .None,
-    }
-}
-
-// --- Registering (RFC 7591) ------------------------------------------------------------------------------------------
-
-/// An answer in JSON that says what is wrong.
-priv fn problem(status: u16, error: str, why: str) -> cf.Response {
+pub fn problem(status: u16, error: str, why: str) -> cf.Response {
     let o = Obj.new()
     o.text("error", error)
     o.text("error_description", why)
@@ -221,116 +174,23 @@ priv fn problem(status: u16, error: str, why: str) -> cf.Response {
     res
 }
 
-priv fn unfit(why: str) -> Stop { Stop { res: problem(400, "invalid_client_metadata", why) } }
-
-/// Texts in a list, or nothing when it is something else.
-priv fn texts_in(v: std.json.Value) -> Option<Vec<str>> {
+pub fn texts_in(v: std.json.Value) -> Option<Vec<str>> {
     if !(v is .List { .. }) { return .None }
     let out: Vec<str> = []
     for i in items_of(v) { if i is .Str { value } { out.push(value.clone()) } else { return .None } }
     .Some(out)
 }
 
-/// Where a request comes from, for counting: an IPv6 network counts as one.
-priv fn who_asks(c: Ctx) -> str needs { cf.Crypto, cf.Vars } fails { cf.BindingError } {
+priv fn list_value(items: Vec<str>) -> std.json.Value { parsed(json_texts(items)) ?? std.json.Value.Null }
+
+priv fn who_asks(c: Ctx) -> str {
     let ip = c.req.header("cf-connecting-ip") ?? ""
     if ip.contains(":") {
         let parts = ip.split(":")
         ip = std.text.join(parts.slice(0, if parts.len() < 4 { parts.len() } else { 4 }), ":")
     }
-    b64(cf.hmac_of(signing_key()?, std.bytes.of_str("vpages.register\n${c.now / 86400}\n$ip"))?)
+    b64(hmac_sha256(c.signing_key, std.bytes.of_str("vpages.register\n${c.now / 86400}\n$ip")))
 }
-
-priv fn register(c: Ctx) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails { Stop, cf.BindingError } {
-    if c.req.body.len() > MAX_REGISTRATION { fail unfit("That is too long.") }
-    let .Some(v) = parsed(c.req.text()) else { fail unfit("Request body must be valid JSON") }
-    if !(v is .Object { .. }) { fail unfit("Request body must be a JSON object") }
-    let .Some(grants) = texts_in(value_at(v, "grant_types") ?? list_value(["authorization_code"])) else { fail unfit("Only the authorization code grant is allowed.") }
-    for g in grants { if g != "authorization_code" && g != "refresh_token" { fail unfit("Only the authorization code grant is allowed.") } }
-    if !grants.contains("authorization_code") { fail unfit("Only the authorization code grant is allowed.") }
-    let answers = texts_in(value_at(v, "response_types") ?? list_value(["code"])) ?? []
-    if answers.len() == 0 { fail unfit("Only the authorization code response is allowed.") }
-    for a in answers { if a != "code" { fail unfit("Only the authorization code response is allowed.") } }
-    let to = texts_in(value_at(v, "redirect_uris") ?? std.json.Value.Null) ?? []
-    if to.len() == 0 { fail unfit("A redirect URI is required.") }
-    if to.len() > MAX_REDIRECTS { fail unfit("That is more than $MAX_REDIRECTS redirect URIs.") }
-    for uri in to { if redirect_of(uri) is .None { fail unfit("That redirect URI is not allowed.") } }
-    let method = text_at(v, "token_endpoint_auth_method") ?? "client_secret_basic"
-    if method != "none" && method != "client_secret_basic" && method != "client_secret_post" { fail unfit("Unsupported token_endpoint_auth_method. Supported values: none, client_secret_basic, client_secret_post") }
-
-    let tried = Db.query("INSERT INTO oauth_tries (who, hour, n) VALUES (?1, ?2, 1) ON CONFLICT (who, hour) DO UPDATE SET n = n + 1 RETURNING n", [text(who_asks(c)?), int(c.now / 3600)])?
-    let id = new_secret()?
-    let secret: str = if method == "none" { "" } else { new_secret()? }
-    let name = shown_name(text_at(v, "client_name") ?? "")
-    // Counting and adding in one statement, so that many at once don't get past it.
-    let made: Vec<cf.Row> = if tried[0].int("n") > REGISTRATIONS_HOUR { [] } else { Db.query("INSERT INTO oauth_clients (id, name, redirects, method, secret, made_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE (SELECT COUNT(*) FROM oauth_clients WHERE used_at = 0) < $MAX_WAITING RETURNING id", [text(id), text(name), text(json_texts(to)), text(method), text(if secret.len() > 0 { hash(secret)? } else { "" }), int(c.now)])? }
-    if made.len() != 1 {
-        let res = problem(429, "temporarily_unavailable", "Too many apps are registering. Try again in an hour.")
-        res.headers.set("retry-after", "3600")
-        return res
-    }
-    let o = Obj.new()
-    o.text("client_id", id)
-    o.int("client_id_issued_at", c.now)
-    if secret.len() > 0 {
-        o.text("client_secret", secret)
-        o.int("client_secret_expires_at", 0)
-    }
-    if name.len() > 0 { o.text("client_name", name) }
-    o.raw("redirect_uris", json_texts(to))
-    o.raw("grant_types", json_texts(["authorization_code", "refresh_token"]))
-    o.raw("response_types", json_texts(["code"]))
-    o.text("token_endpoint_auth_method", method)
-    o.text("scope", SCOPE)
-    let res = cf.Response.json(201, o.done())
-    no_store(mut res)
-    res
-}
-
-priv fn list_value(items: Vec<str>) -> std.json.Value { parsed(json_texts(items)) ?? std.json.Value.Null }
-
-// --- Tokens ----------------------------------------------------------------------------------------------------------
-
-/// The app that asks at /o/token/ or /o/revoke_token/, proven by its secret if it has one.
-priv fn need_client(c: Ctx) -> Client needs { Db, cf.Crypto } fails { Stop, cf.BindingError } {
-    if !lower(c.req.header("content-type") ?? "").starts_with("application/x-www-form-urlencoded") { fail Stop { res: problem(400, "invalid_request", "Send a form.") } }
-    let form = c.req.text()
-    if form.len() > MAX_REGISTRATION { fail Stop { res: problem(400, "invalid_request", "That is too long.") } }
-    for name in ["client_id", "client_secret", "grant_type", "code", "redirect_uri", "code_verifier", "refresh_token", "scope", "token"] { if all_of(form, name).len() > 1 { fail Stop { res: problem(400, "invalid_request", "$name was sent twice.") } } }
-    let no = problem(401, "invalid_client", "This app isn't known, or its secret is wrong.")
-    no.headers.set("www-authenticate", "Basic realm=\"vpages\"")
-    let id = c.req.form("client_id") ?? ""
-    let secret = c.req.form("client_secret") ?? ""
-    let given = c.req.header("authorization") ?? ""
-    if given.len() > 0 {
-        if lower(given[0..given.floor_char_boundary(if given.len() < 6 { given.len() } else { 6 })].clone()) != "basic " { fail Stop { res: no } }
-        let pair: str = std.text.from_utf8_lossy((try std.enc.base64_decode_vec(given[6..].trim(), .Standard)).ok() ?? [])
-        let colon: u64 = pair.find(":") ?? 0
-        if colon == 0 { fail Stop { res: no } }
-        let named = cf.url_decode(pair[0..colon].clone(), true)
-        if secret.len() > 0 || (id.len() > 0 && id != named) { fail Stop { res: problem(400, "invalid_request", "The app said who it is in two ways.") } }
-        id = named
-        secret = cf.url_decode(pair[colon + 1..].clone(), true)
-    }
-    let .Some(client) = client_with(id)? else { fail Stop { res: no } }
-    if client.method != "none" && (secret.len() == 0 || hash(secret)? != client.secret) { fail Stop { res: no } }
-    client
-}
-
-priv fn token(c: Ctx) -> cf.Response needs { Db, cf.Crypto } fails { Stop, cf.BindingError } {
-    let client = need_client(c)?
-    for r in all_of(c.req.text(), "resource") { if !is_resource(c, r) { return problem(400, "invalid_target", "Tokens from here only work at ${c.resource()}.") } }
-    for s in (c.req.form("scope") ?? "").split(" ") { if s.len() > 0 && s != SCOPE { return problem(400, "invalid_scope", "The only scope is $SCOPE.") } }
-    match c.req.form("grant_type") ?? "" {
-        "authorization_code" => from_code(c, client)?,
-        "refresh_token" => from_refresh(c, client)?,
-        "" => problem(400, "invalid_request", "grant_type is missing."),
-        _ => problem(400, "unsupported_grant_type", "Only authorization_code and refresh_token are supported."),
-    }
-}
-
-/// Ends everything that came from one yes.
-priv fn end_grant(id: str) needs { Db } fails { cf.BindingError } { let _ = Db.run("UPDATE oauth_grants SET ended = 1 WHERE id = ? AND ended = 0", [text(id)])? }
 
 priv fn is_verifier(s: str) -> bool {
     if s.len() < 43 || s.len() > 128 { return false }
@@ -338,43 +198,40 @@ priv fn is_verifier(s: str) -> bool {
     true
 }
 
-priv fn from_code(c: Ctx, client: Client) -> cf.Response needs { Db, cf.Crypto } fails { cf.BindingError } {
-    let no = problem(400, "invalid_grant", "This code can't be used. Start again.")
-    let code = hash(c.req.form("code") ?? "")?
-    let verifier = c.req.form("code_verifier") ?? ""
-    if !is_verifier(verifier) { return no }
-    let challenge = hash(verifier)?
-    // Someone who has the code but not the rest doesn't use it up.
-    let to = c.req.form("redirect_uri") ?? ""
-    if give(c, client, new_secret()?, "g.code = ?5 AND g.code_used_at = 0 AND g.code_until > ?1 AND g.redirect = ?6 AND g.challenge = ?7", [text(code), text(to), text(challenge)])? is .Some(res) { return res }
-    // Used before, by someone who knows all of it: one of the two isn't the app, and there's no telling which.
-    let used = Db.query("SELECT id FROM oauth_grants WHERE code = ? AND client = ? AND redirect = ? AND challenge = ? AND code_used_at > 0", [text(code), text(client.id), text(to), text(challenge)])?
-    if used.len() == 1 { end_grant(used[0].text("id"))? }
-    no
+priv fn parse_client_creds(c: Ctx) -> Result<(str, str), cf.Response> {
+    if !lower(c.req.header("content-type") ?? "").starts_with("application/x-www-form-urlencoded") {
+        return .Err(problem(400, "invalid_request", "Send a form."))
+    }
+    let form = c.req.text()
+    if form.len() > MAX_REGISTRATION { return .Err(problem(400, "invalid_request", "That is too long.")) }
+    for name in ["client_id", "client_secret", "grant_type", "code", "redirect_uri", "code_verifier", "refresh_token", "scope", "token"] {
+        if all_of(form, name).len() > 1 { return .Err(problem(400, "invalid_request", "$name was sent twice.")) }
+    }
+    let no = problem(401, "invalid_client", "This app isn't known, or its secret is wrong.")
+    no.headers.set("www-authenticate", "Basic realm=\"vpages\"")
+    let id = c.req.form("client_id") ?? ""
+    let secret = c.req.form("client_secret") ?? ""
+    let given = c.req.header("authorization") ?? ""
+    if given.len() > 0 {
+        if lower(given[0..given.floor_char_boundary(if given.len() < 6 { given.len() } else { 6 })].clone()) != "basic " { return .Err(no) }
+        let pair: str = std.text.from_utf8_lossy((try std.enc.base64_decode_vec(given[6..].trim(), .Standard)).ok() ?? [])
+        let colon: u64 = pair.find(":") ?? 0
+        if colon == 0 { return .Err(no) }
+        let named = cf.url_decode(pair[0..colon].clone(), true)
+        if secret.len() > 0 || (id.len() > 0 && id != named) { return .Err(problem(400, "invalid_request", "The app said who it is in two ways.")) }
+        id = named
+        secret = cf.url_decode(pair[colon + 1..].clone(), true)
+    }
+    .Ok((id, secret))
 }
 
-priv fn from_refresh(c: Ctx, client: Client) -> cf.Response needs { Db, cf.Crypto } fails { cf.BindingError } {
-    let refresh = c.req.form("refresh_token") ?? ""
-    let its = "(SELECT grant_id FROM oauth_tokens WHERE hash = ?3 AND kind = 'refresh' AND expires_at > ?1)"
-    let res = give(c, client, refresh, "g.id = $its AND (SELECT COUNT(*) FROM oauth_tokens WHERE grant_id = g.id AND kind = 'access' AND expires_at > ?1) < $ACCESS_MOST", [])?
-    // Also after a no, so that there is room again two minutes later.
-    let _ = Db.run("UPDATE oauth_tokens SET expires_at = ?1 + $ACCESS_LEFT WHERE grant_id = (SELECT grant_id FROM oauth_tokens WHERE hash = ?2 AND kind = 'refresh') AND kind = 'access' AND made_at < ?1 AND expires_at > ?1 + $ACCESS_LEFT AND hash NOT IN (SELECT n.hash FROM oauth_tokens n WHERE n.grant_id = oauth_tokens.grant_id AND n.kind = 'access' ORDER BY n.made_at DESC LIMIT $ACCESS_FULL)", [int(c.now), text(hash(refresh)?)])?
-    if res is .Some(r) { return r }
-    let good = Db.query("SELECT 1 FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id AND g.ended = 0 AND g.client = ? JOIN people p ON p.id = g.person AND p.off = 0 WHERE t.hash = ? AND t.kind = 'refresh' AND t.expires_at > ?", [text(client.id), text(hash(refresh)?), int(c.now)])?
-    if good.len() == 0 { return problem(400, "invalid_grant", "This refresh token can't be used. Connect again.") }
-    let wait = problem(429, "temporarily_unavailable", "This connection was refreshed too often. Wait two minutes.")
-    wait.headers.set("retry-after", "$ACCESS_LEFT")
-    wait
-}
-
-/// A new access token, and `refresh` with its 30 days from now, if `good` holds for the grant at that moment. In `good`, ?1 is
-/// now, ?3 the hash of `refresh`, and `about` starts at ?5.
-priv fn give(c: Ctx, client: Client, refresh: str, good: str, about: Vec<cf.Value>) -> Option<cf.Response> needs { Db, cf.Crypto } fails { cf.BindingError } {
-    let access = new_secret()?
-    let values = [int(c.now), text(hash(access)?), text(hash(refresh)?), text(client.id)].to_vec()
+priv fn give_query(c: Ctx, client: Client, access: str, refresh: str, good: str, about: Vec<cf.Value>) -> web.worker.Response {
+    let values = [int(c.now), text(hash(access)), text(hash(refresh)), text(client.id)].to_vec()
     for a in about { values.push(a.clone()) }
-    let made = Db.query("INSERT INTO oauth_tokens (hash, kind, grant_id, made_at, expires_at) SELECT k.hash, k.kind, g.id, ?1, ?1 + k.lasts FROM oauth_grants g JOIN people p ON p.id = g.person AND p.off = 0, (SELECT ?2 AS hash, 'access' AS kind, $ACCESS_SECONDS AS lasts UNION ALL SELECT ?3, 'refresh', $REFRESH_SECONDS) k WHERE g.client = ?4 AND g.ended = 0 AND $good ON CONFLICT (hash) DO UPDATE SET expires_at = excluded.expires_at RETURNING hash", values)?
-    if made.len() != 2 { return .None }
+    cf.d1_query(1u32, "DB", "INSERT INTO oauth_tokens (hash, kind, grant_id, made_at, expires_at) SELECT k.hash, k.kind, g.id, ?1, ?1 + k.lasts FROM oauth_grants g JOIN people p ON p.id = g.person AND p.off = 0, (SELECT ?2 AS hash, 'access' AS kind, $ACCESS_SECONDS AS lasts UNION ALL SELECT ?3, 'refresh', $REFRESH_SECONDS) k WHERE g.client = ?4 AND g.ended = 0 AND $good ON CONFLICT (hash) DO UPDATE SET expires_at = excluded.expires_at RETURNING hash", values)
+}
+
+priv fn token_ok_response(access: str, refresh: str) -> cf.Response {
     let o = Obj.new()
     o.text("access_token", access)
     o.text("token_type", "Bearer")
@@ -383,41 +240,356 @@ priv fn give(c: Ctx, client: Client, refresh: str, good: str, about: Vec<cf.Valu
     o.text("refresh_token", refresh)
     let res = cf.Response.json(200, o.done())
     no_store(mut res)
-    .Some(res)
-}
-
-/// RFC 7009. Either token ends the connection, and whatever was sent, the answer is the same.
-priv fn revoke_token(c: Ctx) -> cf.Response needs { Db, cf.Crypto } fails { Stop, cf.BindingError } {
-    let client = need_client(c)?
-    let rows = Db.query("SELECT t.grant_id FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id WHERE t.hash = ? AND g.client = ?", [text(hash(c.req.form("token") ?? "")?), text(client.id)])?
-    if rows.len() == 1 { end_grant(rows[0].text("grant_id"))? }
-    let res = cf.Response.json(200, "{}")
-    no_store(mut res)
     res
 }
 
-/// Who a request to MCP acts for, and through which app.
-pub struct Caller { pub person: Person, pub client: str }
+// --- Route sub-machine: OAuth endpoints ---
 
-/// The person and app of a token, as long as it is good, for this address, and the person isn't locked out.
-pub fn caller_of(c: Ctx, raw: str) -> Option<Caller> needs { Db, cf.Crypto } fails { cf.BindingError } {
-    if raw.len() == 0 || raw.len() > 200 { return .None }
-    let rows = Db.query("SELECT p.id, p.handle, p.email, p.name, a.name AS app, g.id AS grant_id, g.used_at FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id AND g.ended = 0 AND g.resource = ?3 JOIN people p ON p.id = g.person AND p.off = 0 JOIN oauth_clients a ON a.id = g.client WHERE t.hash = ?1 AND t.kind = 'access' AND t.expires_at > ?2", [text(hash(raw)?), int(c.now), text(c.resource())])?
-    if rows.len() != 1 { return .None }
-    if rows[0].int("used_at") < c.now - 300 { let _ = Db.run("UPDATE oauth_grants SET used_at = ? WHERE id = ?", [int(c.now), text(rows[0].text("grant_id"))])? }
-    .Some(Caller { person: person_of(rows[0]), client: app_name(rows[0].text("app")) })
+pub enum OAuthState {
+    Done,
+    Consent { sub: ConsentState },
+    RegTries { ctx: Ctx, to: Vec<str>, method: str, name: str },
+    RegRand { ctx: Ctx, to: Vec<str>, method: str, name: str },
+    RegInsert { ctx: Ctx, to: Vec<str>, method: str, name: str, id: str, secret: str },
+    TokClient { ctx: Ctx, secret: str },
+    TokCodeRand { ctx: Ctx, client: Client, code: str, to: str, challenge: str },
+    TokCodeGive { ctx: Ctx, client: Client, code: str, to: str, challenge: str, access: str, refresh: str },
+    TokCodeUsed { code: str, client_id: str, to: str, challenge: str },
+    TokCodeEnd,
+    TokRefRand { ctx: Ctx, client: Client, refresh: str },
+    TokRefGive { ctx: Ctx, client: Client, refresh: str, access: str },
+    TokRefTrim { ctx: Ctx, client: Client, refresh: str, ok_res: Option<cf.Response> },
+    TokRefCheck,
+    RevClient { ctx: Ctx, secret: str },
+    RevLookup,
+    RevEnd,
 }
 
-/// History says who published, so an app without a name can't look like the person.
+pub fn oauth_try_start(c: Ctx) -> Option<(OAuthState, Step)> {
+    let path = c.req.path()
+    let post = c.req.method == "POST"
+    match path {
+        "/o/authorize/" | "/authorize/" => {
+            let (sub, st) = if post { decide_start(c) } else { authorize_start(c) }
+            return .Some((OAuthState.Consent { sub }, st))
+        },
+        _ => {}
+    }
+    if path == "/o/token/" || path == "/o/register/" || path == "/o/revoke_token/" {
+        if !post {
+            let res = cf.Response.text(405, "Method Not Allowed\n")
+            res.headers.set("allow", "POST")
+            return .Some((OAuthState.Done, step_reply(res)))
+        }
+        if path == "/o/register/" { return .Some(register_start(c)) }
+        let creds = match parse_client_creds(c) {
+            .Ok(pair) => pair,
+            .Err(res) => return .Some((OAuthState.Done, step_reply(res))),
+        }
+        if path == "/o/token/" {
+            return .Some((OAuthState.TokClient { ctx: c.clone(), secret: creds.1 }, step_call(client_query(creds.0))))
+        }
+        return .Some((OAuthState.RevClient { ctx: c.clone(), secret: creds.1 }, step_call(client_query(creds.0))))
+    }
+    if post { return .None }
+    match path {
+        "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/mcp" => .Some((OAuthState.Done, step_reply(resource_metadata(c)))),
+        "/.well-known/oauth-authorization-server" => .Some((OAuthState.Done, step_reply(server_metadata(c, c.origin, ROOT_AUTHORIZE)))),
+        "/.well-known/oauth-authorization-server/o" | "/o/.well-known/oauth-authorization-server" => .Some((OAuthState.Done, step_reply(server_metadata(c, "${c.origin}/o", "/o/authorize/")))),
+        _ => .None,
+    }
+}
+
+priv fn register_start(c: Ctx) -> (OAuthState, Step) {
+    if c.req.body.len() > MAX_REGISTRATION { return (OAuthState.Done, step_reply(problem(400, "invalid_client_metadata", "That is too long."))) }
+    let .Some(v) = parsed(c.req.text()) else { return (OAuthState.Done, step_reply(problem(400, "invalid_client_metadata", "Request body must be valid JSON"))) }
+    if !(v is .Object { .. }) { return (OAuthState.Done, step_reply(problem(400, "invalid_client_metadata", "Request body must be a JSON object"))) }
+    let .Some(grants) = texts_in(value_at(v, "grant_types") ?? list_value(["authorization_code"])) else { return (OAuthState.Done, step_reply(problem(400, "invalid_client_metadata", "Only the authorization code grant is allowed."))) }
+    for g in grants { if g != "authorization_code" && g != "refresh_token" { return (OAuthState.Done, step_reply(problem(400, "invalid_client_metadata", "Only the authorization code grant is allowed."))) } }
+    if !grants.contains("authorization_code") { return (OAuthState.Done, step_reply(problem(400, "invalid_client_metadata", "Only the authorization code grant is allowed."))) }
+    let answers = texts_in(value_at(v, "response_types") ?? list_value(["code"])) ?? []
+    if answers.len() == 0 { return (OAuthState.Done, step_reply(problem(400, "invalid_client_metadata", "Only the authorization code response is allowed."))) }
+    for a in answers { if a != "code" { return (OAuthState.Done, step_reply(problem(400, "invalid_client_metadata", "Only the authorization code response is allowed."))) } }
+    let to = texts_in(value_at(v, "redirect_uris") ?? std.json.Value.Null) ?? []
+    if to.len() == 0 { return (OAuthState.Done, step_reply(problem(400, "invalid_client_metadata", "A redirect URI is required."))) }
+    if to.len() > MAX_REDIRECTS { return (OAuthState.Done, step_reply(problem(400, "invalid_client_metadata", "That is more than $MAX_REDIRECTS redirect URIs."))) }
+    for uri in to { if redirect_of(uri) is .None { return (OAuthState.Done, step_reply(problem(400, "invalid_client_metadata", "That redirect URI is not allowed."))) } }
+    let method = text_at(v, "token_endpoint_auth_method") ?? "client_secret_basic"
+    if method != "none" && method != "client_secret_basic" && method != "client_secret_post" {
+        return (OAuthState.Done, step_reply(problem(400, "invalid_client_metadata", "Unsupported token_endpoint_auth_method. Supported values: none, client_secret_basic, client_secret_post")))
+    }
+    let name = shown_name(text_at(v, "client_name") ?? "")
+    let q = cf.d1_query(1u32, "DB", "INSERT INTO oauth_tries (who, hour, n) VALUES (?1, ?2, 1) ON CONFLICT (who, hour) DO UPDATE SET n = n + 1 RETURNING n", [text(who_asks(c)), int(c.now / 3600)])
+    (OAuthState.RegTries { ctx: c.clone(), to, method, name }, step_call(q))
+}
+
+priv fn reg_limit_res() -> cf.Response {
+    let res = problem(429, "temporarily_unavailable", "Too many apps are registering. Try again in an hour.")
+    res.headers.set("retry-after", "3600")
+    res
+}
+
+pub fn oauth_step(move state: OAuthState, status: u32, body: [u8]) -> (OAuthState, Step) {
+    match move state {
+        OAuthState.Done => (OAuthState.Done, step_reply(cf.Response.not_found())),
+        OAuthState.Consent { sub } => {
+            let (ns, st) = consent_step(move sub, status, body)
+            (OAuthState.Consent { sub: ns }, st)
+        },
+        OAuthState.RegTries { ctx, to, method, name } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (OAuthState.Done, step_err(err)),
+                .Ok(tried) => {
+                    if tried[0].int("n") > REGISTRATIONS_HOUR { return (OAuthState.Done, step_reply(reg_limit_res())) }
+                    let n: u64 = if method == "none" { 32 } else { 64 }
+                    (OAuthState.RegRand { ctx, to, method, name }, step_random(n))
+                },
+            }
+        },
+        OAuthState.RegRand { ctx, to, method, name } => {
+            match cf.parse_bytes("crypto", status, body) {
+                .Err(err) => (OAuthState.Done, step_err(err)),
+                .Ok(b) => {
+                    let id = b64(b[0..32])
+                    let secret: str = if method == "none" { "" } else { b64(b[32..64]) }
+                    let q = cf.d1_query(1u32, "DB", "INSERT INTO oauth_clients (id, name, redirects, method, secret, made_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE (SELECT COUNT(*) FROM oauth_clients WHERE used_at = 0) < $MAX_WAITING RETURNING id", [text(id.clone()), text(name.clone()), text(json_texts(to.clone())), text(method.clone()), text(if secret.len() > 0 { hash(secret.clone()) } else { "" }), int(ctx.now)])
+                    (OAuthState.RegInsert { ctx, to, method, name, id, secret }, step_call(q))
+                },
+            }
+        },
+        OAuthState.RegInsert { ctx, to, method, name, id, secret } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (OAuthState.Done, step_err(err)),
+                .Ok(made) => {
+                    if made.len() != 1 { return (OAuthState.Done, step_reply(reg_limit_res())) }
+                    let o = Obj.new()
+                    o.text("client_id", id)
+                    o.int("client_id_issued_at", ctx.now)
+                    if secret.len() > 0 {
+                        o.text("client_secret", secret)
+                        o.int("client_secret_expires_at", 0)
+                    }
+                    if name.len() > 0 { o.text("client_name", name) }
+                    o.raw("redirect_uris", json_texts(to))
+                    o.raw("grant_types", json_texts(["authorization_code", "refresh_token"]))
+                    o.raw("response_types", json_texts(["code"]))
+                    o.text("token_endpoint_auth_method", method)
+                    o.text("scope", SCOPE)
+                    let res = cf.Response.json(201, o.done())
+                    no_store(mut res)
+                    (OAuthState.Done, step_reply(res))
+                },
+            }
+        },
+        OAuthState.TokClient { ctx, secret } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (OAuthState.Done, step_err(err)),
+                .Ok(rows) => {
+                    let no = problem(401, "invalid_client", "This app isn't known, or its secret is wrong.")
+                    no.headers.set("www-authenticate", "Basic realm=\"vpages\"")
+                    let .Some(client) = client_from_rows(rows) else { return (OAuthState.Done, step_reply(no)) }
+                    if client.method != "none" && (secret.len() == 0 || hash(secret) != client.secret) { return (OAuthState.Done, step_reply(no)) }
+                    for r in all_of(ctx.req.text(), "resource") { if !is_resource(ctx, r) { return (OAuthState.Done, step_reply(problem(400, "invalid_target", "Tokens from here only work at ${ctx.resource()}."))) } }
+                    for s in (ctx.req.form("scope") ?? "").split(" ") { if s.len() > 0 && s != SCOPE { return (OAuthState.Done, step_reply(problem(400, "invalid_scope", "The only scope is $SCOPE."))) } }
+                    match ctx.req.form("grant_type") ?? "" {
+                        "authorization_code" => {
+                            let code = hash(ctx.req.form("code") ?? "")
+                            let verifier = ctx.req.form("code_verifier") ?? ""
+                            if !is_verifier(verifier) { return (OAuthState.Done, step_reply(problem(400, "invalid_grant", "This code can't be used. Start again."))) }
+                            let challenge = hash(verifier)
+                            let to = ctx.req.form("redirect_uri") ?? ""
+                            (OAuthState.TokCodeRand { ctx, client, code, to, challenge }, step_random(64))
+                        },
+                        "refresh_token" => {
+                            let refresh = ctx.req.form("refresh_token") ?? ""
+                            (OAuthState.TokRefRand { ctx, client, refresh }, step_random(32))
+                        },
+                        "" => (OAuthState.Done, step_reply(problem(400, "invalid_request", "grant_type is missing."))),
+                        _ => (OAuthState.Done, step_reply(problem(400, "unsupported_grant_type", "Only authorization_code and refresh_token are supported."))),
+                    }
+                },
+            }
+        },
+        OAuthState.TokCodeRand { ctx, client, code, to, challenge } => {
+            match cf.parse_bytes("crypto", status, body) {
+                .Err(err) => (OAuthState.Done, step_err(err)),
+                .Ok(b) => {
+                    let refresh = b64(b[0..32])
+                    let access = b64(b[32..64])
+                    let q = give_query(ctx, client.clone(), access.clone(), refresh.clone(), "g.code = ?5 AND g.code_used_at = 0 AND g.code_until > ?1 AND g.redirect = ?6 AND g.challenge = ?7", [text(code.clone()), text(to.clone()), text(challenge.clone())])
+                    (OAuthState.TokCodeGive { ctx, client, code, to, challenge, access, refresh }, step_call(q))
+                },
+            }
+        },
+        OAuthState.TokCodeGive { ctx, client, code, to, challenge, access, refresh } => {
+            let _ = ctx
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (OAuthState.Done, step_err(err)),
+                .Ok(made) => {
+                    if made.len() == 2 { return (OAuthState.Done, step_reply(token_ok_response(access, refresh))) }
+                    let q = cf.d1_query(1u32, "DB", "SELECT id FROM oauth_grants WHERE code = ? AND client = ? AND redirect = ? AND challenge = ? AND code_used_at > 0", [text(code.clone()), text(client.id.clone()), text(to.clone()), text(challenge.clone())])
+                    (OAuthState.TokCodeUsed { code, client_id: client.id, to, challenge }, step_call(q))
+                },
+            }
+        },
+        OAuthState.TokCodeUsed { code, client_id, to, challenge } => {
+            let _ = (code, client_id, to, challenge)
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (OAuthState.Done, step_err(err)),
+                .Ok(used) => {
+                    if used.len() == 1 {
+                        let q = cf.d1_run(1u32, "DB", "UPDATE oauth_grants SET ended = 1 WHERE id = ? AND ended = 0", [text(used[0].text("id"))])
+                        return (OAuthState.TokCodeEnd, step_call(q))
+                    }
+                    (OAuthState.Done, step_reply(problem(400, "invalid_grant", "This code can't be used. Start again.")))
+                },
+            }
+        },
+        OAuthState.TokCodeEnd => {
+            match cf.parse_run("DB", status, body) {
+                .Err(err) => (OAuthState.Done, step_err(err)),
+                .Ok(_) => (OAuthState.Done, step_reply(problem(400, "invalid_grant", "This code can't be used. Start again."))),
+            }
+        },
+        OAuthState.TokRefRand { ctx, client, refresh } => {
+            match cf.parse_bytes("crypto", status, body) {
+                .Err(err) => (OAuthState.Done, step_err(err)),
+                .Ok(b) => {
+                    let access = b64(b)
+                    let its = "(SELECT grant_id FROM oauth_tokens WHERE hash = ?3 AND kind = 'refresh' AND expires_at > ?1)"
+                    let q = give_query(ctx, client.clone(), access.clone(), refresh.clone(), "g.id = $its AND (SELECT COUNT(*) FROM oauth_tokens WHERE grant_id = g.id AND kind = 'access' AND expires_at > ?1) < $ACCESS_MOST", [])
+                    (OAuthState.TokRefGive { ctx, client, refresh, access }, step_call(q))
+                },
+            }
+        },
+        OAuthState.TokRefGive { ctx, client, refresh, access } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (OAuthState.Done, step_err(err)),
+                .Ok(made) => {
+                    let ok_res: Option<cf.Response> = if made.len() == 2 { .Some(token_ok_response(access, refresh.clone())) } else { .None }
+                    let q = cf.d1_run(1u32, "DB", "UPDATE oauth_tokens SET expires_at = ?1 + $ACCESS_LEFT WHERE grant_id = (SELECT grant_id FROM oauth_tokens WHERE hash = ?2 AND kind = 'refresh') AND kind = 'access' AND made_at < ?1 AND expires_at > ?1 + $ACCESS_LEFT AND hash NOT IN (SELECT n.hash FROM oauth_tokens n WHERE n.grant_id = oauth_tokens.grant_id AND n.kind = 'access' ORDER BY n.made_at DESC LIMIT $ACCESS_FULL)", [int(ctx.now), text(hash(refresh.clone()))])
+                    (OAuthState.TokRefTrim { ctx, client, refresh, ok_res }, step_call(q))
+                },
+            }
+        },
+        OAuthState.TokRefTrim { ctx, client, refresh, ok_res } => {
+            match cf.parse_run("DB", status, body) {
+                .Err(err) => (OAuthState.Done, step_err(err)),
+                .Ok(_) => {
+                    if ok_res is .Some(r) { return (OAuthState.Done, step_reply(r)) }
+                    let q = cf.d1_query(1u32, "DB", "SELECT 1 FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id AND g.ended = 0 AND g.client = ? JOIN people p ON p.id = g.person AND p.off = 0 WHERE t.hash = ? AND t.kind = 'refresh' AND t.expires_at > ?", [text(client.id), text(hash(refresh)), int(ctx.now)])
+                    (OAuthState.TokRefCheck, step_call(q))
+                },
+            }
+        },
+        OAuthState.TokRefCheck => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (OAuthState.Done, step_err(err)),
+                .Ok(good) => {
+                    if good.len() == 0 { return (OAuthState.Done, step_reply(problem(400, "invalid_grant", "This refresh token can't be used. Connect again."))) }
+                    let wait = problem(429, "temporarily_unavailable", "This connection was refreshed too often. Wait two minutes.")
+                    wait.headers.set("retry-after", "$ACCESS_LEFT")
+                    (OAuthState.Done, step_reply(wait))
+                },
+            }
+        },
+        OAuthState.RevClient { ctx, secret } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (OAuthState.Done, step_err(err)),
+                .Ok(rows) => {
+                    let no = problem(401, "invalid_client", "This app isn't known, or its secret is wrong.")
+                    no.headers.set("www-authenticate", "Basic realm=\"vpages\"")
+                    let .Some(client) = client_from_rows(rows) else { return (OAuthState.Done, step_reply(no)) }
+                    if client.method != "none" && (secret.len() == 0 || hash(secret) != client.secret) { return (OAuthState.Done, step_reply(no)) }
+                    let q = cf.d1_query(1u32, "DB", "SELECT t.grant_id FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id WHERE t.hash = ? AND g.client = ?", [text(hash(ctx.req.form("token") ?? "")), text(client.id)])
+                    (OAuthState.RevLookup, step_call(q))
+                },
+            }
+        },
+        OAuthState.RevLookup => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (OAuthState.Done, step_err(err)),
+                .Ok(rows) => {
+                    if rows.len() == 1 {
+                        let q = cf.d1_run(1u32, "DB", "UPDATE oauth_grants SET ended = 1 WHERE id = ? AND ended = 0", [text(rows[0].text("grant_id"))])
+                        return (OAuthState.RevEnd, step_call(q))
+                    }
+                    let res = cf.Response.json(200, "{}")
+                    no_store(mut res)
+                    (OAuthState.Done, step_reply(res))
+                },
+            }
+        },
+        OAuthState.RevEnd => {
+            match cf.parse_run("DB", status, body) {
+                .Err(err) => (OAuthState.Done, step_err(err)),
+                .Ok(_) => {
+                    let res = cf.Response.json(200, "{}")
+                    no_store(mut res)
+                    (OAuthState.Done, step_reply(res))
+                },
+            }
+        },
+    }
+}
+
+// --- Caller lookup (for MCP) ---
+
+pub struct Caller { pub person: Person, pub client: str }
+
 pub fn app_name(name: str) -> str { if name.len() > 0 && lower(name) != "you" { name.clone() } else { "An app" } }
 
-/// Part of the timer's round.
-pub fn tidy_oauth(c: Ctx) needs { Db } fails { cf.BindingError } {
-    let _ = Db.run("DELETE FROM oauth_tokens WHERE expires_at < ?", [int(c.now)])?
-    // The hour is so that a code can't be used again after its grant was forgotten: it has long expired.
-    let _ = Db.run("DELETE FROM oauth_grants WHERE code_until < ?1 - 3600 AND NOT EXISTS (SELECT 1 FROM oauth_tokens WHERE grant_id = oauth_grants.id)", [int(c.now)])?
-    let _ = Db.run("DELETE FROM oauth_clients WHERE ((used_at = 0 AND made_at < ?1) OR (used_at > 0 AND used_at < ?2)) AND NOT EXISTS (SELECT 1 FROM oauth_grants WHERE client = oauth_clients.id)", [int(c.now - WAITING_SECONDS), int(c.now - LEFT_SECONDS)])?
-    // Someone who fills the list from many addresses keeps others out for an hour at most.
-    let _ = Db.run("DELETE FROM oauth_clients WHERE used_at = 0 AND made_at < ?1 AND id NOT IN (SELECT id FROM oauth_clients WHERE used_at = 0 ORDER BY made_at DESC LIMIT $MAX_WAITING / 2)", [int(c.now - 3600)])?
-    let _ = Db.run("DELETE FROM oauth_tries WHERE hour < ?", [int(c.now / 3600 - 1)])?
+pub enum CallerStep {
+    Call { action: web.worker.Response },
+    Done { caller: Option<Caller> },
+    Err { err: cf.BindingError },
+}
+
+pub enum CallerState {
+    Query { ctx: Ctx },
+    Touch { caller: Caller },
+}
+
+pub fn caller_start(ctx: Ctx, raw: str) -> (CallerState, CallerStep) {
+    if raw.len() == 0 || raw.len() > 200 {
+        return (CallerState.Query { ctx: ctx.clone() }, CallerStep.Done { caller: .None })
+    }
+    let q = cf.d1_query(1u32, "DB", "SELECT p.id, p.handle, p.email, p.name, a.name AS app, g.id AS grant_id, g.used_at FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id AND g.ended = 0 AND g.resource = ?3 JOIN people p ON p.id = g.person AND p.off = 0 JOIN oauth_clients a ON a.id = g.client WHERE t.hash = ?1 AND t.kind = 'access' AND t.expires_at > ?2", [text(hash(raw)), int(ctx.now), text(ctx.resource())])
+    (CallerState.Query { ctx: ctx.clone() }, CallerStep.Call { action: q })
+}
+
+pub fn caller_step(move state: CallerState, status: u32, body: [u8]) -> (CallerState, CallerStep) {
+    match move state {
+        CallerState.Query { ctx } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (CallerState.Query { ctx }, CallerStep.Err { err }),
+                .Ok(rows) => {
+                    if rows.len() != 1 { return (CallerState.Query { ctx }, CallerStep.Done { caller: .None }) }
+                    let caller = Caller { person: person_of(rows[0]), client: app_name(rows[0].text("app")) }
+                    if rows[0].int("used_at") < ctx.now - 300 {
+                        let q = cf.d1_run(1u32, "DB", "UPDATE oauth_grants SET used_at = ? WHERE id = ?", [int(ctx.now), text(rows[0].text("grant_id"))])
+                        return (CallerState.Touch { caller }, CallerStep.Call { action: q })
+                    }
+                    (CallerState.Touch { caller: caller.clone() }, CallerStep.Done { caller: .Some(caller) })
+                },
+            }
+        },
+        CallerState.Touch { caller } => {
+            match cf.parse_run("DB", status, body) {
+                .Err(err) => (CallerState.Touch { caller }, CallerStep.Err { err }),
+                .Ok(_) => (CallerState.Touch { caller: caller.clone() }, CallerStep.Done { caller: .Some(caller) }),
+            }
+        },
+    }
+}
+
+/// Part of the timer's round (batched by tidy.blood).
+pub fn tidy_oauth_stmts(c: Ctx) -> Vec<cf.Statement> {
+    [
+        cf.Statement { sql: "DELETE FROM oauth_tokens WHERE expires_at < ?", params: [int(c.now)] },
+        cf.Statement { sql: "DELETE FROM oauth_grants WHERE code_until < ?1 - 3600 AND NOT EXISTS (SELECT 1 FROM oauth_tokens WHERE grant_id = oauth_grants.id)", params: [int(c.now)] },
+        cf.Statement { sql: "DELETE FROM oauth_clients WHERE ((used_at = 0 AND made_at < ?1) OR (used_at > 0 AND used_at < ?2)) AND NOT EXISTS (SELECT 1 FROM oauth_grants WHERE client = oauth_clients.id)", params: [int(c.now - WAITING_SECONDS), int(c.now - LEFT_SECONDS)] },
+        cf.Statement { sql: "DELETE FROM oauth_clients WHERE used_at = 0 AND made_at < ?1 AND id NOT IN (SELECT id FROM oauth_clients WHERE used_at = 0 ORDER BY made_at DESC LIMIT $MAX_WAITING / 2)", params: [int(c.now - 3600)] },
+        cf.Statement { sql: "DELETE FROM oauth_tries WHERE hour < ?", params: [int(c.now / 3600 - 1)] },
+    ]
 }

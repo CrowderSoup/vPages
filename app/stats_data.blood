@@ -19,7 +19,7 @@ priv fn last_day(s: Span) -> str { day_of(s.today * 86400) }
 pub struct Counted { pub views: i64, pub visits: i64, pub views_before: i64, pub visits_before: i64, pub days: Vec<DayCount> }
 
 /// Rows with a day, views and visits, as every day of the span and what was before it.
-priv fn counted(rows: Vec<cf.Row>, s: Span) -> Counted {
+pub fn counted_from_rows(rows: Vec<cf.Row>, s: Span) -> Counted {
     let by: Map<str, u64> = Map.new()
     for i in 0..rows.len() { by.insert(rows[i].text("day"), i + 1) }
     let out = Counted { views: 0, visits: 0, views_before: 0, visits_before: 0, days: [] }
@@ -37,19 +37,19 @@ priv fn counted(rows: Vec<cf.Row>, s: Span) -> Counted {
 }
 
 /// One project, or with "" all of them together.
-pub fn count_views(c: Ctx, project: str, s: Span) -> Counted needs { Db } fails { cf.BindingError } {
-    counted(Db.query("SELECT day, SUM(views) AS views, SUM(visits) AS visits FROM (SELECT day, views, visits FROM day_totals WHERE person = ?1 AND project = ?2 AND day BETWEEN ?3 AND ?4 UNION ALL SELECT day, COUNT(*), COUNT(DISTINCT visitor) FROM hits WHERE person = ?1 AND (?2 = '' OR project = ?2) AND day BETWEEN ?3 AND ?4 GROUP BY day) GROUP BY day", [int(c.person.id), text(project), text(first_day(s)), text(last_day(s))])?, s)
+pub fn count_views_query(c: Ctx, project: str, s: Span) -> web.worker.Response {
+    cf.d1_query(1u32, "DB", "SELECT day, SUM(views) AS views, SUM(visits) AS visits FROM (SELECT day, views, visits FROM day_totals WHERE person = ?1 AND project = ?2 AND day BETWEEN ?3 AND ?4 UNION ALL SELECT day, COUNT(*), COUNT(DISTINCT visitor) FROM hits WHERE person = ?1 AND (?2 = '' OR project = ?2) AND day BETWEEN ?3 AND ?4 GROUP BY day) GROUP BY day", [int(c.person.id), text(project), text(first_day(s)), text(last_day(s))])
 }
 
 /// Every project's days in one go, for `project_count` to pick from.
-pub fn counts_by_project(c: Ctx, s: Span) -> Vec<cf.Row> needs { Db } fails { cf.BindingError } {
-    Db.query("SELECT project, day, SUM(views) AS views, SUM(visits) AS visits FROM (SELECT project, day, views, visits FROM day_totals WHERE person = ?1 AND project != '' AND day BETWEEN ?2 AND ?3 UNION ALL SELECT project, day, COUNT(*), COUNT(DISTINCT visitor) FROM hits WHERE person = ?1 AND day BETWEEN ?2 AND ?3 GROUP BY project, day) GROUP BY project, day", [int(c.person.id), text(first_day(s)), text(last_day(s))])?
+pub fn counts_by_project_query(c: Ctx, s: Span) -> web.worker.Response {
+    cf.d1_query(1u32, "DB", "SELECT project, day, SUM(views) AS views, SUM(visits) AS visits FROM (SELECT project, day, views, visits FROM day_totals WHERE person = ?1 AND project != '' AND day BETWEEN ?2 AND ?3 UNION ALL SELECT project, day, COUNT(*), COUNT(DISTINCT visitor) FROM hits WHERE person = ?1 AND day BETWEEN ?2 AND ?3 GROUP BY project, day) GROUP BY project, day", [int(c.person.id), text(first_day(s)), text(last_day(s))])
 }
 
 pub fn project_count(all: Vec<cf.Row>, project: str, s: Span) -> Counted {
     let own: Vec<cf.Row> = []
     for r in all { if r.text("project") == project { own.push(r.clone()) } }
-    counted(own, s)
+    counted_from_rows(own, s)
 }
 
 /// The busiest day that is over. Today only when nothing before it had a view.
@@ -67,15 +67,16 @@ pub struct Ranked { pub rank: i64, pub slug: str, pub what: str, pub views: i64,
 /// `count` and `total` are of all there are, `matching` of those that have `q` in them.
 pub struct Ranking { pub rows: Vec<Ranked>, pub count: i64, pub total: i64, pub peak: i64, pub matching: i64 }
 
-/// Pages, or with `refs` where visits came from, by "views" or "visits". They keep their place when `q` picks some.
-pub fn ranking(c: Ctx, project: str, s: Span, refs: bool, sort: str, q: str, most: i64) -> Ranking needs { Db } fails { cf.BindingError } {
+pub fn ranking_query(c: Ctx, project: str, s: Span, refs: bool, sort: str, q: str, most: i64) -> web.worker.Response {
     let pages: str = "SELECT f.project AS project, f.path AS what, f.views, f.visits FROM day_pages f JOIN projects p ON p.id = f.project AND p.person = ?1 WHERE (?2 = '' OR f.project = ?2) AND f.day BETWEEN ?3 AND ?4 UNION ALL SELECT project, path, COUNT(*), COUNT(DISTINCT visitor) FROM hits WHERE person = ?1 AND (?2 = '' OR project = ?2) AND day BETWEEN ?3 AND ?4 GROUP BY day, project, path"
     let places: str = "SELECT '' AS project, host AS what, views, visits FROM day_referrers WHERE person = ?1 AND project = ?2 AND day BETWEEN ?3 AND ?4 UNION ALL SELECT '', referrer, COUNT(*), COUNT(DISTINCT visitor) FROM hits WHERE person = ?1 AND (?2 = '' OR project = ?2) AND referrer IS NOT NULL AND day BETWEEN ?3 AND ?4 GROUP BY day, referrer"
     let first: str = if sort == "views" { "views" } else { "visits" }
     let other: str = if sort == "views" { "visits" } else { "views" }
     let words: str = if refs { "CASE a.what WHEN '' THEN 'direct' ELSE a.what END" } else { "COALESCE(p.slug, '') || a.what" }
-    // The totals are there even when nothing matches.
-    let rows = Db.query("WITH sums AS (SELECT project, what, SUM(views) AS views, SUM(visits) AS visits FROM (${if refs { places } else { pages }}) GROUP BY project, what), named AS (SELECT a.what, a.views, a.visits, COALESCE(p.slug, '') AS slug, $words AS words FROM sums a LEFT JOIN projects p ON p.id = a.project), placed AS (SELECT *, ROW_NUMBER() OVER (ORDER BY $first DESC, $other DESC, words) AS place FROM named), found AS (SELECT *, COUNT(*) OVER () AS matching FROM placed WHERE ?5 = '' OR instr(lower(words), lower(?5)) > 0) SELECT t.n, t.total, t.peak, f.* FROM (SELECT COUNT(*) AS n, COALESCE(SUM($first), 0) AS total, COALESCE(MAX($first), 0) AS peak FROM named) t LEFT JOIN (SELECT * FROM found ORDER BY place LIMIT ?6) f ON 1 = 1 ORDER BY f.place", [int(c.person.id), text(project), text(day_of(s.start * 86400)), text(last_day(s)), text(q), int(most)])?
+    cf.d1_query(1u32, "DB", "WITH sums AS (SELECT project, what, SUM(views) AS views, SUM(visits) AS visits FROM (${if refs { places } else { pages }}) GROUP BY project, what), named AS (SELECT a.what, a.views, a.visits, COALESCE(p.slug, '') AS slug, $words AS words FROM sums a LEFT JOIN projects p ON p.id = a.project), placed AS (SELECT *, ROW_NUMBER() OVER (ORDER BY $first DESC, $other DESC, words) AS place FROM named), found AS (SELECT *, COUNT(*) OVER () AS matching FROM placed WHERE ?5 = '' OR instr(lower(words), lower(?5)) > 0) SELECT t.n, t.total, t.peak, f.* FROM (SELECT COUNT(*) AS n, COALESCE(SUM($first), 0) AS total, COALESCE(MAX($first), 0) AS peak FROM named) t LEFT JOIN (SELECT * FROM found ORDER BY place LIMIT ?6) f ON 1 = 1 ORDER BY f.place", [int(c.person.id), text(project), text(day_of(s.start * 86400)), text(last_day(s)), text(q), int(most)])
+}
+
+pub fn ranking_from_rows(rows: Vec<cf.Row>) -> Ranking {
     let out = Ranking { rows: [], count: rows[0].int("n"), total: rows[0].int("total"), peak: rows[0].int("peak"), matching: 0 }
     for r in rows {
         if r.is_null("place") { continue }

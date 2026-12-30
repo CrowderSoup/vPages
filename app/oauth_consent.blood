@@ -4,55 +4,55 @@ namespace vpages
 /// The longest address that comes back from signing in: see `safe_back`.
 const MAX_BACK: u64 = 2500
 
-/// What an app asks for, once the app and the address it named are known to belong together.
 priv struct Ask { client: Client, redirect: str, state: str, challenge: str }
 
-/// Where an address leads, in words.
 priv fn place_of(address: str) -> str {
     let .Some(r) = redirect_of(address) else { return "an unknown place" }
     if r.scheme == "https" { return "${r.host}${r.port}" }
     if r.scheme == "http" { "a program on this computer" } else { "the ${r.scheme} app on this computer" }
 }
 
-/// Something is wrong with what the app asked. Nobody is sent to the app for that, as is usual: anyone can register one, so
-/// our address would lead wherever they like without a word to the person.
-priv fn wrong(c: Ctx, why: str) -> Stop { Stop { res: say(c, 400, "Can't connect", "$why Nothing was connected. Go back to the app and try again.", "", "") } }
+priv fn wrong_res(c: Ctx, why: str) -> cf.Response {
+    say(c, 400, "Can't connect", "$why Nothing was connected. Go back to the app and try again.", "", "")
+}
 
-/// Always read from the address, when the page is shown and again when the answer comes.
-priv fn read_ask(c: Ctx) -> Ask needs { Db } fails { Stop, cf.BindingError } {
+priv fn need_person_here_res(c: Ctx) -> Option<cf.Response> {
+    if c.signed_in() { return .None }
+    let back = "${c.req.path()}?${c.req.query_string()}"
+    if back.len() > MAX_BACK { return .Some(say(c, 200, "Sign in first", "Then go back to the app and connect it again.", "/login/", "Sign in")) }
+    .Some(go("/login/?next=${cf.url_encode(back)}"))
+}
+
+priv fn parse_query_params(c: Ctx) -> Result<Map<str, str>, cf.Response> {
     let query = c.req.query_string()
-    if query.len() > 6000 { fail wrong(c, "What the app asked is too long.") }
+    if query.len() > 6000 { return .Err(wrong_res(c, "What the app asked is too long.")) }
     let one: Map<str, str> = Map.new()
     for name in ["client_id", "redirect_uri", "response_type", "scope", "state", "code_challenge", "code_challenge_method"] {
         let all = all_of(query, name)
-        if all.len() > 1 { fail wrong(c, "The app asked for $name twice.") }
+        if all.len() > 1 { return .Err(wrong_res(c, "The app asked for $name twice.")) }
         one.insert(name.clone(), if all.len() == 1 { all[0].clone() } else { "" })
     }
-    let .Some(client) = client_with(one.get("client_id") ?? "")? else { fail wrong(c, "This app isn't known here, or not any more.") }
+    .Ok(one)
+}
+
+priv fn validate_ask(c: Ctx, one: Map<str, str>, client: Client) -> Result<Ask, cf.Response> {
+    let query = c.req.query_string()
     let to: str = one.get("redirect_uri") ?? ""
     if to.len() == 0 && client.redirects.len() == 1 { to = client.redirects[0].clone() }
     let known = false
     for r in client.redirects { if redirect_fits(r, to) { known = true } }
-    if !known { fail wrong(c, "The app wants to send you to an address it didn't register.") }
-    if (one.get("response_type") ?? "") != "code" { fail wrong(c, "The app asked for something other than a code.") }
-    for s in (one.get("scope") ?? "").split(" ") { if s.len() > 0 && s != SCOPE { fail wrong(c, "The app asked for a scope there isn't.") } }
-    for r in all_of(query, "resource") { if !is_resource(c, r) { fail wrong(c, "The app asked for access to another place than this one.") } }
+    if !known { return .Err(wrong_res(c, "The app wants to send you to an address it didn't register.")) }
+    if (one.get("response_type") ?? "") != "code" { return .Err(wrong_res(c, "The app asked for something other than a code.")) }
+    for s in (one.get("scope") ?? "").split(" ") { if s.len() > 0 && s != SCOPE { return .Err(wrong_res(c, "The app asked for a scope there isn't.")) } }
+    for r in all_of(query, "resource") { if !is_resource(c, r) { return .Err(wrong_res(c, "The app asked for access to another place than this one.")) } }
     let challenge: str = one.get("code_challenge") ?? ""
-    if (one.get("code_challenge_method") ?? "") != "S256" || challenge.len() != 43 || unb64(challenge) is .None { fail wrong(c, "The app has to use PKCE with S256.") }
-    Ask { client, redirect: to, state: one.get("state") ?? "", challenge }
+    if (one.get("code_challenge_method") ?? "") != "S256" || challenge.len() != 43 || unb64(challenge) is .None {
+        return .Err(wrong_res(c, "The app has to use PKCE with S256."))
+    }
+    .Ok(Ask { client: client.clone(), redirect: to, state: one.get("state") ?? "", challenge })
 }
 
-/// Whoever isn't signed in does that first, and comes back to the same question.
-priv fn need_person_here(c: Ctx) fails { Stop } {
-    if c.signed_in() { return }
-    let back = "${c.req.path()}?${c.req.query_string()}"
-    if back.len() > MAX_BACK { fail Stop { res: say(c, 200, "Sign in first", "Then go back to the app and connect it again.", "/login/", "Sign in") } }
-    fail Stop { res: go("/login/?next=${cf.url_encode(back)}") }
-}
-
-pub fn authorize(c: Ctx) -> cf.Response needs { Db } fails { Stop, cf.BindingError } {
-    let ask = read_ask(c)?
-    need_person_here(c)?
+priv fn render_consent(c: Ctx, ask: Ask) -> cf.Response {
     let name = app_name(ask.client.name)
     let handle = c.person.handle.clone()
     let place = place_of(ask.redirect)
@@ -83,19 +83,29 @@ pub fn authorize(c: Ctx) -> cf.Response needs { Db } fails { Stop, cf.BindingErr
     res
 }
 
-/// The answer. The address of the form is that of the page, so what was asked comes along and is looked at again.
-pub fn decide(c: Ctx) -> cf.Response needs { Db, cf.Crypto } fails { Stop, cf.BindingError } {
-    need_own_form(c)?
-    let ask = read_ask(c)?
-    need_person_here(c)?
-    let q: str = "error=access_denied"
-    if c.req.form("answer") == .Some("yes") {
-        let code = new_secret()?
-        let made = Db.query("INSERT INTO oauth_grants (id, client, person, code, redirect, challenge, code_until, resource, made_at, used_at) SELECT ?1, a.id, p.id, ?4, ?5, ?6, ?7 + $CODE_SECONDS, ?8, ?7, ?7 FROM oauth_clients a, sessions s JOIN people p ON p.id = s.person AND p.off = 0 WHERE a.id = ?2 AND s.hash = ?3 AND s.expires_at > ?7 RETURNING id", [text(new_id()?), text(ask.client.id), text(c.session), text(hash(code)?), text(ask.redirect), text(ask.challenge), int(c.now), text(c.resource())])?
-        if made.len() != 1 { fail wrong(c, "You were just signed out.") }
-        let _ = Db.run("UPDATE oauth_clients SET used_at = ? WHERE id = ?", [int(c.now), text(ask.client.id)])?
-        q = "code=$code"
-    }
+pub enum ConsentState {
+    Done,
+    LoadClient { ctx: Ctx, one: Map<str, str>, is_decide: bool },
+    DecideRand { ctx: Ctx, ask: Ask },
+    DecideInsert { ctx: Ctx, ask: Ask, code: str },
+    DecideTouch { ctx: Ctx, ask: Ask, code: str },
+}
+
+pub fn authorize_start(c: Ctx) -> (ConsentState, Step) {
+    let one = match parse_query_params(c) { .Ok(m) => m, .Err(res) => return (ConsentState.Done, step_reply(res)) }
+    let cid = one.get("client_id") ?? ""
+    (ConsentState.LoadClient { ctx: c.clone(), one, is_decide: false }, step_call(client_query(cid)))
+}
+
+pub fn decide_start(c: Ctx) -> (ConsentState, Step) {
+    if check_own_form(c) is .Some(res) { return (ConsentState.Done, step_reply(res)) }
+    let one = match parse_query_params(c) { .Ok(m) => m, .Err(res) => return (ConsentState.Done, step_reply(res)) }
+    let cid = one.get("client_id") ?? ""
+    (ConsentState.LoadClient { ctx: c.clone(), one, is_decide: true }, step_call(client_query(cid)))
+}
+
+priv fn decide_redirect(c: Ctx, ask: Ask, q_in: str) -> cf.Response {
+    let q = q_in.clone()
     if ask.state.len() > 0 { q.push("&state=${cf.url_encode(ask.state)}") }
     let res = go(with_query(ask.redirect, "$q&iss=${cf.url_encode(c.issuer())}"))
     no_store(mut res)
@@ -103,18 +113,70 @@ pub fn decide(c: Ctx) -> cf.Response needs { Db, cf.Crypto } fails { Stop, cf.Bi
     res
 }
 
+pub fn consent_step(move state: ConsentState, status: u32, body: [u8]) -> (ConsentState, Step) {
+    match move state {
+        ConsentState.Done => (ConsentState.Done, step_reply(cf.Response.not_found())),
+        ConsentState.LoadClient { ctx, one, is_decide } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ConsentState.Done, step_err(err)),
+                .Ok(rows) => {
+                    let .Some(client) = client_from_rows(rows) else { return (ConsentState.Done, step_reply(wrong_res(ctx, "This app isn't known here, or not any more."))) }
+                    let ask = match validate_ask(ctx, one, client) { .Ok(a) => a, .Err(res) => return (ConsentState.Done, step_reply(res)) }
+                    if need_person_here_res(ctx) is .Some(res) { return (ConsentState.Done, step_reply(res)) }
+                    if !is_decide { return (ConsentState.Done, step_reply(render_consent(ctx, ask))) }
+                    if ctx.req.form("answer") != .Some("yes") {
+                        return (ConsentState.Done, step_reply(decide_redirect(ctx, ask, "error=access_denied")))
+                    }
+                    (ConsentState.DecideRand { ctx, ask }, step_random(48))
+                },
+            }
+        },
+        ConsentState.DecideRand { ctx, ask } => {
+            match cf.parse_bytes("crypto", status, body) {
+                .Err(err) => (ConsentState.Done, step_err(err)),
+                .Ok(b) => {
+                    let code = b64(b[0..32])
+                    let gid = uuid_from_bytes(b[32..48].to_vec())
+                    let q = cf.d1_query(1u32, "DB", "INSERT INTO oauth_grants (id, client, person, code, redirect, challenge, code_until, resource, made_at, used_at) SELECT ?1, a.id, p.id, ?4, ?5, ?6, ?7 + $CODE_SECONDS, ?8, ?7, ?7 FROM oauth_clients a, sessions s JOIN people p ON p.id = s.person AND p.off = 0 WHERE a.id = ?2 AND s.hash = ?3 AND s.expires_at > ?7 RETURNING id", [text(gid), text(ask.client.id.clone()), text(ctx.session.clone()), text(hash(code.clone())), text(ask.redirect.clone()), text(ask.challenge.clone()), int(ctx.now), text(ctx.resource())])
+                    (ConsentState.DecideInsert { ctx, ask, code }, step_call(q))
+                },
+            }
+        },
+        ConsentState.DecideInsert { ctx, ask, code } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ConsentState.Done, step_err(err)),
+                .Ok(made) => {
+                    if made.len() != 1 { return (ConsentState.Done, step_reply(wrong_res(ctx, "You were just signed out."))) }
+                    let q = cf.d1_run(1u32, "DB", "UPDATE oauth_clients SET used_at = ? WHERE id = ?", [int(ctx.now), text(ask.client.id.clone())])
+                    (ConsentState.DecideTouch { ctx, ask, code }, step_call(q))
+                },
+            }
+        },
+        ConsentState.DecideTouch { ctx, ask, code } => {
+            match cf.parse_run("DB", status, body) {
+                .Err(err) => (ConsentState.Done, step_err(err)),
+                .Ok(_) => (ConsentState.Done, step_reply(decide_redirect(ctx, ask, "code=$code"))),
+            }
+        },
+    }
+}
+
 // --- For Settings ----------------------------------------------------------------------------------------------------
 
 pub struct LinkedApp { pub client: str, pub name: str, pub place: str, pub since: i64, pub used: i64 }
 
-pub fn linked_apps(c: Ctx) -> Vec<LinkedApp> needs { Db } fails { cf.BindingError } {
+pub fn linked_apps_query(c: Ctx) -> web.worker.Response {
+    cf.d1_query(1u32, "DB", "SELECT a.id, a.name, MIN(g.made_at) AS since, MAX(g.used_at) AS used, g.redirect FROM oauth_grants g JOIN oauth_clients a ON a.id = g.client WHERE g.person = ?1 AND g.ended = 0 AND EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.grant_id = g.id AND t.expires_at > ?2) GROUP BY a.id ORDER BY used DESC, a.id", [int(c.person.id), int(c.now)])
+}
+
+pub fn linked_apps_from_rows(rows: Vec<cf.Row>) -> Vec<LinkedApp> {
     let out: Vec<LinkedApp> = []
-    for r in Db.query("SELECT a.id, a.name, MIN(g.made_at) AS since, MAX(g.used_at) AS used, g.redirect FROM oauth_grants g JOIN oauth_clients a ON a.id = g.client WHERE g.person = ?1 AND g.ended = 0 AND EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.grant_id = g.id AND t.expires_at > ?2) GROUP BY a.id ORDER BY used DESC, a.id", [int(c.person.id), int(c.now)])? {
+    for r in rows {
         out.push(LinkedApp { client: r.text("id"), name: app_name(r.text("name")), place: place_of(r.text("redirect")), since: r.int("since"), used: r.int("used") })
     }
     out
 }
 
-pub fn disconnect_app(c: Ctx, client: str) -> bool needs { Db } fails { cf.BindingError } {
-    Db.query("UPDATE oauth_grants SET ended = 1 WHERE person = ? AND client = ? AND ended = 0 RETURNING id", [int(c.person.id), text(client)])?.len() > 0
+pub fn disconnect_app_query(c: Ctx, client: str) -> web.worker.Response {
+    cf.d1_run(1u32, "DB", "UPDATE oauth_grants SET ended = 1 WHERE person = ? AND client = ? AND ended = 0", [int(c.person.id), text(client)])
 }

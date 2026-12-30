@@ -6,39 +6,156 @@ pub struct Letter { pub to: str, pub subject: str, pub body: str }
 
 const MAIL_TRIES: i64 = 5
 
-priv fn mail_kept() -> bool needs { cf.Vars } { (cf.Vars.get("MAIL_KEPT") ?? "") == "1" }
-
-/// The answer to the browser should go through `with_mail`, so that it leaves at once.
-pub fn post_letter(c: Ctx, l: Letter) needs { Db, cf.Crypto, cf.Vars } fails { cf.BindingError } {
-    let body = if mail_kept() { l.body.clone() } else { sealed("mail", l.body)? }
-    let _ = Db.run("INSERT INTO outbox (to_email, subject, body, made_at) VALUES (?, ?, ?, ?)", [text(l.to), text(l.subject), text(body), int(c.now)])?
-}
-
 pub fn with_mail(mut res: cf.Response) { res.headers.set("x-vpages-mail", "1") }
 
-pub fn send_letters(c: Ctx) -> cf.Response needs { Db, cf.Fetch, cf.Crypto, cf.Vars } fails { cf.BindingError } {
-    let res = cf.Response.text(200, "")
-    if mail_kept() { return res }
-    // Counting the try first claims it, so that two runs at once don't send it twice.
-    for r in Db.query("UPDATE outbox SET tries = tries + 1, tried_at = ?1 WHERE id IN (SELECT id FROM outbox WHERE tries < $MAIL_TRIES AND tried_at < ?1 - 55 ORDER BY id LIMIT 20) RETURNING id, to_email, subject, body", [int(c.now)])? {
-        // One that can't be sent mustn't hold up the others. The log doesn't say who it was for.
-        try { send_letter(r)? } catch { cf.BindingError { binding, reason } => res.log = "mail: letter ${r.int("id")} wasn't sent. $binding: $reason" }
-    }
-    res
+// --- Reusable sub-machine: post_letter ---
+
+pub enum PostLetterStep {
+    Call { action: web.worker.Response },
+    Done,
+    Err { err: cf.BindingError },
 }
 
-priv fn send_letter(r: cf.Row) needs { Db, cf.Fetch, cf.Crypto, cf.Vars } fails { cf.BindingError } {
-    let o = Obj.new()
-    o.text("from", cf.Vars.get("MAIL_FROM") ?? "")
-    o.raw("to", json_texts([r.text("to_email")]))
-    o.text("subject", r.text("subject"))
-    let .Some(body) = unsealed("mail", r.text("body"))? else { fail cf.BindingError { binding: "SIGNING_KEY", reason: "it isn't the one this letter was sealed with" } }
-    o.text("text", body)
-    let ask = cf.Request { method: "POST", url: "https://api.resend.com/emails", body: std.bytes.of_str(o.done()) }
-    ask.headers.set("content-type", "application/json")
-    ask.headers.set("authorization", "Bearer ${cf.Vars.get("RESEND_KEY") ?? ""}")
-    ask.headers.set("idempotency-key", "vpages-${hash("${r.text("to_email")} ${r.text("body")}")?}")
-    let res = cf.Fetch.send(ask)?
-    if res.status < 200 || res.status > 299 { fail cf.BindingError { binding: "Resend", reason: "it answered ${res.status}" } }
-    let _ = Db.run("DELETE FROM outbox WHERE id = ?", [int(r.int("id"))])?
+pub enum PostLetterState {
+    VarKept { ctx: Ctx, letter: Letter },
+    Seal { ctx: Ctx, letter: Letter },
+    Insert { ctx: Ctx },
+}
+
+pub fn post_letter_start(ctx: Ctx, letter: Letter) -> (PostLetterState, web.worker.Response) {
+    (PostLetterState.VarKept { ctx: ctx.clone(), letter: letter.clone() }, cf.var_get(1u32, "MAIL_KEPT"))
+}
+
+pub fn post_letter_step(move state: PostLetterState, status: u32, body: [u8]) -> (PostLetterState, PostLetterStep) {
+    match move state {
+        PostLetterState.VarKept { ctx, letter } => {
+            if parse_var(status, body) == "1" {
+                let q = cf.d1_run(1u32, "DB", "INSERT INTO outbox (to_email, subject, body, made_at) VALUES (?, ?, ?, ?)", [text(letter.to), text(letter.subject), text(letter.body), int(ctx.now)])
+                return (PostLetterState.Insert { ctx }, PostLetterStep.Call { action: q })
+            }
+            let act = cf.crypto_seal(1u32, ctx.sealing_key(), std.bytes.of_str("mail"), std.bytes.of_str(letter.body))
+            (PostLetterState.Seal { ctx, letter }, PostLetterStep.Call { action: act })
+        },
+        PostLetterState.Seal { ctx, letter } => {
+            match cf.parse_bytes("crypto", status, body) {
+                .Err(err) => (PostLetterState.Insert { ctx }, PostLetterStep.Err { err }),
+                .Ok(sealed_bytes) => {
+                    let q = cf.d1_run(1u32, "DB", "INSERT INTO outbox (to_email, subject, body, made_at) VALUES (?, ?, ?, ?)", [text(letter.to), text(letter.subject), text(b64(sealed_bytes)), int(ctx.now)])
+                    (PostLetterState.Insert { ctx }, PostLetterStep.Call { action: q })
+                },
+            }
+        },
+        PostLetterState.Insert { ctx } => {
+            match cf.parse_run("DB", status, body) {
+                .Err(err) => (PostLetterState.Insert { ctx }, PostLetterStep.Err { err }),
+                .Ok(_) => (PostLetterState.Insert { ctx }, PostLetterStep.Done),
+            }
+        },
+    }
+}
+
+// --- Route sub-machine: /_inside/mail ---
+
+pub enum MailState {
+    VarKept { ctx: Ctx },
+    VarFrom { ctx: Ctx },
+    VarKey { ctx: Ctx, mail_from: str },
+    Claim { ctx: Ctx, mail_from: str, resend_key: str },
+    Unseal { ctx: Ctx, mail_from: str, resend_key: str, rows: Vec<cf.Row>, idx: u64, log: str },
+    Send { ctx: Ctx, mail_from: str, resend_key: str, rows: Vec<cf.Row>, idx: u64, log: str },
+    Delete { ctx: Ctx, mail_from: str, resend_key: str, rows: Vec<cf.Row>, idx: u64, log: str },
+}
+
+pub fn mail_start(ctx: Ctx) -> (MailState, Step) {
+    (MailState.VarKept { ctx: ctx.clone() }, step_var("MAIL_KEPT"))
+}
+
+priv fn mail_next(ctx: Ctx, mail_from: str, resend_key: str, rows: Vec<cf.Row>, idx: u64, log: str) -> (MailState, Step) {
+    let i = idx
+    let cur_log = log.clone()
+    while i < rows.len() {
+        let raw = unb64(rows[i].text("body")) ?? []
+        if raw.len() < 28 {
+            cur_log = "mail: letter ${rows[i].int("id")} wasn't sent. SIGNING_KEY: it isn't the one this letter was sealed with"
+            i += 1
+            continue
+        }
+        let act = cf.crypto_open(1u32, ctx.sealing_key(), std.bytes.of_str("mail"), raw)
+        return (MailState.Unseal { ctx: ctx.clone(), mail_from: mail_from.clone(), resend_key: resend_key.clone(), rows: rows.clone(), idx: i, log: cur_log }, step_call(act))
+    }
+    let res = cf.Response.text(200, "")
+    res.log = cur_log
+    (MailState.VarKept { ctx: ctx.clone() }, step_reply(res))
+}
+
+pub fn mail_step(move state: MailState, status: u32, body: [u8]) -> (MailState, Step) {
+    match move state {
+        MailState.VarKept { ctx } => {
+            if parse_var(status, body) == "1" {
+                return (MailState.VarKept { ctx }, step_reply(cf.Response.text(200, "")))
+            }
+            (MailState.VarFrom { ctx }, step_var("MAIL_FROM"))
+        },
+        MailState.VarFrom { ctx } => {
+            let mail_from = parse_var(status, body)
+            (MailState.VarKey { ctx, mail_from }, step_var("RESEND_KEY"))
+        },
+        MailState.VarKey { ctx, mail_from } => {
+            let resend_key = parse_var(status, body)
+            let q = cf.d1_query(1u32, "DB", "UPDATE outbox SET tries = tries + 1, tried_at = ?1 WHERE id IN (SELECT id FROM outbox WHERE tries < $MAIL_TRIES AND tried_at < ?1 - 55 ORDER BY id LIMIT 20) RETURNING id, to_email, subject, body", [int(ctx.now)])
+            (MailState.Claim { ctx, mail_from, resend_key }, step_call(q))
+        },
+        MailState.Claim { ctx, mail_from, resend_key } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (MailState.VarKept { ctx }, step_err(err)),
+                .Ok(rows) => mail_next(ctx, mail_from, resend_key, rows, 0, ""),
+            }
+        },
+        MailState.Unseal { ctx, mail_from, resend_key, rows, idx, log } => {
+            let r = rows[idx].clone()
+            match cf.parse_bytes("crypto", status, body) {
+                .Err(_) => {
+                    let next_log = "mail: letter ${r.int("id")} wasn't sent. SIGNING_KEY: it isn't the one this letter was sealed with"
+                    mail_next(ctx, mail_from, resend_key, rows, idx + 1, next_log)
+                },
+                .Ok(plain_bytes) => {
+                    let o = Obj.new()
+                    o.text("from", mail_from)
+                    o.raw("to", json_texts([r.text("to_email")]))
+                    o.text("subject", r.text("subject"))
+                    o.text("text", std.text.from_utf8_lossy(plain_bytes))
+                    let ask = cf.Request { method: "POST", url: "https://api.resend.com/emails", body: std.bytes.of_str(o.done()) }
+                    ask.headers.set("content-type", "application/json")
+                    ask.headers.set("authorization", "Bearer $resend_key")
+                    ask.headers.set("idempotency-key", "vpages-${hash("${r.text("to_email")} ${r.text("body")}")}")
+                    (MailState.Send { ctx, mail_from, resend_key, rows, idx, log }, step_fetch(ask))
+                },
+            }
+        },
+        MailState.Send { ctx, mail_from, resend_key, rows, idx, log } => {
+            let r = rows[idx].clone()
+            match cf.parse_fetch(status, body) {
+                .Err(err) => {
+                    let next_log = "mail: letter ${r.int("id")} wasn't sent. ${err.binding}: ${err.reason}"
+                    mail_next(ctx, mail_from, resend_key, rows, idx + 1, next_log)
+                },
+                .Ok(res) => {
+                    if res.status < 200 || res.status > 299 {
+                        let next_log = "mail: letter ${r.int("id")} wasn't sent. Resend: it answered ${res.status}"
+                        return mail_next(ctx, mail_from, resend_key, rows, idx + 1, next_log)
+                    }
+                    let q = cf.d1_run(1u32, "DB", "DELETE FROM outbox WHERE id = ?", [int(r.int("id"))])
+                    (MailState.Delete { ctx, mail_from, resend_key, rows, idx, log }, step_call(q))
+                },
+            }
+        },
+        MailState.Delete { ctx, mail_from, resend_key, rows, idx, log } => {
+            let r = rows[idx].clone()
+            let next_log = match cf.parse_run("DB", status, body) {
+                .Err(err) => "mail: letter ${r.int("id")} wasn't sent. ${err.binding}: ${err.reason}",
+                .Ok(_) => log,
+            }
+            mail_next(ctx, mail_from, resend_key, rows, idx + 1, next_log)
+        },
+    }
 }

@@ -1,35 +1,33 @@
-/// What blood-web's Worker calls: `start` with a request, `resume` for its answer, `flush` when the answer
-/// didn't fit, `close`. A call to D1, R2, Crypto or Fetch waits inside `resume`, so there is only ever one.
+/// Zero-import step-based WASM entry for blood-web's Worker.
+/// One shared WASM instance handles all concurrent requests via boxed `vpages.Machine` handles.
 namespace vpages.worker
 
-priv struct Conn { raw: Vec<u8> }
-
 @export("bw_http_start")
-pub fn bw_http_start(raw: [u8]) -> u64 { std.hot.box_new(Conn { raw: raw.to_vec() }) }
+pub fn bw_http_start(raw: [u8]) -> u64 {
+    std.hot.box_new(vpages.start_request(cf.Request.read(raw)))
+}
 
 @export("bw_http_resume")
 pub fn bw_http_resume(handle: u64, req_id: u32, status: u32, body: [u8], mut out: [u8]) -> u32 {
-    let _ = (req_id, status, body.len())
-    let .Some(conn) = std.hot.try_box_take<Conn>(handle) else { return 0 }
-    let answer: str = provide { cf.host.Worker, vpages.Db.Live, vpages.Files.Live } {
-        cf.host.answer(vpages.answer_request(cf.Request.read(conn.raw)))
-    }
-    let n = put(answer, mut out)
-    conn.raw = if n.to_u64() > out.len() { std.slice.to_vec(answer) } else { [] }
-    let _ = std.hot.try_box_put<Conn>(handle, move conn)
+    let .Some(m) = std.hot.try_box_take<vpages.Machine>(handle) else { return 0 }
+    let res = vpages.step_request(mut m, req_id, status, body)
+    let enc = res.encode()
+    let n = put(enc, mut out)
+    m.pending_out = if n.to_u64() > out.len() { std.slice.to_vec(enc) } else { [] }
+    let _ = std.hot.try_box_put<vpages.Machine>(handle, move m)
     n
 }
 
 @export("bw_http_flush")
 pub fn bw_http_flush(handle: u64, mut out: [u8]) -> u32 {
-    let .Some(conn) = std.hot.try_box_take<Conn>(handle) else { return 0 }
-    let n = put(conn.raw, mut out)
-    let _ = std.hot.try_box_put<Conn>(handle, move conn)
+    let .Some(m) = std.hot.try_box_take<vpages.Machine>(handle) else { return 0 }
+    let n = put(m.pending_out, mut out)
+    let _ = std.hot.try_box_put<vpages.Machine>(handle, move m)
     n
 }
 
 @export("bw_http_close")
-pub fn bw_http_close(handle: u64) -> u32 { if std.hot.try_box_drop<Conn>(handle) { 1 } else { 0 } }
+pub fn bw_http_close(handle: u64) -> u32 { if std.hot.try_box_drop<vpages.Machine>(handle) { 1 } else { 0 } }
 
 priv fn put(s: [u8], mut out: [u8]) -> u32 {
     if s.len() <= out.len() { let _ = std.slice.copy_bytes(mut out, s) }

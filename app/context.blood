@@ -21,6 +21,8 @@ pub struct Ctx {
     pub person: Person
     /// The session's hash.
     pub session: str
+    /// Decoded SIGNING_KEY (32+ bytes).
+    pub signing_key: Vec<u8> = []
 }
 
 pub fn Ctx.signed_in(c: Ctx) -> bool { c.person.id > 0 }
@@ -29,6 +31,14 @@ pub fn Ctx.secure(c: Ctx) -> bool { c.origin.starts_with("https://") }
 
 /// The root of a person's address, with a slash at the end.
 pub fn Ctx.root(c: Ctx, handle: str) -> str { "${if c.secure() { "https" } else { "http" }}://$handle.${c.pages}/" }
+
+pub fn Ctx.sign_token(c: Ctx, kind: str, move says: Obj, until: i64) -> str { sign_token(c.signing_key, kind, move says, until) }
+
+pub fn Ctx.open_token(c: Ctx, kind: str, raw: str) -> Option<std.json.Value> { open_token(c.signing_key, kind, raw, c.now) }
+
+pub fn Ctx.hidden(c: Ctx, about: str, what: str) -> str { hidden_of(c.signing_key, about, what) }
+
+pub fn Ctx.sealing_key(c: Ctx) -> Vec<u8> { sealing_key_of(c.signing_key) }
 
 /// `scheme://host:port` of an address.
 pub fn origin_in(url: str) -> str {
@@ -58,63 +68,26 @@ pub fn is_ours(path: str) -> bool {
     false
 }
 
-pub fn open_request(req: cf.Request) -> Ctx needs { Db, cf.Crypto, cf.Vars } fails { Stop, cf.BindingError } {
-    let origin = cf.Vars.get("APP_ORIGIN") ?? ""
-    let pages = cf.Vars.get("PAGES_DOMAIN") ?? ""
-    let .Some(handle) = whose(req.url, origin, pages) else { fail Stop { res: cf.Response.not_found() } }
-    // The Worker sets this one, and takes it off everything that comes from outside.
-    let c = Ctx { req: req.clone(), origin, pages, now: std.num.parse_i64(req.header("x-vpages-now") ?? "") ?? 0, handle, person: nobody(), session: "" }
-    if c.now == 0 { fail cf.BindingError { binding: "worker.js", reason: "it didn't say what time it is" } }
-    if c.handle.len() > 0 { return c }
-    let cookie = req.cookie(session_cookie(c)) ?? ""
-    if cookie.len() == 43 {
-        let h = hash(cookie)?
-        let rows = Db.query("SELECT p.id, p.handle, p.email, p.name, s.seen_at FROM sessions s JOIN people p ON p.id = s.person WHERE s.hash = ? AND s.expires_at > ? AND p.off = 0", [text(h), int(c.now)])?
-        if rows.len() == 1 {
-            c.person = person_of(rows[0])
-            c.session = h
-            if rows[0].int("seen_at") < c.now - 300 { let _ = Db.run("UPDATE sessions SET seen_at = ? WHERE hash = ?", [int(c.now), text(c.session)])? }
-        }
-    }
-    c
-}
-
 /// With https, a name that no other host of the domain can set.
 pub fn host_cookie(c: Ctx, name: str) -> str { if c.secure() { "__Host-$name" } else { name.clone() } }
 
-priv fn session_cookie(c: Ctx) -> str { host_cookie(c, "vpages") }
-
-/// Signs someone in on this browser. Whoever was signed in here before is signed out. False when they are locked out.
-pub fn begin_session(c: Ctx, mut res: cf.Response, person: i64) -> bool needs { Db, cf.Crypto } fails { cf.BindingError } {
-    let secret = new_secret()?
-    if c.session.len() > 0 { let _ = Db.run("DELETE FROM sessions WHERE hash = ?", [text(c.session)])? }
-    let made = Db.query("INSERT INTO sessions (hash, person, made_at, seen_at, expires_at) SELECT ?1, id, ?3, ?3, ?4 FROM people WHERE id = ?2 AND off = 0 RETURNING person", [text(hash(secret)?), int(person), int(c.now), int(c.now + SESSION_SECONDS)])?
-    if made.len() != 1 { return false }
-    let _ = Db.run("UPDATE people SET seen_at = ? WHERE id = ?", [int(c.now), int(person)])?
-    res.headers.add("set-cookie", cookie(session_cookie(c), secret, "/", SESSION_SECONDS, c.secure()))
-    true
-}
-
-pub fn end_session(c: Ctx, mut res: cf.Response) needs { Db } fails { cf.BindingError } {
-    if c.session.len() > 0 { let _ = Db.run("DELETE FROM sessions WHERE hash = ?", [text(c.session)])? }
-    res.headers.add("set-cookie", cookie(session_cookie(c), "", "/", 0, c.secure()))
-}
+pub fn session_cookie(c: Ctx) -> str { host_cookie(c, "vpages") }
 
 /// Forms only count when a page of the dashboard sent them. Browsers always say which one did.
-pub fn need_own_form(c: Ctx) fails { Stop } {
+pub fn check_own_form(c: Ctx) -> Option<cf.Response> {
     let from = c.req.header("origin") ?? ""
     let site = c.req.header("sec-fetch-site") ?? ""
-    if from == c.origin && (site == "same-origin" || site == "") { return }
-    if from == "" && site == "same-origin" { return }
-    fail Stop { res: cf.Response.text(403, "This form was sent from another site.\n") }
+    if from == c.origin && (site == "same-origin" || site == "") { return .None }
+    if from == "" && site == "same-origin" { return .None }
+    .Some(cf.Response.text(403, "This form was sent from another site.\n"))
 }
 
 /// Anyone else is asked to sign in, and comes back to what they were looking at.
-pub fn need_person(c: Ctx) fails { Stop } {
-    if c.signed_in() { return }
-    if c.req.method == "POST" { fail Stop { res: go("/") } }
+pub fn require_person_redirect(c: Ctx) -> Option<cf.Response> {
+    if c.signed_in() { return .None }
+    if c.req.method == "POST" { return .Some(go("/")) }
     let query = c.req.query_string()
-    fail Stop { res: go("/login/?next=${cf.url_encode("${c.req.path()}${if query.len() > 0 { "?$query" } else { "" }}")}") }
+    .Some(go("/login/?next=${cf.url_encode("${c.req.path()}${if query.len() > 0 { "?$query" } else { "" }}")}"))
 }
 
 /// A page of the dashboard to go on to, or its start. What an app asks at /o/authorize/ is long.
@@ -126,3 +99,150 @@ pub fn safe_back(back: str) -> str {
 
 /// The doors that are only there while developing: the setting has to be on, and the address has to be this computer.
 pub fn is_dev(setting: str, origin: str) -> bool { setting == "1" && (origin == "http://localhost" || origin.starts_with("http://localhost:")) }
+
+// --- Step sub-machine: open_request ---
+
+pub enum OpenStep {
+    Call { action: web.worker.Response },
+    Ready { ctx: Ctx },
+    Reply { res: cf.Response },
+    Err { err: cf.BindingError },
+}
+
+pub enum OpenState {
+    VarOrigin { req: cf.Request },
+    VarPages { req: cf.Request, origin: str },
+    VarKey { req: cf.Request, origin: str, pages: str, handle: str, now: i64 },
+    SessionQuery { ctx: Ctx, h: str },
+    SessionTouch { ctx: Ctx },
+}
+
+pub fn open_start(req: cf.Request) -> (OpenState, web.worker.Response) {
+    (OpenState.VarOrigin { req: req.clone() }, cf.var_get(1u32, "APP_ORIGIN"))
+}
+
+pub fn open_step(move state: OpenState, status: u32, body: [u8]) -> (OpenState, OpenStep) {
+    match move state {
+        OpenState.VarOrigin { req } => {
+            let origin = parse_var(status, body)
+            (OpenState.VarPages { req, origin }, OpenStep.Call { action: cf.var_get(1u32, "PAGES_DOMAIN") })
+        },
+        OpenState.VarPages { req, origin } => {
+            let pages = parse_var(status, body)
+            let .Some(handle) = whose(req.url, origin, pages) else {
+                return (OpenState.VarOrigin { req }, OpenStep.Reply { res: cf.Response.not_found() })
+            }
+            let now = std.num.parse_i64(req.header("x-vpages-now") ?? "") ?? 0
+            if now == 0 {
+                return (OpenState.VarOrigin { req }, OpenStep.Err { err: cf.BindingError { binding: "worker.js", reason: "it didn't say what time it is" } })
+            }
+            (OpenState.VarKey { req, origin, pages, handle, now }, OpenStep.Call { action: cf.var_get(1u32, "SIGNING_KEY") })
+        },
+        OpenState.VarKey { req, origin, pages, handle, now } => {
+            let raw_key = parse_var(status, body)
+            let k = (try std.enc.base64_decode_vec(raw_key, .Standard)).ok() ?? []
+            if k.len() < 32 {
+                return (OpenState.VarOrigin { req }, OpenStep.Err { err: cf.BindingError { binding: "SIGNING_KEY", reason: "it has to be 32 bytes or more, in base64" } })
+            }
+            let c = Ctx { req: req.clone(), origin, pages, now, handle, person: nobody(), session: "", signing_key: k }
+            if c.handle.len() > 0 { return (OpenState.SessionTouch { ctx: c.clone() }, OpenStep.Ready { ctx: c }) }
+            let ck = req.cookie(session_cookie(c)) ?? ""
+            if ck.len() == 43 {
+                let h = hash(ck)
+                let q = cf.d1_query(1u32, "DB", "SELECT p.id, p.handle, p.email, p.name, s.seen_at FROM sessions s JOIN people p ON p.id = s.person WHERE s.hash = ? AND s.expires_at > ? AND p.off = 0", [text(h), int(c.now)])
+                return (OpenState.SessionQuery { ctx: c, h }, OpenStep.Call { action: q })
+            }
+            (OpenState.SessionTouch { ctx: c.clone() }, OpenStep.Ready { ctx: c })
+        },
+        OpenState.SessionQuery { ctx, h } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (OpenState.SessionTouch { ctx }, OpenStep.Err { err }),
+                .Ok(rows) => {
+                    if rows.len() == 1 {
+                        ctx.person = person_of(rows[0])
+                        ctx.session = h
+                        if rows[0].int("seen_at") < ctx.now - 300 {
+                            let q = cf.d1_run(1u32, "DB", "UPDATE sessions SET seen_at = ? WHERE hash = ?", [int(ctx.now), text(ctx.session)])
+                            return (OpenState.SessionTouch { ctx }, OpenStep.Call { action: q })
+                        }
+                    }
+                    (OpenState.SessionTouch { ctx: ctx.clone() }, OpenStep.Ready { ctx })
+                },
+            }
+        },
+        OpenState.SessionTouch { ctx } => {
+            match cf.parse_run("DB", status, body) {
+                .Err(err) => (OpenState.SessionTouch { ctx }, OpenStep.Err { err }),
+                .Ok(_) => (OpenState.SessionTouch { ctx: ctx.clone() }, OpenStep.Ready { ctx }),
+            }
+        },
+    }
+}
+
+// --- Step sub-machine: begin_session ---
+
+pub enum BeginSessionStep {
+    Call { action: web.worker.Response },
+    Done { ok: bool, res: cf.Response },
+    Err { err: cf.BindingError },
+}
+
+pub enum BeginSessionState {
+    Rand { ctx: Ctx, res: cf.Response, person: i64 },
+    DelOld { ctx: Ctx, res: cf.Response, person: i64, secret: str },
+    Insert { ctx: Ctx, res: cf.Response, person: i64, secret: str },
+    Touch { ctx: Ctx, res: cf.Response, secret: str },
+}
+
+pub fn begin_session_start(ctx: Ctx, res: cf.Response, person: i64) -> (BeginSessionState, web.worker.Response) {
+    (BeginSessionState.Rand { ctx: ctx.clone(), res: res.clone(), person }, cf.crypto_random(1u32, 32))
+}
+
+pub fn begin_session_step(move state: BeginSessionState, status: u32, body: [u8]) -> (BeginSessionState, BeginSessionStep) {
+    match move state {
+        BeginSessionState.Rand { ctx, res, person } => {
+            match cf.parse_bytes("crypto", status, body) {
+                .Err(err) => (BeginSessionState.Rand { ctx, res, person }, BeginSessionStep.Err { err }),
+                .Ok(bytes) => {
+                    let secret = b64(bytes)
+                    if ctx.session.len() > 0 {
+                        let q = cf.d1_run(1u32, "DB", "DELETE FROM sessions WHERE hash = ?", [text(ctx.session)])
+                        return (BeginSessionState.DelOld { ctx, res, person, secret }, BeginSessionStep.Call { action: q })
+                    }
+                    let q = cf.d1_query(1u32, "DB", "INSERT INTO sessions (hash, person, made_at, seen_at, expires_at) SELECT ?1, id, ?3, ?3, ?4 FROM people WHERE id = ?2 AND off = 0 RETURNING person", [text(hash(secret)), int(person), int(ctx.now), int(ctx.now + SESSION_SECONDS)])
+                    (BeginSessionState.Insert { ctx, res, person, secret }, BeginSessionStep.Call { action: q })
+                },
+            }
+        },
+        BeginSessionState.DelOld { ctx, res, person, secret } => {
+            match cf.parse_run("DB", status, body) {
+                .Err(err) => (BeginSessionState.DelOld { ctx, res, person, secret }, BeginSessionStep.Err { err }),
+                .Ok(_) => {
+                    let q = cf.d1_query(1u32, "DB", "INSERT INTO sessions (hash, person, made_at, seen_at, expires_at) SELECT ?1, id, ?3, ?3, ?4 FROM people WHERE id = ?2 AND off = 0 RETURNING person", [text(hash(secret)), int(person), int(ctx.now), int(ctx.now + SESSION_SECONDS)])
+                    (BeginSessionState.Insert { ctx, res, person, secret }, BeginSessionStep.Call { action: q })
+                },
+            }
+        },
+        BeginSessionState.Insert { ctx, res, person, secret } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (BeginSessionState.Insert { ctx, res, person, secret }, BeginSessionStep.Err { err }),
+                .Ok(made) => {
+                    if made.len() != 1 {
+                        return (BeginSessionState.Touch { ctx, res: res.clone(), secret }, BeginSessionStep.Done { ok: false, res })
+                    }
+                    let q = cf.d1_run(1u32, "DB", "UPDATE people SET seen_at = ? WHERE id = ?", [int(ctx.now), int(person)])
+                    (BeginSessionState.Touch { ctx, res, secret }, BeginSessionStep.Call { action: q })
+                },
+            }
+        },
+        BeginSessionState.Touch { ctx, res, secret } => {
+            match cf.parse_run("DB", status, body) {
+                .Err(err) => (BeginSessionState.Touch { ctx, res, secret }, BeginSessionStep.Err { err }),
+                .Ok(_) => {
+                    res.headers.add("set-cookie", cookie(session_cookie(ctx), secret, "/", SESSION_SECONDS, ctx.secure()))
+                    (BeginSessionState.Touch { ctx, res: res.clone(), secret }, BeginSessionStep.Done { ok: true, res })
+                },
+            }
+        },
+    }
+}

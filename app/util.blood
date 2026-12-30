@@ -1,31 +1,5 @@
-/// Small things every part uses. All cryptography is Cloudflare's, through `cf.Crypto`.
+/// Small things every part uses.
 namespace vpages
-
-pub service Db {
-    fn query(sql: str, params: Vec<cf.Value>) -> Vec<cf.Row> fails { cf.BindingError };
-    fn run(sql: str, params: Vec<cf.Value>) -> cf.D1Run fails { cf.BindingError };
-}
-
-pub layer Db.Live: Db needs { cf.D1 } {
-    fn query(sql: str, params: Vec<cf.Value>) -> Vec<cf.Row> fails { cf.BindingError } { cf.D1.query("DB", sql, params)? }
-    fn run(sql: str, params: Vec<cf.Value>) -> cf.D1Run fails { cf.BindingError } { cf.D1.run("DB", sql, params)? }
-}
-
-pub service Files {
-    fn get(key: str) -> Option<cf.Object> fails { cf.BindingError };
-    fn put(key: str, body: [u8], content_type: str) -> cf.ObjectInfo fails { cf.BindingError };
-    fn put_all(items: Vec<cf.R2Item>) fails { cf.BindingError };
-    fn delete(key: str) fails { cf.BindingError };
-    fn list(opts: cf.R2List) -> cf.R2Page fails { cf.BindingError };
-}
-
-pub layer Files.Live: Files needs { cf.R2 } {
-    fn get(key: str) -> Option<cf.Object> fails { cf.BindingError } { cf.R2.get("FILES", key)? }
-    fn put(key: str, body: [u8], content_type: str) -> cf.ObjectInfo fails { cf.BindingError } { cf.R2.put("FILES", key, body, content_type)? }
-    fn put_all(items: Vec<cf.R2Item>) fails { cf.BindingError } { cf.R2.put_all("FILES", items)? }
-    fn delete(key: str) fails { cf.BindingError } { cf.R2.delete("FILES", key)? }
-    fn list(opts: cf.R2List) -> cf.R2Page fails { cf.BindingError } { cf.R2.list("FILES", opts)? }
-}
 
 /// Ends a request early, with this for an answer.
 pub struct Stop { pub res: cf.Response }
@@ -83,22 +57,10 @@ pub fn hex(bytes: Vec<u8>) -> str {
     h
 }
 
-/// How anything secret is kept.
-pub fn hash(secret: str) -> str needs { cf.Crypto } fails { cf.BindingError } { b64(cf.sha256_of(std.bytes.of_str(secret))?) }
+/// How anything secret is kept (pure Blood SHA-256, zero host calls).
+pub fn hash(secret: str) -> str { b64(sha256_bytes(std.bytes.of_str(secret))) }
 
-pub fn sha256_hex(data: [u8]) -> str needs { cf.Crypto } fails { cf.BindingError } { hex(cf.sha256_of(data)?) }
-
-/// 256 random bits, as text that is safe in an address.
-pub fn new_secret() -> str needs { cf.Crypto } fails { cf.BindingError } { b64(cf.random_bytes(32)?) }
-
-/// A random id in the usual uuid form (version 4).
-pub fn new_id() -> str needs { cf.Crypto } fails { cf.BindingError } {
-    let b = cf.random_bytes(16)?
-    b[6] = (b[6] & 15) | 64
-    b[8] = (b[8] & 63) | 128
-    let h = hex(b)
-    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
-}
+pub fn sha256_hex(data: [u8]) -> str { hex(sha256_bytes(data)) }
 
 /// `s` as a uuid in its usual form, or nothing. Case doesn't matter.
 pub fn as_id(s: str) -> Option<str> {

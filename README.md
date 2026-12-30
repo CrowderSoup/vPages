@@ -1,6 +1,6 @@
 # vPages
 
-One Cloudflare Worker written in Blood with [blood-web](https://github.com/CrowderSoup/blood-web), a D1 database, and a private R2 bucket.
+One Cloudflare Worker written in Blood (`0.0.28`) with zero-import step-based [blood-web](https://github.com/CrowderSoup/blood-web), a D1 database, and a private R2 bucket.
 
 It has publishing, versions, serving, private pages, uploads, sign-in, pictures of pages, the dashboard with History, stats and the waitlist, and MCP with its own OAuth server.
 
@@ -23,7 +23,7 @@ node dev/chrome.mjs &     # a stand-in for Browser Run, on 8822, with the Chrome
 npm run dev               # http://localhost:8820, and http://<handle>.localhost:8820
 ```
 
-The checks use the same ports, so run them one after another.
+The checks run against local Miniflare (`dev/serve.mjs`) and use the same ports, so run them one after another.
 
 `cf dev` doesn't run the timer by itself. `curl http://localhost:8820/cdn-cgi/local/scheduled` does it once.
 
@@ -53,10 +53,6 @@ Don't let Cloudflare cache people's pages (no Workers Cache, no cache rule): who
 
 Stopping anywhere before 3 changes nothing for readers. The timer deletes what is left behind after an hour (never anything younger than a day), and bytes at least a day old after the last thing that used them is gone. Clean-up only touches listed prefixes, stops above 100 objects or 10%, rechecks before deleting, and never touches `exports/`.
 
-## Nightly exports
-
-The scheduled export at 03:00 UTC writes `exports/` in the R2 bucket.
-
 ## Apps
 
 An app finds everything from `<origin>/mcp`: it registers itself, a person says yes at `/o/authorize/`, and it gets an access token for an hour and a refresh token for 30 days. A refresh gives a new access token and the same refresh token, whose 30 days start over, because several agents can share one connection. The access tokens before it keep their hour. A code that is used twice ends the connection. People see and disconnect their apps at `/_settings/mcp/`.
@@ -77,18 +73,18 @@ Browser Run is billed by the time browsers are open, and needs no setting beside
 ## Where things are
 
 - `worker.js`: sends files from R2, takes uploads, serves `static/`, counts views and sends email after the answer, the timer
-- `app/app.blood`: routes; `context.blood`: whose address it is and who is signed in
+- `app/app.blood`: top-level `Machine` and routing to per-domain state machines; `step.blood`: step-machine helpers; `sha256.blood`: pure-Blood SHA-256 and HMAC-SHA-256; `context.blood`: whose address it is and who is signed in
 - `publish.blood`, `history.blood`, `projects.blood`, `uploads.blood`, `profile.blood`: what the dashboard and MCP call
 - `serve.blood`: people's addresses, private pages, older versions, downloads
 - `mcp.blood`: the protocol; `mcp_tools.blood`: the tools and their descriptions
 - `oauth.blood`: registering, codes and tokens; `oauth_consent.blood`: the question, and connected apps
 - `stats_read.blood`: reading views and visits back
 - `previews.js`: takes the pictures; `previews.blood`: when, and whose they are
-- `signin.blood`, `tokens.blood`, `stats.blood`, `tidy.blood`, `export.blood`
+- `signin.blood`, `tokens.blood`, `stats.blood`, `tidy.blood`
 - `shell.blood`: the frame around a page, its policy, and what was just done; `frame.blood`: its markup
 - `pages.blood`, `project_pages.blood`, `history_pages.blood`, `landing.blood`, `connected.blood`: the pages; `forms.blood`: what their forms do
 - `stats_data.blood`, `stats_pages.blood`, `charts.blood`; `waitlist.blood`, `mail.blood`
 - `dev.blood`: the doors for developing
-- `dev/`: the checks and their stand-ins: `oidc.py`, `chrome.mjs`, `fake_web.js` and others
+- `dev/`: the Miniflare runner (`serve.mjs`), checks, and their stand-ins (`oidc.py`, `chrome.mjs`, `fake_web.js` and others)
 - `static/`: the vSuite theme, scripts and pictures. `tools/static.mjs` puts them in the Worker, which serves them only at the dashboard's address, so that they never hide a file of someone's
-- `packages/cf`, `packages/cf_host`, `packages/worker`: Cloudflare bindings (D1, R2, Crypto, Vars, Fetch) and the `blood-web` JSPI Worker bridge
+- `packages/worker`: the zero-import `blood-web` Worker entry (`bw_http_start`/`resume`/`flush`/`close`) boxing `vpages.Machine`

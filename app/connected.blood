@@ -4,10 +4,11 @@ namespace vpages
 
 pub struct ConnectedApp { pub id: str, pub name: str, pub about: str }
 
-/// `about` is like "Connected Dec 3, 2026 · Last active Dec 21".
-pub fn connected_apps(c: Ctx) -> Vec<ConnectedApp> needs { Db } fails { cf.BindingError } {
+pub fn connected_apps_from_rows(rows: Vec<cf.Row>) -> Vec<ConnectedApp> {
     let out: Vec<ConnectedApp> = []
-    for a in linked_apps(c)? { out.push(ConnectedApp { id: a.client.clone(), name: a.name.clone(), about: "Connected ${short_day(a.since)}, ${day_of(a.since)[0..4]} · Last active ${short_day(a.used)}" }) }
+    for a in linked_apps_from_rows(rows) {
+        out.push(ConnectedApp { id: a.client.clone(), name: a.name.clone(), about: "Connected ${short_day(a.since)}, ${day_of(a.since)[0..4]} · Last active ${short_day(a.used)}" })
+    }
     out
 }
 
@@ -33,12 +34,11 @@ priv fn draw_connect_steps(handle: str, mut v: web.View<()>) {
     v.p(class: "hint") { v => v.text("Supports OAuth 2.1 + PKCE with dynamic client registration (RFC 7591) for hosted clients, desktop apps, and local loopback agents.") }
 }
 
-pub fn connected_page(c: Ctx) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails { cf.BindingError } {
-    let apps = connected_apps(c)?
+pub fn render_connected_page(c: Ctx, d: Desk, apps: Vec<ConnectedApp>) -> cf.Response {
     let url = "${c.origin}/mcp"
     let any = apps.len() > 0
     let handle = c.person.handle.clone()
-    settings_page(c, desk_of(c)?, "mcp", "MCP & Agents") { v =>
+    settings_page(c, d, "mcp", "MCP & Agents") { v =>
         v.section(class: "frame-settings-section", id: "connect") { v =>
             v.div(class: "frame-settings-section-head") { v =>
                 v.h2 { v => v.text("Connect an agent (MCP)") }
@@ -106,5 +106,41 @@ pub fn connected_page(c: Ctx) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fa
                 }
             }
         }
+    }
+}
+
+// --- Route sub-machine: /_settings/mcp/ ---
+
+pub enum ConnectedState {
+    Done,
+    QueryApps { ctx: Ctx },
+    LoadDesk { ctx: Ctx, apps: Vec<ConnectedApp>, sub: DeskState },
+}
+
+pub fn connected_page_start(ctx: Ctx) -> (ConnectedState, Step) {
+    (ConnectedState.QueryApps { ctx: ctx.clone() }, step_call(linked_apps_query(ctx)))
+}
+
+pub fn connected_page_step(move state: ConnectedState, status: u32, body: [u8]) -> (ConnectedState, Step) {
+    match move state {
+        ConnectedState.Done => (ConnectedState.Done, step_reply(cf.Response.not_found())),
+        ConnectedState.QueryApps { ctx } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (ConnectedState.Done, step_err(err)),
+                .Ok(rows) => {
+                    let apps = connected_apps_from_rows(rows)
+                    let (sub, act) = desk_start(ctx.clone())
+                    (ConnectedState.LoadDesk { ctx, apps, sub }, step_call(act))
+                },
+            }
+        },
+        ConnectedState.LoadDesk { ctx, apps, sub } => {
+            let (ns, st) = desk_step(move sub, status, body)
+            match st {
+                DeskStep.Call { action } => (ConnectedState.LoadDesk { ctx, apps, sub: ns }, step_call(action)),
+                DeskStep.Err { err } => (ConnectedState.Done, step_err(err)),
+                DeskStep.Done { desk } => (ConnectedState.Done, step_reply(render_connected_page(ctx, desk, apps))),
+            }
+        },
     }
 }

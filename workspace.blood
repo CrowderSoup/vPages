@@ -1,5 +1,5 @@
-// app/ is vPages, packages/ what it is built on, and packages/worker what the Worker loads.
+// app/ is vPages, packages/vsuite is shared collation, and packages/worker what the Worker loads.
 Workspace {
-    members: ["app", "packages/cf", "packages/cf_host", "packages/vsuite", "packages/worker"]
-    toolchain: "0.0.26"
+    members: ["app", "packages/vsuite", "packages/worker"]
+    toolchain: "0.0.28"
 }

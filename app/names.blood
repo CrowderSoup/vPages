@@ -35,18 +35,18 @@ priv fn cut(s: str, most: u64) -> str {
 
 /// What to call someone new: the name they have at the sign-in server if it is free, else one made of it and their `sub`,
 /// so that two people never share an address. `names` are tried in order.
-pub fn handles_for(username: str, email: str, sub: str) -> Vec<str> needs { cf.Crypto } fails { cf.BindingError } {
+pub fn handles_for(username: str, email: str, sub: str) -> Vec<str> {
     let raw: str = username.trim()
     if raw.len() == 0 && email.len() > 0 { raw = email[0..(email.find("@") ?? email.len())].clone() }
     let label = to_label(raw)
     let good = is_label(label) && !is_reserved(label)
     let out: Vec<str> = []
     if good { out.push(label.clone()) }
-    let digest: str = sha256_hex(std.bytes.of_str(sub))?[0..6].clone()
+    let digest: str = sha256_hex(std.bytes.of_str(sub))[0..6].clone()
     let base = if good { cut(label, 56) } else { "user" }
     let second = "$base-$digest"
     out.push(second.clone())
-    let extra: str = sha256_hex(std.bytes.of_str("$sub:$second"))?[0..4].clone()
+    let extra: str = sha256_hex(std.bytes.of_str("$sub:$second"))[0..4].clone()
     out.push("${cut(base, 51)}-$digest-$extra")
     out
 }

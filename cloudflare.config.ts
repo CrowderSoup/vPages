@@ -32,7 +32,7 @@ export default defineConfig({
 		previewUrls: false,
 		// Publishing asks the database several things, one after the other, so it is done next to it.
 		...(env.VPAGES_PLACEMENT ? { placement: { region: env.VPAGES_PLACEMENT } } : {}),
-		triggers: [{ type: "scheduled", schedule: "* * * * *" }, { type: "scheduled", schedule: "0 3 * * *" }, ...(online ? [`*.${pages}/*`, ...(bareRoute ? [`${pages}/*`] : [])].map((pattern) => ({ type: "fetch" as const, pattern, zone })) : [])],
+		triggers: [{ type: "scheduled", schedule: "* * * * *" }, ...(online ? [`*.${pages}/*`, ...(bareRoute ? [`${pages}/*`] : [])].map((pattern) => ({ type: "fetch" as const, pattern, zone })) : [])],
 		env: {
 			DB: bindings.d1({ name: env.VPAGES_D1_NAME || "vpages", id: env.VPAGES_D1_ID || (local ? "00000000-0000-4000-8000-000000000000" : "") }),
 			// Private. Everything in it is served by the Worker, after it has looked at who asks.
@@ -58,8 +58,6 @@ export default defineConfig({
 			// Email goes out through Resend with RESEND_KEY. In development it stays in the outbox, to be read there.
 			MAIL_FROM: bindings.text(env.VPAGES_MAIL_FROM || (local ? "vPages <vpages@example.com>" : "")),
 			...(dev ? { MAIL_KEPT: bindings.text("1") } : { RESEND_KEY: bindings.secret() }),
-			// The key of the move, at least 32 characters, for move/export_now.py. Empty: that door isn't there.
-			LOADER_TOKEN: local ? bindings.text(env.VPAGES_LOADER_TOKEN ?? "") : bindings.secret(),
 			// SIGNING_KEY: 32 random bytes in base64. Links, cookies for private pages and unfinished sign-ins are signed or sealed with it.
 			...(dev
 				? { DEV: bindings.text("1"), SIGNING_KEY: bindings.text("ZGV2ZWxvcG1lbnQtb25seS1rZXktMzItYnl0ZXMhISE="), OIDC_CLIENT_SECRET: bindings.text("dev-secret") }

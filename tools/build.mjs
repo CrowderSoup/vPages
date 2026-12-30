@@ -37,8 +37,10 @@ async function make() {
 	} finally {
 		rmSync(made, { force: true });
 	}
-	for (const name of ["cloudflare.js", "blood-worker.js"]) put(name, readFileSync(join(root, "packages/cf_host", name)));
-	put("worker.js", Buffer.from('// Written by tools/build.mjs.\nimport app from "./app.wasm";\nimport { cloudflare } from "./cloudflare.js";\n\nexport default { fetch: cloudflare(app) };\n'));
+	const bwJs = join(root, "node_modules/blood-web/js");
+	put("cloudflare.js", readFileSync(join(bwJs, "blood-cloudflare.js")));
+	put("blood-worker.js", readFileSync(join(bwJs, "blood-worker.js")));
+	put("worker.js", Buffer.from('// Written by tools/build.mjs.\nimport app from "./app.wasm";\nimport { cloudflare } from "./cloudflare.js";\n\nexport const createApp = (options) => cloudflare(app, options);\nexport default { fetch: cloudflare(app) };\n'));
 	return true;
 }
 

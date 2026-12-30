@@ -14,6 +14,9 @@ const BAD_PARAMS: i64 = -32602
 const HEADER_DIFFERS: i64 = -32020
 const BAD_VERSION: i64 = -32022
 
+const SERVER: str = "{\"name\":\"vpages\",\"version\":\"0.1.0\"}"
+const ABLE: str = "{\"tools\":{\"listChanged\":false},\"prompts\":{\"listChanged\":false},\"resources\":{\"subscribe\":false,\"listChanged\":false}}"
+
 priv fn rpc_error(status: u16, id: str, code: i64, why: str, data: str) -> cf.Response {
     let e = Obj.new()
     e.int("code", code)
@@ -30,26 +33,6 @@ priv fn no_token(c: Ctx) -> cf.Response {
     res
 }
 
-pub fn mcp(c: Ctx) -> cf.Response needs { Db, Files, cf.Crypto, cf.Vars } fails { cf.BindingError } {
-    // Any Origin is fine: Claude sends its own. Only the token counts here, never a cookie, so another site's page can do
-    // nothing with it that whoever holds the token can't do anyway.
-    let given = c.req.header("authorization") ?? ""
-    let raw: str = if lower(given[0..given.floor_char_boundary(if given.len() < 7 { given.len() } else { 7 })].clone()) == "bearer " { given[7..].trim() } else { "" }
-    // Only here, never in the address, where it would end up in logs.
-    let .Some(who) = caller_of(c, raw)? else { return no_token(c) }
-    if c.req.method != "POST" {
-        let res = rpc_error(405, "null", BAD_REQUEST, "Method Not Allowed", "")
-        res.headers.set("allow", "POST")
-        return res
-    }
-    // The Worker asks this first, without the body, and only takes one in when the token is good.
-    if c.req.header("x-vpages-bare") is .Some(_) { return cf.Response { status: 204, headers: cf.Headers.new() } }
-    let res = answered(c, who)?
-    no_store(mut res)
-    res
-}
-
-/// Whether the client takes JSON. One that doesn't say takes anything.
 priv fn takes_json(accept: str) -> bool {
     if accept.trim().len() == 0 { return true }
     for part in accept.split(",") {
@@ -59,77 +42,19 @@ priv fn takes_json(accept: str) -> bool {
     false
 }
 
-/// The id of a request as JSON, or nothing: it has to be a text or a whole number.
 priv fn id_of(v: std.json.Value) -> Option<str> {
     if v is .Str { value } { return .Some(quoted(value)) }
     if v is .Number { value } { if (try std.num.parse_i64(value.text)).ok() is .Some(n) { return .Some("$n") } }
     .None
 }
 
-/// Headers can hold what they usually can't as =?base64?...?=.
 priv fn header_text(raw: str) -> str {
     if !raw.starts_with("=?base64?") || !raw.ends_with("?=") || raw.len() < 11 { return raw.clone() }
     std.text.from_utf8_lossy((try std.enc.base64_decode_vec(raw[9..raw.len() - 2], .Standard)).ok() ?? [])
 }
 
-priv fn answered(c: Ctx, who: Caller) -> cf.Response needs { Db, Files, cf.Crypto, cf.Vars } fails { cf.BindingError } {
-    if !lower(c.req.header("content-type") ?? "").starts_with("application/json") { return cf.Response.text(400, "Invalid Content-Type header") }
-    if !takes_json(c.req.header("accept") ?? "") { return rpc_error(406, "null", BAD_REQUEST, "Not Acceptable: Client must accept application/json", "") }
-    let version = c.req.header("mcp-protocol-version") ?? ""
-    let modern = version.len() > 0 && !HANDSHAKE.to_vec().contains(version)
-    let .Some(v) = parsed(c.req.text()) else { return rpc_error(400, "null", PARSE_ERROR, "Parse error", "") }
-    if !(v is .Object { .. }) || text_at(v, "jsonrpc") != .Some("2.0") { return rpc_error(400, "null", BAD_REQUEST, "Send one JSON-RPC 2.0 message, not a batch.", "") }
-    let method = text_at(v, "method") ?? ""
-    let .Some(raw_id) = value_at(v, "id") else {
-        if method.len() == 0 { return rpc_error(400, "null", BAD_REQUEST, "Send one JSON-RPC 2.0 message, not a batch.", "") }
-        if modern && version != MODERN { return wrong_version("null", version) }
-        // Told, not asked. Nothing here waits for any of them.
-        return cf.Response.text(202, "")
-    }
-    // The answer to a question we never ask.
-    if method.len() == 0 && !modern && (value_at(v, "result") is .Some(_) || value_at(v, "error") is .Some(_)) { return cf.Response.text(202, "") }
-    let .Some(id) = id_of(raw_id) else { return rpc_error(400, "null", BAD_REQUEST, "id has to be a text or a whole number.", "") }
-    if method.len() == 0 { return rpc_error(400, id, BAD_REQUEST, "method is missing.", "") }
-    let params = value_at(v, "params") ?? std.json.Value.Null
-    if modern { if misfit(c, id, method, params, version) is .Some(res) { return res } }
-    let list: str = if modern { ",\"ttlMs\":0,\"cacheScope\":\"private\"" } else { "" }
-    let end: str = if modern { ",\"resultType\":\"complete\",\"_meta\":{\"${META}serverInfo\":$SERVER}}" } else { "}" }
-    match method {
-        "tools/list" => return rpc_result(id, "{\"tools\":${tools_json(c)}$list$end"),
-        "prompts/list" => return rpc_result(id, "{\"prompts\":[]$list$end"),
-        "resources/list" => return rpc_result(id, "{\"resources\":[]$list$end"),
-        "resources/templates/list" => return rpc_result(id, "{\"resourceTemplates\":[]$list$end"),
-        "tools/call" => {
-            let name = text_at(params, "name") ?? ""
-            let args = value_at(params, "arguments") ?? std.json.Value.Null
-            if name.len() == 0 || !(args is .Null || args is .Object { .. }) { return rpc_error(if modern { 400 } else { 200 }, id, BAD_PARAMS, "Invalid request parameters", "") }
-            let me = c.clone()
-            me.person = who.person.clone()
-            let said = call_tool(me, who.client, name, args)?
-            let res = rpc_result(id, "${said.json}$end")
-            if said.log.len() > 0 { res.log = "mcp: $name: ${said.log}" }
-            return res
-        }
-        _ => {}
-    }
-    if modern && method == "server/discover" { return rpc_result(id, "{\"supportedVersions\":[\"$MODERN\"],\"capabilities\":$ABLE,\"instructions\":${quoted(instructions(c))}$list$end") }
-    if !modern && method == "ping" { return rpc_result(id, "{}") }
-    if !modern && method == "initialize" {
-        let asked = text_at(params, "protocolVersion") ?? ""
-        let spoken: str = if HANDSHAKE.to_vec().contains(asked) { asked } else { HANDSHAKE[3].clone() }
-        return rpc_result(id, "{\"protocolVersion\":\"$spoken\",\"capabilities\":$ABLE,\"serverInfo\":$SERVER,\"instructions\":${quoted(instructions(c))}}")
-    }
-    rpc_error(if modern { 404 } else { 200 }, id, NO_METHOD, "Method not found", quoted(method))
-}
-
-const SERVER: str = "{\"name\":\"vpages\",\"version\":\"0.1.0\"}"
-/// Nothing here changes while a client is connected, so there is nothing to tell it about.
-const ABLE: str = "{\"tools\":{\"listChanged\":false},\"prompts\":{\"listChanged\":false},\"resources\":{\"subscribe\":false,\"listChanged\":false}}"
-
 priv fn wrong_version(id: str, asked: str) -> cf.Response { rpc_error(400, id, BAD_VERSION, "Unsupported protocol version", "{\"supported\":[\"$MODERN\"],\"requested\":${quoted(asked)}}") }
 
-/// What is wrong with how a request of the newer kind describes itself. Its headers repeat what is in it, for whatever is
-/// on the way, and the two may not differ.
 priv fn misfit(c: Ctx, id: str, method: str, params: std.json.Value, version: str) -> Option<cf.Response> {
     let meta = value_at(params, "_meta") ?? std.json.Value.Null
     if !(meta is .Object { .. }) { return .Some(rpc_error(400, id, BAD_PARAMS, "params._meta must be an object carrying the required '${META}protocolVersion' and '${META}clientCapabilities' envelope keys", "")) }
@@ -143,4 +68,114 @@ priv fn misfit(c: Ctx, id: str, method: str, params: std.json.Value, version: st
     }
     if version != MODERN { return .Some(wrong_version(id, version)) }
     .None
+}
+
+// --- Route sub-machine: /mcp ---
+
+pub enum McpState {
+    Done,
+    Auth { ctx: Ctx, sub: CallerState },
+    CallTool { id: str, name: str, end_str: str, sub: ToolState },
+}
+
+pub fn mcp_start(c: Ctx) -> (McpState, Step) {
+    let given = c.req.header("authorization") ?? ""
+    let raw: str = if lower(given[0..given.floor_char_boundary(if given.len() < 7 { given.len() } else { 7 })].clone()) == "bearer " { given[7..].trim() } else { "" }
+    let (sub, st) = caller_start(c.clone(), raw)
+    match st {
+        CallerStep.Call { action } => (McpState.Auth { ctx: c.clone(), sub }, step_call(action)),
+        CallerStep.Err { err } => (McpState.Done, step_err(err)),
+        CallerStep.Done { caller } => mcp_after_auth(c, caller),
+    }
+}
+
+priv fn mcp_reply(res_in: cf.Response) -> (McpState, Step) {
+    let res = res_in.clone()
+    no_store(mut res)
+    (McpState.Done, step_reply(res))
+}
+
+priv fn mcp_after_auth(c: Ctx, opt: Option<Caller>) -> (McpState, Step) {
+    let .Some(who) = opt else { return (McpState.Done, step_reply(no_token(c))) }
+    if c.req.method != "POST" {
+        let res = rpc_error(405, "null", BAD_REQUEST, "Method Not Allowed", "")
+        res.headers.set("allow", "POST")
+        return (McpState.Done, step_reply(res))
+    }
+    if c.req.header("x-vpages-bare") is .Some(_) {
+        return (McpState.Done, step_reply(cf.Response { status: 204, headers: cf.Headers.new() }))
+    }
+    if !lower(c.req.header("content-type") ?? "").starts_with("application/json") { return mcp_reply(cf.Response.text(400, "Invalid Content-Type header")) }
+    if !takes_json(c.req.header("accept") ?? "") { return mcp_reply(rpc_error(406, "null", BAD_REQUEST, "Not Acceptable: Client must accept application/json", "")) }
+    let version = c.req.header("mcp-protocol-version") ?? ""
+    let modern = version.len() > 0 && !HANDSHAKE.to_vec().contains(version)
+    let .Some(v) = parsed(c.req.text()) else { return mcp_reply(rpc_error(400, "null", PARSE_ERROR, "Parse error", "")) }
+    if !(v is .Object { .. }) || text_at(v, "jsonrpc") != .Some("2.0") { return mcp_reply(rpc_error(400, "null", BAD_REQUEST, "Send one JSON-RPC 2.0 message, not a batch.", "")) }
+    let method = text_at(v, "method") ?? ""
+    let .Some(raw_id) = value_at(v, "id") else {
+        if method.len() == 0 { return mcp_reply(rpc_error(400, "null", BAD_REQUEST, "Send one JSON-RPC 2.0 message, not a batch.", "")) }
+        if modern && version != MODERN { return mcp_reply(wrong_version("null", version)) }
+        return mcp_reply(cf.Response.text(202, ""))
+    }
+    if method.len() == 0 && !modern && (value_at(v, "result") is .Some(_) || value_at(v, "error") is .Some(_)) { return mcp_reply(cf.Response.text(202, "")) }
+    let .Some(id) = id_of(raw_id) else { return mcp_reply(rpc_error(400, "null", BAD_REQUEST, "id has to be a text or a whole number.", "")) }
+    if method.len() == 0 { return mcp_reply(rpc_error(400, id, BAD_REQUEST, "method is missing.", "")) }
+    let params = value_at(v, "params") ?? std.json.Value.Null
+    if modern { if misfit(c, id, method, params, version) is .Some(res) { return mcp_reply(res) } }
+    let list: str = if modern { ",\"ttlMs\":0,\"cacheScope\":\"private\"" } else { "" }
+    let end_str: str = if modern { ",\"resultType\":\"complete\",\"_meta\":{\"${META}serverInfo\":$SERVER}}" } else { "}" }
+    match method {
+        "tools/list" => return mcp_reply(rpc_result(id, "{\"tools\":${tools_json(c)}$list$end_str")),
+        "prompts/list" => return mcp_reply(rpc_result(id, "{\"prompts\":[]$list$end_str")),
+        "resources/list" => return mcp_reply(rpc_result(id, "{\"resources\":[]$list$end_str")),
+        "resources/templates/list" => return mcp_reply(rpc_result(id, "{\"resourceTemplates\":[]$list$end_str")),
+        "tools/call" => {
+            let name = text_at(params, "name") ?? ""
+            let args = value_at(params, "arguments") ?? std.json.Value.Null
+            if name.len() == 0 || !(args is .Null || args is .Object { .. }) { return mcp_reply(rpc_error(if modern { 400 } else { 200 }, id, BAD_PARAMS, "Invalid request parameters", "")) }
+            let me = c.clone()
+            me.person = who.person.clone()
+            let (sub, st) = call_tool_start(me, who.client, name.clone(), args)
+            return mcp_after_tool(id, name, end_str, sub, st)
+        },
+        _ => {}
+    }
+    if modern && method == "server/discover" { return mcp_reply(rpc_result(id, "{\"supportedVersions\":[\"$MODERN\"],\"capabilities\":$ABLE,\"instructions\":${quoted(instructions(c))}$list$end_str")) }
+    if !modern && method == "ping" { return mcp_reply(rpc_result(id, "{}")) }
+    if !modern && method == "initialize" {
+        let asked = text_at(params, "protocolVersion") ?? ""
+        let spoken: str = if HANDSHAKE.to_vec().contains(asked) { asked } else { HANDSHAKE[3].clone() }
+        return mcp_reply(rpc_result(id, "{\"protocolVersion\":\"$spoken\",\"capabilities\":$ABLE,\"serverInfo\":$SERVER,\"instructions\":${quoted(instructions(c))}}"))
+    }
+    mcp_reply(rpc_error(if modern { 404 } else { 200 }, id, NO_METHOD, "Method not found", quoted(method)))
+}
+
+priv fn mcp_after_tool(id: str, name: str, end_str: str, move sub: ToolState, st: ToolStep) -> (McpState, Step) {
+    match st {
+        ToolStep.Call { action } => (McpState.CallTool { id: id.clone(), name: name.clone(), end_str: end_str.clone(), sub: move sub }, step_call(action)),
+        ToolStep.Err { err } => (McpState.Done, step_err(err)),
+        ToolStep.Done { said } => {
+            let res = rpc_result(id, "${said.json}$end_str")
+            if said.log.len() > 0 { res.log = "mcp: $name: ${said.log}" }
+            mcp_reply(res)
+        },
+    }
+}
+
+pub fn mcp_step(move state: McpState, status: u32, body: [u8]) -> (McpState, Step) {
+    match move state {
+        McpState.Done => (McpState.Done, step_reply(cf.Response.not_found())),
+        McpState.Auth { ctx, sub } => {
+            let (ns, st) = caller_step(move sub, status, body)
+            match st {
+                CallerStep.Call { action } => (McpState.Auth { ctx, sub: ns }, step_call(action)),
+                CallerStep.Err { err } => (McpState.Done, step_err(err)),
+                CallerStep.Done { caller } => mcp_after_auth(ctx, caller),
+            }
+        },
+        McpState.CallTool { id, name, end_str, sub } => {
+            let (ns, st) = call_tool_step(move sub, status, body)
+            mcp_after_tool(id, name, end_str, move ns, st)
+        },
+    }
 }

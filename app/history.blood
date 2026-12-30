@@ -2,117 +2,348 @@
 namespace vpages
 
 const NAME_MOST: u64 = 60
+const VERSION_SECONDS: i64 = 1800
 
-/// What a version has for a `client` when it came along from the old vPages. move/move.py writes it.
+/// What a version has for a `client` when it came along from the old vPages.
 pub const MOVED: str = "Moved from the old vPages"
 
-/// A version of a project, if it is on the list.
-priv fn version_of(p: Project, id: i64) -> cf.Row needs { Db } fails { Refused, cf.BindingError } {
-    let rows = Db.query("SELECT id, number, made_at, kept, name FROM versions WHERE id = ? AND project = ? AND number > 0 AND dropped_at = 0", [int(id), text(p.id)])?
-    if rows.len() != 1 { fail Refused { why: "That version isn't there any more." } }
-    rows[0].clone()
+pub fn version_rows_query(project: str) -> web.worker.Response {
+    cf.d1_query(1u32, "DB", "SELECT v.id, v.number, v.made_at, v.client, v.restored_from, v.restored_at, v.files, v.bytes, v.changes, v.kept, v.name, v.picture_key, v.id = p.current AS live, v.number > l.number - 5 AS recent, v.id = p.current AND v.restored_from IS NOT NULL AND v.kept = 0 AS undo FROM projects p JOIN versions l ON l.id = p.current JOIN versions v ON v.project = p.id AND v.number > 0 AND v.dropped_at = 0 WHERE p.id = ? ORDER BY v.number DESC", [text(project)])
 }
 
-/// What the list is made of, newest first. `project` has been looked up as someone's own.
-pub fn version_rows(project: str) -> Vec<cf.Row> needs { Db } fails { cf.BindingError } {
-    Db.query("SELECT v.id, v.number, v.made_at, v.client, v.restored_from, v.restored_at, v.files, v.bytes, v.changes, v.kept, v.name, v.picture_key, v.id = p.current AS live, v.number > l.number - 5 AS recent, v.id = p.current AND v.restored_from IS NOT NULL AND v.kept = 0 AS undo FROM projects p JOIN versions l ON l.id = p.current JOIN versions v ON v.project = p.id AND v.number > 0 AND v.dropped_at = 0 WHERE p.id = ? ORDER BY v.number DESC", [text(project)])?
+priv fn version_of_query(p: Project, id: i64) -> web.worker.Response {
+    cf.d1_query(1u32, "DB", "SELECT id, number, made_at, kept, name FROM versions WHERE id = ? AND project = ? AND number > 0 AND dropped_at = 0", [int(id), text(p.id)])
 }
 
-/// Newest first. `recent` is false for one that is only here because it is kept.
-pub fn list_versions(c: Ctx, ref: str) -> str needs { Db } fails { Refused, cf.BindingError } {
-    let p = owned(c.person, ref)?
-    let out: Vec<str> = []
-    for r in version_rows(p.id)? {
-        let o = Obj.new()
-        o.int("id", r.int("id"))
-        o.int("number", r.int("number"))
-        o.text("made_at", iso(r.int("made_at")))
-        o.text("by", if r.text("client").len() > 0 { r.text("client") } else { "You" })
-        o.bool("live", r.int("live") == 1)
-        o.bool("recent", r.int("recent") == 1)
-        o.int("files", r.int("files"))
-        o.int("bytes", r.int("bytes"))
-        o.raw("changes", r.text("changes"))
-        o.bool("kept", r.int("kept") == 1)
-        o.maybe("name", r.text("name"))
-        o.raw("restored_from", if r.is_null("restored_from") { "null" } else { "{\"id\":${r.int("restored_from")},\"made_at\":${quoted(iso(r.int("restored_at")))}}" })
-        o.bool("can_undo", r.int("undo") == 1)
-        out.push(o.done())
+// --- Reusable sub-machine: HistoryOp ---
+
+pub enum HistoryOpStep {
+    Call { action: web.worker.Response },
+    DoneJson { json: str },
+    DonePub { res: Published },
+    DoneBool { val: bool },
+    DoneStr { text: str },
+    DoneEmpty,
+    Refused { why: str },
+    Err { err: cf.BindingError },
+}
+
+pub enum AfterHistOwned {
+    List,
+    Restore { id: i64, client: str },
+    Undo { id: i64 },
+    Keep { id: i64, name: str },
+    StopKeeping { id: i64 },
+    VersionLink { id: i64 },
+}
+
+pub enum HistoryOpState {
+    Done,
+    FindOwned { ctx: Ctx, by_id: bool, raw_ref: str, after: AfterHistOwned },
+    ListRows { ctx: Ctx },
+    ListStored { items: Vec<str> },
+    RestoreVerOf { ctx: Ctx, p: Project, id: i64, client: str },
+    RestoreFiles { ctx: Ctx, p: Project, id: i64, client: str, made_at: i64 },
+    RestoreBefore { ctx: Ctx, p: Project, by: Origin, files: Vec<Entry>, attempt: u64 },
+    RestoreWrite { ctx: Ctx, p: Project, by: Origin, files: Vec<Entry>, attempt: u64, sub: WriteVersionState },
+    RestoreSwitch { ctx: Ctx, p: Project, by: Origin, files: Vec<Entry>, attempt: u64, version_id: i64 },
+    RestoreWhyNot { ctx: Ctx, p: Project, by: Origin, files: Vec<Entry>, attempt: u64, sub: WhyNotState },
+    RestoreRefind { ctx: Ctx, by: Origin, files: Vec<Entry>, attempt: u64 },
+    UndoLookup { ctx: Ctx, p: Project, id: i64 },
+    UndoUpdate { ctx: Ctx, p: Project, id: i64, before: i64 },
+    UndoNeedRoom,
+    KeepUpdate { ctx: Ctx, p: Project, id: i64 },
+    KeepCheckVer { ctx: Ctx, id: i64 },
+    KeepNeedRoom,
+    StopCheckVer { ctx: Ctx, p: Project, id: i64 },
+    StopUpdate { id: i64 },
+    StopCheckGone,
+    LinkCheckVer { ctx: Ctx, p: Project, id: i64 },
+}
+
+priv fn hist_start_owned(ctx: Ctx, ref_s: str, after: AfterHistOwned) -> (HistoryOpState, HistoryOpStep) {
+    let (by_id, q) = match try find_project_query(ctx.person, ref_s) {
+        .Ok(pair) => pair,
+        .Err(Refused { why }) => return (HistoryOpState.Done, HistoryOpStep.Refused { why }),
     }
-    let o = Obj.new()
-    o.raw("versions", json_list(out))
-    o.int("stored", stored(c.person)?)
-    o.int("stored_most", MAX_PERSON)
-    o.done()
+    (HistoryOpState.FindOwned { ctx: ctx.clone(), by_id, raw_ref: ref_s.clone(), after: after.clone() }, HistoryOpStep.Call { action: q })
 }
 
-/// Puts the files of an older version back, as a new version. Title, address and sharing stay as they are.
-pub fn restore(c: Ctx, ref: str, id: i64) -> Published needs { Db } fails { Refused, cf.BindingError } { restore_by(c, ref, id, "")? }
-
-/// The same, for the app named `client`.
-pub fn restore_by(c: Ctx, ref: str, id: i64, client: str) -> Published needs { Db } fails { Refused, cf.BindingError } {
-    let p = owned(c.person, ref)?
-    let from = version_of(p, id)?
-    if id == p.current { fail Refused { why: "That version is live already." } }
-    let files = files_of(id)?
-    if files.len() == 0 { fail Refused { why: "That version isn't there any more." } }
-    let by = Origin { client: client.clone(), restored_from: id, restored_at: from.int("made_at") }
-    for _ in 0..TRIES {
-        let v = write_version(c, p.id, by, files_of(p.current)?, files)?
-        if switch_to(c, p, v, files.len(), .None, .None)? { return Published { id: p.id.clone(), version: v, made: false } }
-        why_not(c, v, p.current, files)?
-        p = owned(c.person, p.id)?
-    }
-    fail Refused { why: BUSY }
+pub fn hist_list_start(ctx: Ctx, ref_s: str) -> (HistoryOpState, HistoryOpStep) {
+    hist_start_owned(ctx, ref_s, AfterHistOwned.List)
 }
 
-/// Takes back a restore: the version before it is live again, and the restored one is gone.
-pub fn undo_restore(c: Ctx, ref: str, id: i64) -> Published needs { Db } fails { Refused, cf.BindingError } {
-    let p = owned(c.person, ref)?
-    let rows = Db.query("SELECT v.kept, v.restored_from, b.id AS before FROM versions v LEFT JOIN versions b ON b.project = v.project AND b.number = v.number - 1 WHERE v.id = ? AND v.project = ? AND v.number > 1", [int(id), text(p.id)])?
-    if rows.len() != 1 || rows[0].is_null("restored_from") { fail Refused { why: "There is no restore to undo." } }
-    if p.current != id || rows[0].is_null("before") { fail Refused { why: "Something newer is live, so this can't be undone. Restore the version you want instead." } }
-    if rows[0].int("kept") == 1 { fail Refused { why: "You keep this version. Stop keeping it first, or restore the version you want instead." } }
-    let before = rows[0].int("before")
-    let done = Db.query("UPDATE projects SET current = ?2, updated_at = ?4, preview_due_at = ?4 + $PREVIEW_WAIT WHERE id = ?5 AND person = ?1 AND current = ?3 AND EXISTS (SELECT 1 FROM versions WHERE id = ?3 AND kept = 0) AND $STORED <= $MAX_PERSON RETURNING id", [int(c.person.id), int(before), int(id), int(c.now), text(p.id)])?
-    if done.len() != 1 {
-        need_room(c.person, before, id)?
-        fail Refused { why: "Something newer is live, so this can't be undone. Restore the version you want instead." }
-    }
-    Published { id: p.id.clone(), version: before, made: false }
+pub fn hist_restore_start(ctx: Ctx, ref_s: str, id: i64, client: str) -> (HistoryOpState, HistoryOpStep) {
+    hist_start_owned(ctx, ref_s, AfterHistOwned.Restore { id, client: client.clone() })
 }
 
-/// Keeps a version however often the project is published, with a name if there is one. Again gives it another name.
-pub fn keep_version(c: Ctx, ref: str, id: i64, name: str) needs { Db } fails { Refused, cf.BindingError } {
-    let p = owned(c.person, ref)?
+pub fn hist_undo_start(ctx: Ctx, ref_s: str, id: i64) -> (HistoryOpState, HistoryOpStep) {
+    hist_start_owned(ctx, ref_s, AfterHistOwned.Undo { id })
+}
+
+pub fn hist_keep_start(ctx: Ctx, ref_s: str, id: i64, name: str) -> (HistoryOpState, HistoryOpStep) {
     let called = one_line(name)
-    if has_controls(called) || letters(called) > NAME_MOST { fail Refused { why: "A version's name has to be one line of $NAME_MOST characters or fewer." } }
-    let done = Db.query("UPDATE versions SET kept = 1, name = ?4 WHERE id = ?2 AND project = ?5 AND person = ?1 AND number > 0 AND dropped_at = 0 AND $STORED <= $MAX_PERSON RETURNING id", [int(c.person.id), int(id), int(0), text(called), text(p.id)])?
-    if done.len() != 1 {
-        let _ = version_of(p, id)?
-        need_room(c.person, id, 0)?
-        fail Refused { why: BUSY }
+    if has_controls(called) || letters(called) > NAME_MOST {
+        return (HistoryOpState.Done, HistoryOpStep.Refused { why: "A version's name has to be one line of $NAME_MOST characters or fewer." })
+    }
+    hist_start_owned(ctx, ref_s, AfterHistOwned.Keep { id, name: called })
+}
+
+pub fn hist_stop_keeping_start(ctx: Ctx, ref_s: str, id: i64) -> (HistoryOpState, HistoryOpStep) {
+    hist_start_owned(ctx, ref_s, AfterHistOwned.StopKeeping { id })
+}
+
+pub fn hist_version_link_start(ctx: Ctx, ref_s: str, id: i64) -> (HistoryOpState, HistoryOpStep) {
+    hist_start_owned(ctx, ref_s, AfterHistOwned.VersionLink { id })
+}
+
+pub fn hist_op_step(move state: HistoryOpState, status: u32, body: [u8]) -> (HistoryOpState, HistoryOpStep) {
+    match move state {
+        HistoryOpState.Done => (HistoryOpState.Done, HistoryOpStep.DoneEmpty),
+        HistoryOpState.FindOwned { ctx, by_id, raw_ref, after } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
+                .Ok(rows) => {
+                    if rows.len() != 1 {
+                        let why = if by_id { "No project with that id." } else { "No project named ${shown(to_label(raw_ref))}." }
+                        return (HistoryOpState.Done, HistoryOpStep.Refused { why })
+                    }
+                    let p = project_of(rows[0])
+                    match after {
+                        AfterHistOwned.List => (HistoryOpState.ListRows { ctx }, HistoryOpStep.Call { action: version_rows_query(p.id) }),
+                        AfterHistOwned.Restore { id, client } => (HistoryOpState.RestoreVerOf { ctx, p: p.clone(), id, client }, HistoryOpStep.Call { action: version_of_query(p, id) }),
+                        AfterHistOwned.Undo { id } => {
+                            let q = cf.d1_query(1u32, "DB", "SELECT v.kept, v.restored_from, b.id AS before FROM versions v LEFT JOIN versions b ON b.project = v.project AND b.number = v.number - 1 WHERE v.id = ? AND v.project = ? AND v.number > 1", [int(id), text(p.id.clone())])
+                            (HistoryOpState.UndoLookup { ctx, p, id }, HistoryOpStep.Call { action: q })
+                        },
+                        AfterHistOwned.Keep { id, name } => {
+                            let q = cf.d1_query(1u32, "DB", "UPDATE versions SET kept = 1, name = ?4 WHERE id = ?2 AND project = ?5 AND person = ?1 AND number > 0 AND dropped_at = 0 AND $STORED <= $MAX_PERSON RETURNING id", [int(ctx.person.id), int(id), int(0), text(name), text(p.id.clone())])
+                            (HistoryOpState.KeepUpdate { ctx, p, id }, HistoryOpStep.Call { action: q })
+                        },
+                        AfterHistOwned.StopKeeping { id } => (HistoryOpState.StopCheckVer { ctx, p: p.clone(), id }, HistoryOpStep.Call { action: version_of_query(p, id) }),
+                        AfterHistOwned.VersionLink { id } => (HistoryOpState.LinkCheckVer { ctx, p: p.clone(), id }, HistoryOpStep.Call { action: version_of_query(p, id) }),
+                    }
+                },
+            }
+        },
+        HistoryOpState.ListRows { ctx } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
+                .Ok(rows) => {
+                    let out: Vec<str> = []
+                    for r in rows {
+                        let o = Obj.new()
+                        o.int("id", r.int("id"))
+                        o.int("number", r.int("number"))
+                        o.text("made_at", iso(r.int("made_at")))
+                        o.text("by", if r.text("client").len() > 0 { r.text("client") } else { "You" })
+                        o.bool("live", r.int("live") == 1)
+                        o.bool("recent", r.int("recent") == 1)
+                        o.int("files", r.int("files"))
+                        o.int("bytes", r.int("bytes"))
+                        o.raw("changes", r.text("changes"))
+                        o.bool("kept", r.int("kept") == 1)
+                        o.maybe("name", r.text("name"))
+                        o.raw("restored_from", if r.is_null("restored_from") { "null" } else { "{\"id\":${r.int("restored_from")},\"made_at\":${quoted(iso(r.int("restored_at")))}}" })
+                        o.bool("can_undo", r.int("undo") == 1)
+                        out.push(o.done())
+                    }
+                    (HistoryOpState.ListStored { items: out }, HistoryOpStep.Call { action: stored_query(ctx.person) })
+                },
+            }
+        },
+        HistoryOpState.ListStored { items } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
+                .Ok(rows) => {
+                    let o = Obj.new()
+                    o.raw("versions", json_list(items))
+                    o.int("stored", rows[0].int("n"))
+                    o.int("stored_most", MAX_PERSON)
+                    (HistoryOpState.Done, HistoryOpStep.DoneJson { json: o.done() })
+                },
+            }
+        },
+        HistoryOpState.RestoreVerOf { ctx, p, id, client } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
+                .Ok(rows) => {
+                    if rows.len() != 1 { return (HistoryOpState.Done, HistoryOpStep.Refused { why: "That version isn't there any more." }) }
+                    if id == p.current { return (HistoryOpState.Done, HistoryOpStep.Refused { why: "That version is live already." }) }
+                    (HistoryOpState.RestoreFiles { ctx, p, id, client, made_at: rows[0].int("made_at") }, HistoryOpStep.Call { action: files_of_query(id) })
+                },
+            }
+        },
+        HistoryOpState.RestoreFiles { ctx, p, id, client, made_at } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
+                .Ok(rows) => {
+                    let files = files_of_rows(rows)
+                    if files.len() == 0 { return (HistoryOpState.Done, HistoryOpStep.Refused { why: "That version isn't there any more." }) }
+                    let by = Origin { client, restored_from: id, restored_at: made_at }
+                    let q = files_of_query(p.current)
+                    (HistoryOpState.RestoreBefore { ctx, p, by, files, attempt: 0 }, HistoryOpStep.Call { action: q })
+                },
+            }
+        },
+        HistoryOpState.RestoreBefore { ctx, p, by, files, attempt } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
+                .Ok(rows) => {
+                    let (sub, act) = write_version_start(ctx.clone(), p.id.clone(), by.clone(), files_of_rows(rows), files.clone())
+                    (HistoryOpState.RestoreWrite { ctx, p, by, files, attempt, sub }, HistoryOpStep.Call { action: act })
+                },
+            }
+        },
+        HistoryOpState.RestoreWrite { ctx, p, by, files, attempt, sub } => {
+            let (ns, st) = write_version_step(move sub, status, body)
+            match st {
+                WriteVersionStep.Call { action } => (HistoryOpState.RestoreWrite { ctx, p, by, files, attempt, sub: ns }, HistoryOpStep.Call { action }),
+                WriteVersionStep.Err { err } => (HistoryOpState.Done, HistoryOpStep.Err { err }),
+                WriteVersionStep.Done { version_id } => {
+                    let q = switch_to_query(ctx, p, version_id, files.len(), .None, .None)
+                    (HistoryOpState.RestoreSwitch { ctx, p, by, files, attempt, version_id }, HistoryOpStep.Call { action: q })
+                },
+            }
+        },
+        HistoryOpState.RestoreSwitch { ctx, p, by, files, attempt, version_id } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
+                .Ok(rows) => {
+                    if rows.len() == 1 {
+                        return (HistoryOpState.Done, HistoryOpStep.DonePub { res: Published { id: p.id, version: version_id, made: false } })
+                    }
+                    let (sub, act) = why_not_start(ctx.clone(), version_id, p.current, files.len().to_i64())
+                    (HistoryOpState.RestoreWhyNot { ctx, p, by, files, attempt, sub }, HistoryOpStep.Call { action: act })
+                },
+            }
+        },
+        HistoryOpState.RestoreWhyNot { ctx, p, by, files, attempt, sub } => {
+            let (ns, st) = why_not_step(move sub, status, body)
+            match st {
+                WhyNotStep.Call { action } => (HistoryOpState.RestoreWhyNot { ctx, p, by, files, attempt, sub: ns }, HistoryOpStep.Call { action }),
+                WhyNotStep.Err { err } => (HistoryOpState.Done, HistoryOpStep.Err { err }),
+                WhyNotStep.Refused { why } => (HistoryOpState.Done, HistoryOpStep.Refused { why }),
+                WhyNotStep.Retry => {
+                    let next = attempt + 1
+                    if next >= TRIES { return (HistoryOpState.Done, HistoryOpStep.Refused { why: BUSY }) }
+                    let q = cf.d1_query(1u32, "DB", "SELECT $PROJECT_COLUMNS FROM projects p JOIN people o ON o.id = p.person WHERE p.id = ? AND p.person = ?", [text(p.id), int(ctx.person.id)])
+                    (HistoryOpState.RestoreRefind { ctx, by, files, attempt: next }, HistoryOpStep.Call { action: q })
+                },
+            }
+        },
+        HistoryOpState.RestoreRefind { ctx, by, files, attempt } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
+                .Ok(rows) => {
+                    if rows.len() != 1 { return (HistoryOpState.Done, HistoryOpStep.Refused { why: "No project with that id." }) }
+                    let p = project_of(rows[0])
+                    let q = files_of_query(p.current)
+                    (HistoryOpState.RestoreBefore { ctx, p, by, files, attempt }, HistoryOpStep.Call { action: q })
+                },
+            }
+        },
+        HistoryOpState.UndoLookup { ctx, p, id } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
+                .Ok(rows) => {
+                    if rows.len() != 1 || rows[0].is_null("restored_from") { return (HistoryOpState.Done, HistoryOpStep.Refused { why: "There is no restore to undo." }) }
+                    if p.current != id || rows[0].is_null("before") { return (HistoryOpState.Done, HistoryOpStep.Refused { why: "Something newer is live, so this can't be undone. Restore the version you want instead." }) }
+                    if rows[0].int("kept") == 1 { return (HistoryOpState.Done, HistoryOpStep.Refused { why: "You keep this version. Stop keeping it first, or restore the version you want instead." }) }
+                    let before = rows[0].int("before")
+                    let q = cf.d1_query(1u32, "DB", "UPDATE projects SET current = ?2, updated_at = ?4, preview_due_at = ?4 + $PREVIEW_WAIT WHERE id = ?5 AND person = ?1 AND current = ?3 AND EXISTS (SELECT 1 FROM versions WHERE id = ?3 AND kept = 0) AND $STORED <= $MAX_PERSON RETURNING id", [int(ctx.person.id), int(before), int(id), int(ctx.now), text(p.id.clone())])
+                    (HistoryOpState.UndoUpdate { ctx, p, id, before }, HistoryOpStep.Call { action: q })
+                },
+            }
+        },
+        HistoryOpState.UndoUpdate { ctx, p, id, before } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
+                .Ok(done) => {
+                    if done.len() == 1 {
+                        return (HistoryOpState.Done, HistoryOpStep.DonePub { res: Published { id: p.id, version: before, made: false } })
+                    }
+                    let q = cf.d1_query(1u32, "DB", "SELECT $STORED AS n", [int(ctx.person.id), int(before), int(id)])
+                    (HistoryOpState.UndoNeedRoom, HistoryOpStep.Call { action: q })
+                },
+            }
+        },
+        HistoryOpState.UndoNeedRoom => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
+                .Ok(rows) => {
+                    if rows[0].int("n") > MAX_PERSON { return (HistoryOpState.Done, HistoryOpStep.Refused { why: "This would put you over the per-user size cap." }) }
+                    (HistoryOpState.Done, HistoryOpStep.Refused { why: "Something newer is live, so this can't be undone. Restore the version you want instead." })
+                },
+            }
+        },
+        HistoryOpState.KeepUpdate { ctx, p, id } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
+                .Ok(done) => {
+                    if done.len() == 1 { return (HistoryOpState.Done, HistoryOpStep.DoneEmpty) }
+                    (HistoryOpState.KeepCheckVer { ctx, id }, HistoryOpStep.Call { action: version_of_query(p, id) })
+                },
+            }
+        },
+        HistoryOpState.KeepCheckVer { ctx, id } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
+                .Ok(rows) => {
+                    if rows.len() != 1 { return (HistoryOpState.Done, HistoryOpStep.Refused { why: "That version isn't there any more." }) }
+                    let q = cf.d1_query(1u32, "DB", "SELECT $STORED AS n", [int(ctx.person.id), int(id), int(0)])
+                    (HistoryOpState.KeepNeedRoom, HistoryOpStep.Call { action: q })
+                },
+            }
+        },
+        HistoryOpState.KeepNeedRoom => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
+                .Ok(rows) => {
+                    if rows[0].int("n") > MAX_PERSON { return (HistoryOpState.Done, HistoryOpStep.Refused { why: "This would put you over the per-user size cap." }) }
+                    (HistoryOpState.Done, HistoryOpStep.Refused { why: BUSY })
+                },
+            }
+        },
+        HistoryOpState.StopCheckVer { ctx, p, id } => {
+            let _ = ctx
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
+                .Ok(rows) => {
+                    if rows.len() != 1 { return (HistoryOpState.Done, HistoryOpStep.Refused { why: "That version isn't there any more." }) }
+                    let q = cf.d1_run(1u32, "DB", "UPDATE versions SET kept = 0, name = '' WHERE id = ? AND project = ?", [int(id), text(p.id)])
+                    (HistoryOpState.StopUpdate { id }, HistoryOpStep.Call { action: q })
+                },
+            }
+        },
+        HistoryOpState.StopUpdate { id } => {
+            match cf.parse_run("DB", status, body) {
+                .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
+                .Ok(_) => {
+                    let q = cf.d1_query(1u32, "DB", "SELECT 1 AS yes FROM versions WHERE id = ?", [int(id)])
+                    (HistoryOpState.StopCheckGone, HistoryOpStep.Call { action: q })
+                },
+            }
+        },
+        HistoryOpState.StopCheckGone => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
+                .Ok(rows) => (HistoryOpState.Done, HistoryOpStep.DoneBool { val: rows.len() == 0 }),
+            }
+        },
+        HistoryOpState.LinkCheckVer { ctx, p, id } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (HistoryOpState.Done, HistoryOpStep.Err { err }),
+                .Ok(rows) => {
+                    if rows.len() != 1 { return (HistoryOpState.Done, HistoryOpStep.Refused { why: "That version isn't there any more." }) }
+                    let o = Obj.new()
+                    o.int("u", ctx.person.id)
+                    o.text("p", p.id)
+                    o.int("v", id)
+                    let url = "${ctx.root(p.handle)}_version/${ctx.sign_token("version", o, ctx.now + VERSION_SECONDS)}/"
+                    (HistoryOpState.Done, HistoryOpStep.DoneStr { text: url })
+                },
+            }
+        },
     }
 }
-
-/// True when the version is gone now, because it isn't one of the last five.
-pub fn stop_keeping(c: Ctx, ref: str, id: i64) -> bool needs { Db } fails { Refused, cf.BindingError } {
-    let p = owned(c.person, ref)?
-    let _ = version_of(p, id)?
-    let _ = Db.run("UPDATE versions SET kept = 0, name = '' WHERE id = ? AND project = ?", [int(id), text(p.id)])?
-    Db.query("SELECT 1 AS yes FROM versions WHERE id = ?", [int(id)])?.len() == 0
-}
-
-/// Where the owner can look at one version, live or not. The key to it is in the address, so its links to other files of
-/// the version work, and nothing else at that address changes.
-pub fn version_link(c: Ctx, ref: str, id: i64) -> str needs { Db, cf.Crypto, cf.Vars } fails { Refused, cf.BindingError } {
-    let p = owned(c.person, ref)?
-    let _ = version_of(p, id)?
-    let o = Obj.new()
-    o.int("u", c.person.id)
-    o.text("p", p.id)
-    o.int("v", id)
-    "${c.root(p.handle)}_version/${sign_token("version", o, c.now + VERSION_SECONDS)?}/"
-}
-
-const VERSION_SECONDS: i64 = 1800

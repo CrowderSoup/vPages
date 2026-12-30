@@ -15,7 +15,7 @@ D1 = "00000000-0000-4000-8000-000000000000"
 CHROME = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/140 Safari/537.36"
 CLAUDE = "https://claude.ai/api/mcp/auth_callback"
 RESOURCE = f"{ORIGIN}/mcp"
-for name in ["build", "dev", "worker.js", "cloudflare.config.ts", "migrations", "node_modules", "package.json"]: os.symlink(f"{ROOT}/{name}", f"{STATE}/{name}")
+# Miniflare persists local D1 and R2 under STATE.
 passed, failed, skipped = 0, [], []
 
 
@@ -44,7 +44,10 @@ class R:
 def send(method, path, body=None, headers=None, host=PAGES):
     c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
     try:
-        c.request(method, path, body=body, headers={"host": host, **(headers or {})})
+        try:
+            c.request(method, path, body=body, headers={"host": host, **(headers or {})})
+        except BrokenPipeError:
+            pass
         return R(c.getresponse())
     finally: c.close()
 
@@ -128,9 +131,17 @@ class App:
 
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("VPAGES_")}; ENV.pop("CLOUDFLARE_API_TOKEN", None)
 ENV |= {"VPAGES_DEV": "1", "VPAGES_ORIGIN": ORIGIN, "VPAGES_PAGES_DOMAIN": PAGES, "VPAGES_ISSUER": f"http://localhost:{IDP}"}
-def cf(*args): return subprocess.run(["npx", "--no-install", "cf", *args], cwd=STATE, env=ENV, capture_output=True, text=True)
+def _write_cfg():
+    cfg = {"root": ROOT, "state": STATE, "port": PORT, "d1Id": D1, "bucket": "vpages-files", "entry": "./worker.js", "env": ENV}
+    cfgpath = os.path.join(STATE, f"worker-config-{PORT}.json")
+    open(cfgpath, "w").write(json.dumps(cfg))
+    return cfgpath
+def cf(*args):
+    if args[:3] == ("d1", "migrations", "apply"):
+        return subprocess.run(["node", f"{ROOT}/dev/serve.mjs", _write_cfg(), "--migrate"], cwd=ROOT, capture_output=True, text=True)
+    raise RuntimeError(f"unsupported cf call: {args}")
 def sql(text, *p):
-    c = sqlite3.connect(next(p for p in glob.glob(f"{STATE}/.cloudflare/**/miniflare-D1DatabaseObject/*.sqlite", recursive=True) if "metadata" not in p), timeout=30, isolation_level=None); c.row_factory = sqlite3.Row
+    c = sqlite3.connect(next(p for p in glob.glob(f"{STATE}/**/miniflare-D1DatabaseObject/*.sqlite", recursive=True) if "metadata" not in p), timeout=30, isolation_level=None); c.row_factory = sqlite3.Row
     try: return [dict(r) for r in c.execute(text, p).fetchall()]
     finally: c.close()
 def one(text, *p): return list(sql(text, *p)[0].values())[0]
@@ -147,12 +158,16 @@ def page(text): return [{"path": "index.html", "text": text}]
 server = None
 def start():
     global server
-    server = subprocess.Popen(["npx", "--no-install", "cf", "dev", "--port", str(PORT)], cwd=STATE, env=ENV, stdout=open(f"{STATE}/log", "a"), stderr=subprocess.STDOUT, start_new_session=True)
-    for _ in range(120):
-        try:
-            send("GET", "/robots.txt"); return
-        except OSError: pass
-        time.sleep(0.5)
+    try: os.unlink(f"{STATE}/ready")
+    except FileNotFoundError: pass
+    server = subprocess.Popen(["node", f"{ROOT}/dev/serve.mjs", _write_cfg()], cwd=ROOT, stdout=open(f"{STATE}/log", "a"), stderr=subprocess.STDOUT, start_new_session=True)
+    for _ in range(240):
+        if os.path.exists(f"{STATE}/ready"):
+            try:
+                send("GET", "/robots.txt"); return
+            except OSError: pass
+        if server.poll() is not None: break
+        time.sleep(0.25)
     sys.exit("it didn't start:\n" + log())
 def stop():
     if server and server.poll() is None:
@@ -404,7 +419,7 @@ READS = r"""
 import { readFileSync } from "node:fs";
 const app = { fetch: async (r) => r.headers.get("authorization") !== "Bearer good" ? new Response("no", { status: 401 }) : r.headers.has("x-vpages-bare") ? new Response(null, { status: 204 }) : new Response(String((await r.arrayBuffer()).byteLength)) };
 globalThis.app = app;
-const source = readFileSync(process.argv[1], "utf8").replace(/^import app from .*$/m, "const app = globalThis.app;").replace(/^import (\w+) from .*$/gm, "const $1 = {};").replace(/^import \{(.*)\} from .*$/gm, "const {$1} = {};");
+const source = readFileSync(process.argv[1], "utf8").replace(/^import \{ createApp \} from .*$/m, "const createApp = () => globalThis.app.fetch;").replace(/^import app from .*$/m, "const app = globalThis.app;").replace(/^import (\w+) from .*$/gm, "const $1 = {};").replace(/^import \{(.*)\} from .*$/gm, "const {$1} = {};");
 const worker = (await import("data:text/javascript," + encodeURIComponent(source))).default;
 const out = [];
 for (const [path, token, chunks] of [["/mcp", "bad", 100], ["/mcp/", "bad", 100], ["/mcp", "good", 80], ["/mcp", "good", 500], ["/o/token/", "good", 500]]) {

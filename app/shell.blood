@@ -40,29 +40,6 @@ pub fn Shell.name(s: Shell, c: Ctx) -> str { if s.display_name.len() > 0 { s.dis
 /// The picture at their own address, or "".
 pub fn Shell.picture(s: Shell, c: Ctx) -> str { let path = picture_path(s.picture_key); if path.len() == 0 { "" } else { "${c.root(c.person.handle)}${path[1..]}" } }
 
-pub fn shell_of(c: Ctx) -> Shell needs { Db } fails { cf.BindingError } {
-    let s = Shell { display_name: "", bio: "", picture_key: "", admin: false, projects: [], shared: [] }
-    let home = c.root(c.person.handle)
-    let rows = Db.query("SELECT o.display_name, o.bio, o.picture_key, o.admin, p.id, p.slug, p.title, p.visibility, p.updated_at, p.preview_key, (o.profile_project = p.id AND p.visibility = 'public') AS is_root, v.bytes FROM people o LEFT JOIN projects p ON p.person = o.id LEFT JOIN versions v ON v.id = p.current WHERE o.id = ?", [int(c.person.id)])?
-    if rows.len() > 0 {
-        let who = rows[0].clone()
-        s.display_name = who.text("display_name")
-        s.bio = who.text("bio")
-        s.picture_key = who.text("picture_key")
-        s.admin = who.int("admin") == 1
-    }
-    let project_rows: Vec<cf.Row> = []
-    for r in rows { if !r.is_null("id") { project_rows.push(r.clone()) } }
-    for r in rows_by_recent_text(project_rows, "updated_at", "slug") {
-        let is_root = r.int("is_root") == 1
-        s.projects.push(ProjectRow { id: r.text("id"), slug: r.text("slug"), title: r.text("title"), private: r.text("visibility") == "private", updated_at: r.int("updated_at"), bytes: r.int("bytes"), is_root, preview_key: r.text("preview_key"), url: if is_root { home.clone() } else { "$home${r.text("slug")}/" } })
-    }
-    for r in rows_by_text(Db.query("SELECT o.handle, p.slug, p.title, v.bytes FROM projects p JOIN people o ON o.id = p.person JOIN versions v ON v.id = p.current WHERE p.id IN (SELECT g.project FROM grants g JOIN people w ON w.id = ?1 AND w.email != '' AND g.email = lower(w.email)) AND p.visibility = 'private' AND p.person != ?1 AND o.off = 0", [int(c.person.id)])?, "handle", "slug") {
-        s.shared.push(SharedRow { owner: r.text("handle"), slug: r.text("slug"), title: r.text("title"), url: "${c.root(r.text("handle"))}${r.text("slug")}/", bytes: r.int("bytes") })
-    }
-    s
-}
-
 /// The preview picture of a project, or the stand-in.
 pub fn thumb_of(p: ProjectRow) -> Thumb { thumb_at(p, p.preview_key, "/projects/${p.slug}/preview/") }
 
@@ -88,8 +65,8 @@ pub struct Said { pub notes: Vec<Note>, pub link: str }
 
 const SAID: str = "vpages_said"
 
-/// `link` is a temporary address to show once.
-pub fn say_next(c: Ctx, mut res: cf.Response, notes: Vec<Note>, link: str) needs { cf.Crypto, cf.Vars } fails { cf.BindingError } {
+/// Encodes notes + link into the JSON payload to be sealed into the `SAID` cookie.
+pub fn say_next_json(c: Ctx, notes: Vec<Note>, link: str) -> str {
     let all: Vec<str> = []
     for n in notes {
         let o = Obj.new()
@@ -107,18 +84,24 @@ pub fn say_next(c: Ctx, mut res: cf.Response, notes: Vec<Note>, link: str) needs
     o.text("link", link)
     o.int("exp", c.now + 120)
     o.int("who", c.person.id)
-    res.headers.add("set-cookie", cookie(host_cookie(c, SAID), sealed("said", o.done())?, "/", 120, c.secure()))
+    o.done()
 }
 
-priv fn said(c: Ctx) -> Option<Said> needs { cf.Crypto, cf.Vars } fails { cf.BindingError } {
-    let raw = c.req.cookie(host_cookie(c, SAID)) ?? ""
-    if raw.len() == 0 { return .None }
+pub fn say_next_action(c: Ctx, notes: Vec<Note>, link: str) -> web.worker.Response {
+    cf.crypto_seal(1u32, c.sealing_key(), std.bytes.of_str("said"), std.bytes.of_str(say_next_json(c, notes, link)))
+}
+
+pub fn attach_said_cookie(c: Ctx, mut res: cf.Response, sealed_bytes: Vec<u8>) {
+    res.headers.add("set-cookie", cookie(host_cookie(c, SAID), b64(sealed_bytes), "/", 120, c.secure()))
+}
+
+priv fn parse_said_json(c: Ctx, raw_json: str) -> Said {
     let s = Said { notes: [], link: "" }
-    let v = parsed(unsealed("said", raw)? ?? "") ?? std.json.Value.Null
-    if (int_at(v, "exp") ?? 0) <= c.now || int_at(v, "who") != .Some(c.person.id) { return .Some(s) }
+    let v = parsed(raw_json) ?? std.json.Value.Null
+    if (int_at(v, "exp") ?? 0) <= c.now || int_at(v, "who") != .Some(c.person.id) { return s }
     for n in list_at(v, "notes") ?? [] { s.notes.push(Note { level: text_at(n, "level") ?? "", words: text_at(n, "words") ?? "", at: int_at(n, "at") ?? 0, after: text_at(n, "after") ?? "", undo: text_at(n, "undo") ?? "", href: text_at(n, "href") ?? "", label: text_at(n, "label") ?? "" }) }
     s.link = text_at(v, "link") ?? ""
-    .Some(s)
+    s
 }
 
 priv fn notes_of(all: Vec<Note>) -> Vec<NoteLine> {
@@ -157,16 +140,95 @@ pub fn pairs_in(setting: str) -> Vec<(str, str)> {
 }
 
 /// What a page of someone signed in needs before it is drawn: what is around it, and what was just done.
-pub struct Desk { pub shell: Shell, pub said: Said, pub fresh: bool }
+pub struct Desk { pub shell: Shell, pub said: Said, pub fresh: bool, pub apps: Vec<AppLink> }
 
-pub fn desk_of(c: Ctx) -> Desk needs { Db, cf.Crypto, cf.Vars } fails { cf.BindingError } {
-    let s = said(c)?
-    let fresh = s is .Some(_)
-    Desk { shell: shell_of(c)?, said: s ?? Said { notes: [], link: "" }, fresh }
+// --- Reusable sub-machine: desk_of ---
+
+pub enum DeskStep {
+    Call { action: web.worker.Response },
+    Done { desk: Desk },
+    Err { err: cf.BindingError },
 }
 
-/// The page itself, in the frame.
-pub fn framed(c: Ctx, d: Desk, look: PageLook, body: (mut web.View<()>) -> ()) -> cf.Response needs { cf.Vars } {
+pub enum DeskState {
+    UnsealSaid { ctx: Ctx },
+    OwnRows { ctx: Ctx, said: Said, fresh: bool },
+    SharedRows { ctx: Ctx, shell: Shell, said: Said, fresh: bool },
+    VarApps { shell: Shell, said: Said, fresh: bool },
+}
+
+priv fn own_rows_query(ctx: Ctx) -> web.worker.Response {
+    cf.d1_query(1u32, "DB", "SELECT o.display_name, o.bio, o.picture_key, o.admin, p.id, p.slug, p.title, p.visibility, p.updated_at, p.preview_key, (o.profile_project = p.id AND p.visibility = 'public') AS is_root, v.bytes FROM people o LEFT JOIN projects p ON p.person = o.id LEFT JOIN versions v ON v.id = p.current WHERE o.id = ?", [int(ctx.person.id)])
+}
+
+pub fn desk_start(ctx: Ctx) -> (DeskState, web.worker.Response) {
+    let raw = ctx.req.cookie(host_cookie(ctx, SAID)) ?? ""
+    if raw.len() > 0 {
+        let decoded = unb64(raw) ?? []
+        if decoded.len() >= 28 {
+            let act = cf.crypto_open(1u32, ctx.sealing_key(), std.bytes.of_str("said"), decoded)
+            return (DeskState.UnsealSaid { ctx: ctx.clone() }, act)
+        }
+        return (DeskState.OwnRows { ctx: ctx.clone(), said: Said { notes: [], link: "" }, fresh: true }, own_rows_query(ctx))
+    }
+    (DeskState.OwnRows { ctx: ctx.clone(), said: Said { notes: [], link: "" }, fresh: false }, own_rows_query(ctx))
+}
+
+pub fn desk_step(move state: DeskState, status: u32, body: [u8]) -> (DeskState, DeskStep) {
+    match move state {
+        DeskState.UnsealSaid { ctx } => {
+            let s = match cf.parse_bytes("crypto", status, body) {
+                .Ok(plain) => parse_said_json(ctx, std.text.from_utf8_lossy(plain)),
+                .Err(_) => Said { notes: [], link: "" },
+            }
+            let q = own_rows_query(ctx)
+            (DeskState.OwnRows { ctx, said: s, fresh: true }, DeskStep.Call { action: q })
+        },
+        DeskState.OwnRows { ctx, said, fresh } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (DeskState.OwnRows { ctx, said, fresh }, DeskStep.Err { err }),
+                .Ok(rows) => {
+                    let s = Shell { display_name: "", bio: "", picture_key: "", admin: false, projects: [], shared: [] }
+                    let home = ctx.root(ctx.person.handle)
+                    if rows.len() > 0 {
+                        let who = rows[0].clone()
+                        s.display_name = who.text("display_name")
+                        s.bio = who.text("bio")
+                        s.picture_key = who.text("picture_key")
+                        s.admin = who.int("admin") == 1
+                    }
+                    let project_rows: Vec<cf.Row> = []
+                    for r in rows { if !r.is_null("id") { project_rows.push(r.clone()) } }
+                    for r in rows_by_recent_text(project_rows, "updated_at", "slug") {
+                        let is_root = r.int("is_root") == 1
+                        s.projects.push(ProjectRow { id: r.text("id"), slug: r.text("slug"), title: r.text("title"), private: r.text("visibility") == "private", updated_at: r.int("updated_at"), bytes: r.int("bytes"), is_root, preview_key: r.text("preview_key"), url: if is_root { home.clone() } else { "$home${r.text("slug")}/" } })
+                    }
+                    let q = cf.d1_query(1u32, "DB", "SELECT o.handle, p.slug, p.title, v.bytes FROM projects p JOIN people o ON o.id = p.person JOIN versions v ON v.id = p.current WHERE p.id IN (SELECT g.project FROM grants g JOIN people w ON w.id = ?1 AND w.email != '' AND g.email = lower(w.email)) AND p.visibility = 'private' AND p.person != ?1 AND o.off = 0", [int(ctx.person.id)])
+                    (DeskState.SharedRows { ctx, shell: s, said, fresh }, DeskStep.Call { action: q })
+                },
+            }
+        },
+        DeskState.SharedRows { ctx, shell, said, fresh } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (DeskState.VarApps { shell, said, fresh }, DeskStep.Err { err }),
+                .Ok(rows) => {
+                    for r in rows_by_text(rows, "handle", "slug") {
+                        shell.shared.push(SharedRow { owner: r.text("handle"), slug: r.text("slug"), title: r.text("title"), url: "${ctx.root(r.text("handle"))}${r.text("slug")}/", bytes: r.int("bytes") })
+                    }
+                    (DeskState.VarApps { shell, said, fresh }, DeskStep.Call { action: cf.var_get(1u32, "APPS") })
+                },
+            }
+        },
+        DeskState.VarApps { shell, said, fresh } => {
+            let apps: Vec<AppLink> = []
+            for a in pairs_in(parse_var(status, body)) { apps.push(AppLink { name: a.0.clone(), url: a.1.clone() }) }
+            (DeskState.VarApps { shell: shell.clone(), said: said.clone(), fresh }, DeskStep.Done { desk: Desk { shell, said, fresh, apps } })
+        },
+    }
+}
+
+/// The page itself, in the frame. Pure (no host calls)!
+pub fn framed(c: Ctx, d: Desk, look: PageLook, body: (mut web.View<()>) -> ()) -> cf.Response {
     let path = c.req.path()
     let s = d.shell
     let publics: Vec<SideRow> = []
@@ -177,8 +239,7 @@ pub fn framed(c: Ctx, d: Desk, look: PageLook, body: (mut web.View<()>) -> ()) -
     }
     let shared: Vec<SideShared> = []
     for p in s.shared { if shared.len() < SIDE_MOST { shared.push(SideShared { url: p.url.clone(), name: p.name(), owner: p.owner.clone() }) } }
-    let apps: Vec<AppLink> = []
-    for a in pairs_in(cf.Vars.get("APPS") ?? "") { apps.push(AppLink { name: a.0.clone(), url: a.1.clone() }) }
+    let apps = d.apps.clone()
     let at_home = yes_no(path == "/")
     let at_stats = yes_no(path == "/_stats" || path.starts_with("/_stats/") || path.contains("/stats/"))
     let picture = s.picture(c)

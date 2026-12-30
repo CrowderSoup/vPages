@@ -6,13 +6,15 @@
 	"scripts": {
 		"dev": "node tools/build.mjs dev",
 		"build": "node tools/build.mjs",
-		"test": "node tools/blood.mjs test app cf",
+		"test": "node tools/blood.mjs test app",
 		"check": "python3 dev/check.py",
 		"check:pictures": "python3 dev/check_pictures.py",
 		"admin": "node tools/admin.mjs"
 	},
 	"devDependencies": {
+		"blood-web": "https://github.com/CrowderSoup/blood-web/archive/affe1f2812357aa904e91b591cc4f3028c6245ae.tar.gz",
 		"cf": "^1.4.0",
+		"miniflare": "5.20261217.1",
 		"wrangler": "^4.177.0"
 	}
 }

@@ -3,10 +3,7 @@ namespace vpages
 
 // --- Signing in ------------------------------------------------------------------------------------------------------
 
-pub fn log_in_page(c: Ctx) -> cf.Response needs { cf.Vars } {
-    let next = safe_back(c.req.query("next") ?? "/")
-    if c.signed_in() { return go(next) }
-    let name = cf.Vars.get("SIGN_IN_NAME") ?? ""
+pub fn render_log_in_page(c: Ctx, next: str, name: str) -> cf.Response {
     solo_page(c, 200, "Sign in · vPages", { v =>
         v.h1 { v => v.text("Log in") }
         v.p(class: "muted") { v => v.text("There's no password to remember here. The next page signs you in.") }
@@ -78,10 +75,7 @@ priv fn draw_shelf_card(card: ShelfCard, mut v: web.View<()>) {
     }
 }
 
-pub fn home(c: Ctx) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails { cf.BindingError } {
-    if !c.signed_in() { return landing(c, "", "", "") }
-    let d = desk_of(c)?
-    let numbers = counts_by_project(c, span_of(c, 30))?
+pub fn render_home(c: Ctx, d: Desk, numbers: Vec<cf.Row>) -> cf.Response {
     let cards: Vec<ShelfCard> = []
     let views: i64 = 0
     let visits: i64 = 0
@@ -203,7 +197,7 @@ pub fn home(c: Ctx) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails { cf.B
 // --- Settings --------------------------------------------------------------------------------------------------------
 
 /// `tab` is "profile", "mcp" or "admin".
-pub fn settings_page(c: Ctx, d: Desk, tab: str, title: str, body: (mut web.View<()>) -> ()) -> cf.Response needs { cf.Vars } {
+pub fn settings_page(c: Ctx, d: Desk, tab: str, title: str, body: (mut web.View<()>) -> ()) -> cf.Response {
     let at_admin = tab == "admin"
     let site = c.root(c.person.handle)
     let admin = d.shell.admin
@@ -252,8 +246,7 @@ pub fn settings_page(c: Ctx, d: Desk, tab: str, title: str, body: (mut web.View<
 
 pub struct PageChoice { pub slug: str, pub name: str, pub chosen: bool }
 
-pub fn profile_settings(c: Ctx) -> cf.Response needs { Db, cf.Crypto, cf.Vars } fails { cf.BindingError } {
-    let d = desk_of(c)?
+pub fn render_profile_settings(c: Ctx, d: Desk) -> cf.Response {
     let custom_slug: str = ""
     let custom_name: str = ""
     let choices: Vec<PageChoice> = []
@@ -471,5 +464,85 @@ pub fn profile_card(c: Ctx, r: cf.Row, cards: Vec<Card>) -> cf.Response {
                 v.p(class: "empty") { v => v.text("Nothing public yet.") }
             }
         }
+    }
+}
+
+// --- Route sub-machine: /, /accounts/login/, /_settings/, /_profile ---
+
+pub enum PagesState {
+    Done,
+    LoginVar { ctx: Ctx, next: str },
+    LandingDemoUrl { ctx: Ctx, why: str, username: str, email: str },
+    LandingDemoPages { ctx: Ctx, demo: str, why: str, username: str, email: str },
+    LandingApps { ctx: Ctx, demo: str, demo_pages: str, why: str, username: str, email: str },
+    HomeDesk { ctx: Ctx, sub: DeskState },
+    HomeCounts { ctx: Ctx, desk: Desk },
+    ProfileDesk { ctx: Ctx, sub: DeskState },
+}
+
+pub fn log_in_page_start(ctx: Ctx) -> (PagesState, Step) {
+    let next = safe_back(ctx.req.query("next") ?? "/")
+    if ctx.signed_in() { return (PagesState.Done, step_reply(go(next))) }
+    (PagesState.LoginVar { ctx: ctx.clone(), next }, step_var("SIGN_IN_NAME"))
+}
+
+pub fn landing_start(ctx: Ctx, why: str, username: str, email: str) -> (PagesState, Step) {
+    (PagesState.LandingDemoUrl { ctx: ctx.clone(), why: why.clone(), username: username.clone(), email: email.clone() }, step_var("DEMO_URL"))
+}
+
+pub fn home_start(ctx: Ctx) -> (PagesState, Step) {
+    if !ctx.signed_in() { return landing_start(ctx, "", "", "") }
+    let (sub, act) = desk_start(ctx.clone())
+    (PagesState.HomeDesk { ctx: ctx.clone(), sub }, step_call(act))
+}
+
+pub fn profile_settings_start(ctx: Ctx) -> (PagesState, Step) {
+    let (sub, act) = desk_start(ctx.clone())
+    (PagesState.ProfileDesk { ctx: ctx.clone(), sub }, step_call(act))
+}
+
+pub fn pages_step(move state: PagesState, status: u32, body: [u8]) -> (PagesState, Step) {
+    match move state {
+        PagesState.Done => (PagesState.Done, step_reply(cf.Response.not_found())),
+        PagesState.LoginVar { ctx, next } => {
+            (PagesState.Done, step_reply(render_log_in_page(ctx, next, parse_var(status, body))))
+        },
+        PagesState.LandingDemoUrl { ctx, why, username, email } => {
+            let demo = parse_var(status, body)
+            (PagesState.LandingDemoPages { ctx, demo, why, username, email }, step_var("DEMO_PAGES"))
+        },
+        PagesState.LandingDemoPages { ctx, demo, why, username, email } => {
+            let demo_pages = parse_var(status, body)
+            (PagesState.LandingApps { ctx, demo, demo_pages, why, username, email }, step_var("APPS"))
+        },
+        PagesState.LandingApps { ctx, demo, demo_pages, why, username, email } => {
+            let apps = parse_var(status, body)
+            (PagesState.Done, step_reply(landing_render(ctx, demo, demo_pages, apps, why, username, email)))
+        },
+        PagesState.HomeDesk { ctx, sub } => {
+            let (ns, st) = desk_step(move sub, status, body)
+            match st {
+                DeskStep.Call { action } => (PagesState.HomeDesk { ctx, sub: ns }, step_call(action)),
+                DeskStep.Err { err } => (PagesState.Done, step_err(err)),
+                DeskStep.Done { desk } => {
+                    let q = counts_by_project_query(ctx, span_of(ctx, 30))
+                    (PagesState.HomeCounts { ctx, desk }, step_call(q))
+                },
+            }
+        },
+        PagesState.HomeCounts { ctx, desk } => {
+            match cf.parse_rows("DB", status, body) {
+                .Err(err) => (PagesState.Done, step_err(err)),
+                .Ok(rows) => (PagesState.Done, step_reply(render_home(ctx, desk, rows))),
+            }
+        },
+        PagesState.ProfileDesk { ctx, sub } => {
+            let (ns, st) = desk_step(move sub, status, body)
+            match st {
+                DeskStep.Call { action } => (PagesState.ProfileDesk { ctx, sub: ns }, step_call(action)),
+                DeskStep.Err { err } => (PagesState.Done, step_err(err)),
+                DeskStep.Done { desk } => (PagesState.Done, step_reply(render_profile_settings(ctx, desk))),
+            }
+        },
     }
 }
