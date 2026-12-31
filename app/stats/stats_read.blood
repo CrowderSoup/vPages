@@ -47,7 +47,7 @@ const DAYS: str = "SELECT day, views, visits FROM day_totals WHERE person = ?1 A
 
 priv fn about(who: Person, project: str, r: Range) -> Vec<cf.Value> { [int(who.id), text(project), text(day_text(r.start)), text(day_text(r.end))] }
 
-pub fn daily_query(who: Person, project: str, r: Range) -> web.worker.Response {
+pub fn daily_query(who: Person, project: str, r: Range) -> web.worker.Step {
     cf.d1_query(1u32, "DB", "SELECT day, SUM(views) AS views, SUM(visits) AS visits FROM ($DAYS) GROUP BY day", about(who, project, r))
 }
 
@@ -93,13 +93,13 @@ pub fn ranked_from_rows(rows: Vec<cf.Row>) -> Vec<NameCount> {
     out
 }
 
-pub fn top_pages_query(who: Person, project: str, r: Range, most: i64) -> web.worker.Response {
+pub fn top_pages_query(who: Person, project: str, r: Range, most: i64) -> web.worker.Step {
     let q = about(who, project, r)
     q.push(int(most))
     cf.d1_query(1u32, "DB", "SELECT name, SUM(views) AS views, SUM(visits) AS visits FROM (SELECT d.path AS name, d.views, d.visits FROM day_pages d JOIN projects p ON p.id = d.project AND p.person = ?1 WHERE d.project = ?2 AND d.day BETWEEN ?3 AND ?4 UNION ALL SELECT path, COUNT(*), COUNT(DISTINCT visitor) FROM hits WHERE person = ?1 AND project = ?2 AND day BETWEEN ?3 AND ?4 GROUP BY day, path) GROUP BY name ORDER BY SUM(views) DESC, SUM(visits) DESC, name LIMIT ?5", q)
 }
 
-pub fn top_referrers_query(who: Person, project: str, r: Range, most: i64) -> web.worker.Response {
+pub fn top_referrers_query(who: Person, project: str, r: Range, most: i64) -> web.worker.Step {
     let q = about(who, project, r)
     q.push(int(most))
     cf.d1_query(1u32, "DB", "SELECT name, SUM(views) AS views, SUM(visits) AS visits FROM (SELECT host AS name, views, visits FROM day_referrers WHERE person = ?1 AND project = ?2 AND day BETWEEN ?3 AND ?4 UNION ALL SELECT referrer, COUNT(*), COUNT(DISTINCT visitor) FROM hits WHERE person = ?1 AND (?2 = '' OR project = ?2) AND referrer IS NOT NULL AND day BETWEEN ?3 AND ?4 GROUP BY day, referrer) GROUP BY name ORDER BY SUM(visits) DESC, SUM(views) DESC, CASE name WHEN '' THEN 'direct' ELSE name END LIMIT ?5", q)
@@ -107,7 +107,7 @@ pub fn top_referrers_query(who: Person, project: str, r: Range, most: i64) -> we
 
 pub struct ProjectNumbers { pub id: str, pub slug: str, pub title: str, pub visibility: str, pub views: i64, pub visits: i64, pub before: i64 }
 
-pub fn by_project_query(who: Person, r: Range) -> web.worker.Response {
+pub fn by_project_query(who: Person, r: Range) -> web.worker.Step {
     cf.d1_query(1u32, "DB", "SELECT p.id, p.slug, p.title, p.visibility, COALESCE(SUM(CASE WHEN n.day >= ?3 THEN n.views END), 0) AS views, COALESCE(SUM(CASE WHEN n.day >= ?3 THEN n.visits END), 0) AS visits, COALESCE(SUM(CASE WHEN n.day < ?3 THEN n.views END), 0) AS before FROM projects p LEFT JOIN (SELECT project, day, views, visits FROM day_totals WHERE person = ?1 AND project != '' AND day BETWEEN ?2 AND ?4 UNION ALL SELECT project, day, COUNT(*), COUNT(DISTINCT visitor) FROM hits WHERE person = ?1 AND day BETWEEN ?2 AND ?4 GROUP BY project, day) n ON n.project = p.id WHERE p.person = ?1 GROUP BY p.id ORDER BY 5 DESC, 6 DESC, p.slug", [int(who.id), text(day_text(r.before().start)), text(day_text(r.start)), text(day_text(r.end))])
 }
 

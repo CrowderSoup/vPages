@@ -70,7 +70,7 @@ pub fn preview_ended_start(ctx: Ctx) -> (PreviewRouteState, Step) {
     (PreviewRouteState.EndedSetCheck { ctx: ctx.clone(), id, due, how }, step_call(q))
 }
 
-priv fn preview_ended_final_query(ctx: Ctx, id: str, due: i64, how: str) -> web.worker.Response {
+priv fn preview_ended_final_query(ctx: Ctx, id: str, due: i64, how: str) -> web.worker.Step {
     if how == "busy" {
         cf.d1_run(1u32, "DB", "UPDATE projects SET preview_tries = preview_tries - 1, preview_free_at = preview_free_at - $PICTURE_GAP, preview_due_at = ?3 + 300 WHERE id = ?1 AND preview_due_at = ?2", [text(id), int(due), int(ctx.now)])
     } else {
@@ -78,10 +78,10 @@ priv fn preview_ended_final_query(ctx: Ctx, id: str, due: i64, how: str) -> web.
     }
 }
 
-pub fn preview_route_step(move state: PreviewRouteState, status: u32, body: [u8]) -> (PreviewRouteState, Step) {
+pub fn preview_route_step(move state: PreviewRouteState, outcome: web.worker.Outcome) -> (PreviewRouteState, Step) {
     match move state {
         PreviewRouteState.NextClear { ctx } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (PreviewRouteState.EndedFinish, step_err(err)),
                 .Ok(_) => {
                     let q = cf.d1_query(1u32, "DB", "UPDATE projects SET preview_tries = preview_tries + 1, preview_due_at = ?1 + CASE preview_tries WHEN 1 THEN 1200 ELSE 300 END, preview_free_at = MAX(preview_free_at, ?1) + $PICTURE_GAP WHERE id = (SELECT p.id FROM projects p JOIN people o ON o.id = p.person AND o.off = 0 WHERE p.preview_due_at > 0 AND p.preview_due_at <= ?1 AND p.preview_free_at <= ?1 + $PICTURES_AHEAD ORDER BY p.preview_due_at LIMIT 1) RETURNING id, slug, current, preview_due_at, (SELECT handle FROM people WHERE id = person) AS handle, (visibility = 'public' AND EXISTS (SELECT 1 FROM people WHERE profile_project = projects.id)) AS is_root", [int(ctx.now)])
@@ -90,7 +90,7 @@ pub fn preview_route_step(move state: PreviewRouteState, status: u32, body: [u8]
             }
         },
         PreviewRouteState.NextClaim { ctx } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (PreviewRouteState.EndedFinish, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (PreviewRouteState.EndedFinish, step_reply(cf.Response { status: 204, headers: cf.Headers.new() })) }
@@ -99,7 +99,7 @@ pub fn preview_route_step(move state: PreviewRouteState, status: u32, body: [u8]
             }
         },
         PreviewRouteState.NextRand { ctx, row } => {
-            match cf.parse_bytes("crypto", status, body) {
+            match cf.parse_bytes("crypto", outcome) {
                 .Err(err) => (PreviewRouteState.EndedFinish, step_err(err)),
                 .Ok(b) => {
                     let key = "previews/${uuid_from_bytes(b)}"
@@ -109,7 +109,7 @@ pub fn preview_route_step(move state: PreviewRouteState, status: u32, body: [u8]
             }
         },
         PreviewRouteState.NextRecord { ctx, row, key } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (PreviewRouteState.EndedFinish, step_err(err)),
                 .Ok(_) => {
                     let o = Obj.new()
@@ -124,19 +124,19 @@ pub fn preview_route_step(move state: PreviewRouteState, status: u32, body: [u8]
             }
         },
         PreviewRouteState.EndedSetVersion { ctx, id, due, how } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (PreviewRouteState.EndedFinish, step_err(err)),
                 .Ok(_) => (PreviewRouteState.EndedFinish, step_call(preview_ended_final_query(ctx, id, due, how))),
             }
         },
         PreviewRouteState.EndedSetCheck { ctx, id, due, how } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (PreviewRouteState.EndedFinish, step_err(err)),
                 .Ok(_) => (PreviewRouteState.EndedFinish, step_call(preview_ended_final_query(ctx, id, due, how))),
             }
         },
         PreviewRouteState.EndedFinish => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (PreviewRouteState.EndedFinish, step_err(err)),
                 .Ok(_) => (PreviewRouteState.EndedFinish, step_reply(cf.Response.text(200, ""))),
             }
@@ -147,7 +147,7 @@ pub fn preview_route_step(move state: PreviewRouteState, status: u32, body: [u8]
 // --- Reusable sub-machine: refresh_preview ---
 
 pub enum RefreshPreviewStep {
-    Call { action: web.worker.Response },
+    Call { action: web.worker.Step },
     Done,
     Refused { why: str },
     Err { err: cf.BindingError },
@@ -159,15 +159,15 @@ pub enum RefreshPreviewState {
     Update,
 }
 
-pub fn refresh_preview_start(ctx: Ctx, project_id: str) -> (RefreshPreviewState, web.worker.Response) {
+pub fn refresh_preview_start(ctx: Ctx, project_id: str) -> (RefreshPreviewState, web.worker.Step) {
     let q = cf.d1_query(1u32, "DB", "SELECT 1 AS yes FROM projects WHERE id = ?1 AND preview_due_at > 0 AND preview_due_at <= ?2 AND preview_free_at <= ?2 + $PICTURES_AHEAD", [text(project_id.clone()), int(ctx.now)])
     (RefreshPreviewState.Check { ctx: ctx.clone(), project_id: project_id.clone() }, q)
 }
 
-pub fn refresh_preview_step(move state: RefreshPreviewState, status: u32, body: [u8]) -> (RefreshPreviewState, RefreshPreviewStep) {
+pub fn refresh_preview_step(move state: RefreshPreviewState, outcome: web.worker.Outcome) -> (RefreshPreviewState, RefreshPreviewStep) {
     match move state {
         RefreshPreviewState.Check { ctx, project_id } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (RefreshPreviewState.Update, RefreshPreviewStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() > 0 { return (RefreshPreviewState.Update, RefreshPreviewStep.Done) }
@@ -177,7 +177,7 @@ pub fn refresh_preview_step(move state: RefreshPreviewState, status: u32, body: 
             }
         },
         RefreshPreviewState.Claim { ctx, project_id } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (RefreshPreviewState.Update, RefreshPreviewStep.Err { err }),
                 .Ok(room) => {
                     if room.len() != 1 {
@@ -189,7 +189,7 @@ pub fn refresh_preview_step(move state: RefreshPreviewState, status: u32, body: 
             }
         },
         RefreshPreviewState.Update => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (RefreshPreviewState.Update, RefreshPreviewStep.Err { err }),
                 .Ok(_) => (RefreshPreviewState.Update, RefreshPreviewStep.Done),
             }
@@ -197,7 +197,7 @@ pub fn refresh_preview_step(move state: RefreshPreviewState, status: u32, body: 
     }
 }
 
-pub fn preview_state_query(ctx: Ctx, project: str) -> web.worker.Response {
+pub fn preview_state_query(ctx: Ctx, project: str) -> web.worker.Step {
     cf.d1_query(1u32, "DB", "SELECT preview_due_at > 0 AS pending, preview_free_at > ?2 + $PICTURES_AHEAD AS often FROM projects WHERE id = ?1", [text(project), int(ctx.now)])
 }
 

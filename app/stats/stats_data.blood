@@ -37,12 +37,12 @@ pub fn counted_from_rows(rows: Vec<cf.Row>, s: Span) -> Counted {
 }
 
 /// One project, or with "" all of them together.
-pub fn count_views_query(c: Ctx, project: str, s: Span) -> web.worker.Response {
+pub fn count_views_query(c: Ctx, project: str, s: Span) -> web.worker.Step {
     cf.d1_query(1u32, "DB", "SELECT day, SUM(views) AS views, SUM(visits) AS visits FROM (SELECT day, views, visits FROM day_totals WHERE person = ?1 AND project = ?2 AND day BETWEEN ?3 AND ?4 UNION ALL SELECT day, COUNT(*), COUNT(DISTINCT visitor) FROM hits WHERE person = ?1 AND (?2 = '' OR project = ?2) AND day BETWEEN ?3 AND ?4 GROUP BY day) GROUP BY day", [int(c.person.id), text(project), text(first_day(s)), text(last_day(s))])
 }
 
 /// Every project's days in one go, for `project_count` to pick from.
-pub fn counts_by_project_query(c: Ctx, s: Span) -> web.worker.Response {
+pub fn counts_by_project_query(c: Ctx, s: Span) -> web.worker.Step {
     cf.d1_query(1u32, "DB", "SELECT project, day, SUM(views) AS views, SUM(visits) AS visits FROM (SELECT project, day, views, visits FROM day_totals WHERE person = ?1 AND project != '' AND day BETWEEN ?2 AND ?3 UNION ALL SELECT project, day, COUNT(*), COUNT(DISTINCT visitor) FROM hits WHERE person = ?1 AND day BETWEEN ?2 AND ?3 GROUP BY project, day) GROUP BY project, day", [int(c.person.id), text(first_day(s)), text(last_day(s))])
 }
 
@@ -67,7 +67,7 @@ pub struct Ranked { pub rank: i64, pub slug: str, pub what: str, pub views: i64,
 /// `count` and `total` are of all there are, `matching` of those that have `q` in them.
 pub struct Ranking { pub rows: Vec<Ranked>, pub count: i64, pub total: i64, pub peak: i64, pub matching: i64 }
 
-pub fn ranking_query(c: Ctx, project: str, s: Span, refs: bool, sort: str, q: str, most: i64) -> web.worker.Response {
+pub fn ranking_query(c: Ctx, project: str, s: Span, refs: bool, sort: str, q: str, most: i64) -> web.worker.Step {
     let pages: str = "SELECT f.project AS project, f.path AS what, f.views, f.visits FROM day_pages f JOIN projects p ON p.id = f.project AND p.person = ?1 WHERE (?2 = '' OR f.project = ?2) AND f.day BETWEEN ?3 AND ?4 UNION ALL SELECT project, path, COUNT(*), COUNT(DISTINCT visitor) FROM hits WHERE person = ?1 AND (?2 = '' OR project = ?2) AND day BETWEEN ?3 AND ?4 GROUP BY day, project, path"
     let places: str = "SELECT '' AS project, host AS what, views, visits FROM day_referrers WHERE person = ?1 AND project = ?2 AND day BETWEEN ?3 AND ?4 UNION ALL SELECT '', referrer, COUNT(*), COUNT(DISTINCT visitor) FROM hits WHERE person = ?1 AND (?2 = '' OR project = ?2) AND referrer IS NOT NULL AND day BETWEEN ?3 AND ?4 GROUP BY day, referrer"
     let first: str = if sort == "views" { "views" } else { "visits" }

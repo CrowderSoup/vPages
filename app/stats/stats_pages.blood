@@ -532,11 +532,11 @@ pub fn whole_list_start(ctx: Ctx, desk: Desk, one: Option<ProjectRow>, refs: boo
     (StatsPageState.ListQuery { ctx: ctx.clone(), desk: desk.clone(), one: one.clone(), refs, s, usual, sort, q, most }, step_call(act))
 }
 
-pub fn stats_page_step(move state: StatsPageState, status: u32, body: [u8]) -> (StatsPageState, Step) {
+pub fn stats_page_step(move state: StatsPageState, outcome: web.worker.Outcome) -> (StatsPageState, Step) {
     match move state {
         StatsPageState.Done => (StatsPageState.Done, step_reply(cf.Response.not_found())),
         StatsPageState.SiteDesk { ctx, sub } => {
-            let (ns, st) = desk_step(move sub, status, body)
+            let (ns, st) = desk_step(move sub, outcome)
             match st {
                 DeskStep.Call { action } => (StatsPageState.SiteDesk { ctx, sub: ns }, step_call(action)),
                 DeskStep.Err { err } => (StatsPageState.Done, step_err(err)),
@@ -548,7 +548,7 @@ pub fn stats_page_step(move state: StatsPageState, status: u32, body: [u8]) -> (
             }
         },
         StatsPageState.SiteViews { ctx, desk, s } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (StatsPageState.Done, step_err(err)),
                 .Ok(rows) => {
                     let n = counted_from_rows(rows, s)
@@ -558,7 +558,7 @@ pub fn stats_page_step(move state: StatsPageState, status: u32, body: [u8]) -> (
             }
         },
         StatsPageState.SiteByProj { ctx, desk, s, n } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (StatsPageState.Done, step_err(err)),
                 .Ok(days) => {
                     let q = cf.d1_query(1u32, "DB", "SELECT g.project, COUNT(*) AS n FROM grants g JOIN projects p ON p.id = g.project WHERE p.person = ? AND p.visibility = 'private' GROUP BY g.project", [int(ctx.person.id)])
@@ -567,7 +567,7 @@ pub fn stats_page_step(move state: StatsPageState, status: u32, body: [u8]) -> (
             }
         },
         StatsPageState.SiteShares { ctx, desk, s, n, days } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (StatsPageState.Done, step_err(err)),
                 .Ok(shares) => {
                     if n.views <= 0 {
@@ -579,7 +579,7 @@ pub fn stats_page_step(move state: StatsPageState, status: u32, body: [u8]) -> (
             }
         },
         StatsPageState.SiteSplitPages { ctx, desk, s, n, days, shares } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (StatsPageState.Done, step_err(err)),
                 .Ok(rows) => {
                     let pages_card = make_ranked_card("", s, "/_stats/", false, ranking_from_rows(rows))
@@ -589,7 +589,7 @@ pub fn stats_page_step(move state: StatsPageState, status: u32, body: [u8]) -> (
             }
         },
         StatsPageState.SiteSplitRefs { ctx, desk, s, n, days, shares, pages_card } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (StatsPageState.Done, step_err(err)),
                 .Ok(rows) => {
                     let refs_card = make_ranked_card("", s, "/_stats/", true, ranking_from_rows(rows))
@@ -599,7 +599,7 @@ pub fn stats_page_step(move state: StatsPageState, status: u32, body: [u8]) -> (
             }
         },
         StatsPageState.ProjViews { ctx, desk, p, s } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (StatsPageState.Done, step_err(err)),
                 .Ok(rows) => {
                     let n = counted_from_rows(rows, s)
@@ -609,7 +609,7 @@ pub fn stats_page_step(move state: StatsPageState, status: u32, body: [u8]) -> (
             }
         },
         StatsPageState.ProjShared { ctx, desk, p, s, n } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (StatsPageState.Done, step_err(err)),
                 .Ok(rows) => {
                     let shared = rows[0].int("n")
@@ -622,7 +622,7 @@ pub fn stats_page_step(move state: StatsPageState, status: u32, body: [u8]) -> (
             }
         },
         StatsPageState.ProjSplitPages { ctx, desk, p, s, n, shared } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (StatsPageState.Done, step_err(err)),
                 .Ok(rows) => {
                     let pages_card = make_ranked_card(p.id.clone(), s, "/projects/${p.slug}/stats/", false, ranking_from_rows(rows))
@@ -632,7 +632,7 @@ pub fn stats_page_step(move state: StatsPageState, status: u32, body: [u8]) -> (
             }
         },
         StatsPageState.ProjSplitRefs { ctx, desk, p, s, n, shared, pages_card } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (StatsPageState.Done, step_err(err)),
                 .Ok(rows) => {
                     let refs_card = make_ranked_card(p.id.clone(), s, "/projects/${p.slug}/stats/", true, ranking_from_rows(rows))
@@ -642,7 +642,7 @@ pub fn stats_page_step(move state: StatsPageState, status: u32, body: [u8]) -> (
             }
         },
         StatsPageState.ListDesk { ctx, refs, sub } => {
-            let (ns, st) = desk_step(move sub, status, body)
+            let (ns, st) = desk_step(move sub, outcome)
             match st {
                 DeskStep.Call { action } => (StatsPageState.ListDesk { ctx, refs, sub: ns }, step_call(action)),
                 DeskStep.Err { err } => (StatsPageState.Done, step_err(err)),
@@ -650,7 +650,7 @@ pub fn stats_page_step(move state: StatsPageState, status: u32, body: [u8]) -> (
             }
         },
         StatsPageState.ListQuery { ctx, desk, one, refs, s, usual, sort, q, most } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (StatsPageState.Done, step_err(err)),
                 .Ok(rows) => (StatsPageState.Done, step_reply(render_whole_list(ctx, desk, one, refs, s, usual, sort, q, most, ranking_from_rows(rows)))),
             }

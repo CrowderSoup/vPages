@@ -5,7 +5,89 @@ import { createApp } from "./build/worker.js";
 import { files, version } from "./build/static.js";
 import { pictures } from "./previews.js";
 
-const appFetch = createApp({ maxSteps: 8192, maxRequestBytes: 32 * 1024 * 1024 });
+const dec = new TextDecoder();
+
+function decodeParts(b) {
+	const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+	let at = 0;
+	const n = v.getUint32(at, true); at += 4;
+	const parts = [];
+	for (let i = 0; i < n; i++) {
+		const len = v.getUint32(at, true); at += 4;
+		parts.push(b.slice(at, at + len)); at += len;
+	}
+	return parts;
+}
+
+const SIGN_ALGS = {
+	RS256: { import: { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, verify: { name: "RSASSA-PKCS1-v1_5" }, kty: "RSA" },
+	ES256: { import: { name: "ECDSA", namedCurve: "P-256" }, verify: { name: "ECDSA", hash: "SHA-256" }, kty: "EC" },
+};
+
+async function aesKey(raw, usage) {
+	if (raw.length !== 32) throw new Error("the key must be 32 bytes");
+	return crypto.subtle.importKey("raw", raw, "AES-GCM", false, [usage]);
+}
+
+const actions = {
+	async r2_put_all(payload, { env }) {
+		const v = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+		let at = 0;
+		const bytes = () => { const n = v.getUint32(at, true); at += 4; const s = payload.slice(at, at + n); at += n; return s; };
+		const str = () => dec.decode(bytes());
+		const binding = str();
+		const bucket = env?.[binding];
+		if (typeof bucket?.put !== "function") throw new Error(`no R2 bucket bound as ${binding}`);
+		const count = v.getUint32(at, true); at += 4;
+		const items = Array.from({ length: count }, () => ({ key: str(), contentType: str(), body: bytes() }));
+		let next = 0, stopped = null;
+		const worker = async () => {
+			while (!stopped && next < items.length) {
+				const item = items[next++];
+				try {
+					await bucket.put(item.key, item.body, { httpMetadata: { contentType: item.contentType } });
+				} catch (e) {
+					stopped ??= e;
+				}
+			}
+		};
+		await Promise.all(Array.from({ length: Math.min(6, items.length) }, worker));
+		if (stopped) throw stopped;
+		return new Uint8Array(0);
+	},
+	crypto_random(payload) {
+		const len = Number(dec.decode(payload));
+		if (!Number.isInteger(len) || len < 1 || len > 1024) throw new Error("random: 1 to 1024 bytes");
+		return crypto.getRandomValues(new Uint8Array(len));
+	},
+	async crypto_verify(payload) {
+		const [algBytes, jwkBytes, sig, data] = decodeParts(payload);
+		const alg = SIGN_ALGS[dec.decode(algBytes)];
+		if (!alg) throw new Error("unknown signing algorithm");
+		const jwk = JSON.parse(dec.decode(jwkBytes));
+		if (jwk.kty !== alg.kty) throw new Error("the key isn't for this algorithm");
+		const pub = alg.kty === "RSA" ? { kty: "RSA", n: jwk.n, e: jwk.e } : { kty: "EC", crv: jwk.crv, x: jwk.x, y: jwk.y };
+		const key = await crypto.subtle.importKey("jwk", pub, alg.import, false, ["verify"]);
+		return new Uint8Array([(await crypto.subtle.verify(alg.verify, key, sig, data)) ? 1 : 0]);
+	},
+	async crypto_seal(payload) {
+		const [key, about, data] = decodeParts(payload);
+		const iv = crypto.getRandomValues(new Uint8Array(12));
+		const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: about }, await aesKey(key, "encrypt"), data));
+		const out = new Uint8Array(12 + ct.length);
+		out.set(iv, 0);
+		out.set(ct, 12);
+		return out;
+	},
+	async crypto_open(payload) {
+		const [key, about, sealed] = decodeParts(payload);
+		if (sealed.length < 28) throw new Error("too short");
+		const iv = sealed.subarray(0, 12), ct = sealed.subarray(12);
+		return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: about }, await aesKey(key, "decrypt"), ct));
+	},
+};
+
+const appFetch = createApp({ maxSteps: 8192, maxRequestBytes: 32 * 1024 * 1024, maxFetchBytes: 32 * 1024 * 1024, actions });
 
 /** What this file and the app tell each other. Nobody else gets to say any of it. */
 const OWN = "x-vpages-";

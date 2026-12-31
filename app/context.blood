@@ -103,7 +103,7 @@ pub fn is_dev(setting: str, origin: str) -> bool { setting == "1" && (origin == 
 // --- Step sub-machine: open_request ---
 
 pub enum OpenStep {
-    Call { action: web.worker.Response },
+    Call { action: web.worker.Step },
     Ready { ctx: Ctx },
     Reply { res: cf.Response },
     Err { err: cf.BindingError },
@@ -117,18 +117,18 @@ pub enum OpenState {
     SessionTouch { ctx: Ctx },
 }
 
-pub fn open_start(req: cf.Request) -> (OpenState, web.worker.Response) {
+pub fn open_start(req: cf.Request) -> (OpenState, web.worker.Step) {
     (OpenState.VarOrigin { req: req.clone() }, cf.var_get(1u32, "APP_ORIGIN"))
 }
 
-pub fn open_step(move state: OpenState, status: u32, body: [u8]) -> (OpenState, OpenStep) {
+pub fn open_step(move state: OpenState, outcome: web.worker.Outcome) -> (OpenState, OpenStep) {
     match move state {
         OpenState.VarOrigin { req } => {
-            let origin = parse_var(status, body)
+            let origin = parse_var(outcome)
             (OpenState.VarPages { req, origin }, OpenStep.Call { action: cf.var_get(1u32, "PAGES_DOMAIN") })
         },
         OpenState.VarPages { req, origin } => {
-            let pages = parse_var(status, body)
+            let pages = parse_var(outcome)
             let .Some(handle) = whose(req.url, origin, pages) else {
                 return (OpenState.VarOrigin { req }, OpenStep.Reply { res: cf.Response.not_found() })
             }
@@ -139,7 +139,7 @@ pub fn open_step(move state: OpenState, status: u32, body: [u8]) -> (OpenState, 
             (OpenState.VarKey { req, origin, pages, handle, now }, OpenStep.Call { action: cf.var_get(1u32, "SIGNING_KEY") })
         },
         OpenState.VarKey { req, origin, pages, handle, now } => {
-            let raw_key = parse_var(status, body)
+            let raw_key = parse_var(outcome)
             let k = (try std.enc.base64_decode_vec(raw_key, .Standard)).ok() ?? []
             if k.len() < 32 {
                 return (OpenState.VarOrigin { req }, OpenStep.Err { err: cf.BindingError { binding: "SIGNING_KEY", reason: "it has to be 32 bytes or more, in base64" } })
@@ -155,7 +155,7 @@ pub fn open_step(move state: OpenState, status: u32, body: [u8]) -> (OpenState, 
             (OpenState.SessionTouch { ctx: c.clone() }, OpenStep.Ready { ctx: c })
         },
         OpenState.SessionQuery { ctx, h } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (OpenState.SessionTouch { ctx }, OpenStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() == 1 {
@@ -171,7 +171,7 @@ pub fn open_step(move state: OpenState, status: u32, body: [u8]) -> (OpenState, 
             }
         },
         OpenState.SessionTouch { ctx } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (OpenState.SessionTouch { ctx }, OpenStep.Err { err }),
                 .Ok(_) => (OpenState.SessionTouch { ctx: ctx.clone() }, OpenStep.Ready { ctx }),
             }
@@ -182,7 +182,7 @@ pub fn open_step(move state: OpenState, status: u32, body: [u8]) -> (OpenState, 
 // --- Step sub-machine: begin_session ---
 
 pub enum BeginSessionStep {
-    Call { action: web.worker.Response },
+    Call { action: web.worker.Step },
     Done { ok: bool, res: cf.Response },
     Err { err: cf.BindingError },
 }
@@ -194,14 +194,14 @@ pub enum BeginSessionState {
     Touch { ctx: Ctx, res: cf.Response, secret: str },
 }
 
-pub fn begin_session_start(ctx: Ctx, res: cf.Response, person: i64) -> (BeginSessionState, web.worker.Response) {
+pub fn begin_session_start(ctx: Ctx, res: cf.Response, person: i64) -> (BeginSessionState, web.worker.Step) {
     (BeginSessionState.Rand { ctx: ctx.clone(), res: res.clone(), person }, cf.crypto_random(1u32, 32))
 }
 
-pub fn begin_session_step(move state: BeginSessionState, status: u32, body: [u8]) -> (BeginSessionState, BeginSessionStep) {
+pub fn begin_session_step(move state: BeginSessionState, outcome: web.worker.Outcome) -> (BeginSessionState, BeginSessionStep) {
     match move state {
         BeginSessionState.Rand { ctx, res, person } => {
-            match cf.parse_bytes("crypto", status, body) {
+            match cf.parse_bytes("crypto", outcome) {
                 .Err(err) => (BeginSessionState.Rand { ctx, res, person }, BeginSessionStep.Err { err }),
                 .Ok(bytes) => {
                     let secret = b64(bytes)
@@ -215,7 +215,7 @@ pub fn begin_session_step(move state: BeginSessionState, status: u32, body: [u8]
             }
         },
         BeginSessionState.DelOld { ctx, res, person, secret } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (BeginSessionState.DelOld { ctx, res, person, secret }, BeginSessionStep.Err { err }),
                 .Ok(_) => {
                     let q = cf.d1_query(1u32, "DB", "INSERT INTO sessions (hash, person, made_at, seen_at, expires_at) SELECT ?1, id, ?3, ?3, ?4 FROM people WHERE id = ?2 AND off = 0 RETURNING person", [text(hash(secret)), int(person), int(ctx.now), int(ctx.now + SESSION_SECONDS)])
@@ -224,7 +224,7 @@ pub fn begin_session_step(move state: BeginSessionState, status: u32, body: [u8]
             }
         },
         BeginSessionState.Insert { ctx, res, person, secret } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (BeginSessionState.Insert { ctx, res, person, secret }, BeginSessionStep.Err { err }),
                 .Ok(made) => {
                     if made.len() != 1 {
@@ -236,7 +236,7 @@ pub fn begin_session_step(move state: BeginSessionState, status: u32, body: [u8]
             }
         },
         BeginSessionState.Touch { ctx, res, secret } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (BeginSessionState.Touch { ctx, res, secret }, BeginSessionStep.Err { err }),
                 .Ok(_) => {
                     res.headers.add("set-cookie", cookie(session_cookie(ctx), secret, "/", SESSION_SECONDS, ctx.secure()))

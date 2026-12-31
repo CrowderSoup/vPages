@@ -59,7 +59,7 @@ pub fn check_emails(raw: Vec<str>, owner: str) -> Vec<str> fails { Refused } {
     out
 }
 
-pub fn find_project_query(who: Person, ref_s: str) -> (bool, web.worker.Response) fails { Refused } {
+pub fn find_project_query(who: Person, ref_s: str) -> (bool, web.worker.Step) fails { Refused } {
     if as_id(ref_s) is .Some(id) {
         let q = cf.d1_query(1u32, "DB", "SELECT $PROJECT_COLUMNS FROM projects p JOIN people o ON o.id = p.person WHERE p.id = ? AND p.person = ?", [text(id), int(who.id)])
         return (true, q)
@@ -69,7 +69,7 @@ pub fn find_project_query(who: Person, ref_s: str) -> (bool, web.worker.Response
     (false, q)
 }
 
-pub fn check_free_query(who: Person, p: Project, slug: str) -> web.worker.Response {
+pub fn check_free_query(who: Person, p: Project, slug: str) -> web.worker.Step {
     cf.d1_query(1u32, "DB", "SELECT EXISTS (SELECT 1 FROM projects WHERE person = ?1 AND slug = ?2 AND id != ?3) AS taken, EXISTS (SELECT 1 FROM aliases WHERE person = ?1 AND slug = ?2 AND project != ?3) AS led", [int(who.id), text(slug), text(p.id)])
 }
 
@@ -94,7 +94,7 @@ pub fn summary_of(c: Ctx, r: cf.Row, mine: bool) -> Obj {
     o
 }
 
-pub fn summary_query(c: Ctx, id: str) -> web.worker.Response {
+pub fn summary_query(c: Ctx, id: str) -> web.worker.Step {
     cf.d1_query(1u32, "DB", "SELECT $PROJECT_COLUMNS, $SUMMARY FROM projects p JOIN people o ON o.id = p.person WHERE p.id = ? AND p.person = ?", [text(id), int(c.person.id)])
 }
 
@@ -124,7 +124,7 @@ pub fn download_link(c: Ctx, p: Project, path: str) -> str {
     "${c.origin}/_download/${c.sign_token("download", o, c.now + DOWNLOAD_SECONDS)}"
 }
 
-pub fn hidden_by_query(c: Ctx, id: str) -> web.worker.Response {
+pub fn hidden_by_query(c: Ctx, id: str) -> web.worker.Step {
     cf.d1_query(1u32, "DB", "WITH root AS (SELECT p.id, p.current FROM people o JOIN projects p ON p.id = o.profile_project AND p.visibility = 'public' WHERE o.id = ?1), tops AS (SELECT DISTINCT CASE instr(f.path, '/') WHEN 0 THEN f.path ELSE substr(f.path, 1, instr(f.path, '/') - 1) END AS name FROM root JOIN version_files f ON f.version = root.current), names AS (SELECT slug, id AS project FROM projects WHERE person = ?1 UNION SELECT slug, project FROM aliases WHERE person = ?1) SELECT DISTINCT tops.name FROM tops JOIN names ON names.slug = tops.name, root WHERE names.project != root.id AND (names.project = ?2 OR root.id = ?2) ORDER BY tops.name", [int(c.person.id), text(id)])
 }
 
@@ -137,7 +137,7 @@ pub fn hidden_by_from_rows(rows: Vec<cf.Row>) -> Vec<str> {
 // --- Reusable sub-machine: viewable ---
 
 pub enum ViewableStep {
-    Call { action: web.worker.Response },
+    Call { action: web.worker.Step },
     Done { project: Project },
     Refused { why: str },
     Err { err: cf.BindingError },
@@ -180,11 +180,11 @@ pub fn viewable_start(who: Person, ref_s: str, owner: str) -> (ViewableState, Vi
     (ViewableState.OwnFirst { who: who.clone(), raw, by_id }, ViewableStep.Call { action: q })
 }
 
-pub fn viewable_step(move state: ViewableState, status: u32, body: [u8]) -> (ViewableState, ViewableStep) {
+pub fn viewable_step(move state: ViewableState, outcome: web.worker.Outcome) -> (ViewableState, ViewableStep) {
     match move state {
         ViewableState.Done => (ViewableState.Done, ViewableStep.Refused { why: "No project." }),
         ViewableState.ById => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ViewableState.Done, ViewableStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (ViewableState.Done, ViewableStep.Refused { why: "No project with that id." }) }
@@ -193,7 +193,7 @@ pub fn viewable_step(move state: ViewableState, status: u32, body: [u8]) -> (Vie
             }
         },
         ViewableState.ByHandle { name } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ViewableState.Done, ViewableStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (ViewableState.Done, ViewableStep.Refused { why: "No project named $name." }) }
@@ -202,7 +202,7 @@ pub fn viewable_step(move state: ViewableState, status: u32, body: [u8]) -> (Vie
             }
         },
         ViewableState.OwnFirst { who, raw, by_id } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ViewableState.Done, ViewableStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() == 1 { return (ViewableState.Done, ViewableStep.Done { project: project_of(rows[0]) }) }
@@ -214,7 +214,7 @@ pub fn viewable_step(move state: ViewableState, status: u32, body: [u8]) -> (Vie
             }
         },
         ViewableState.SharedFallback { slug } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ViewableState.Done, ViewableStep.Err { err }),
                 .Ok(rows) => {
                     let found: Vec<Project> = []
@@ -236,7 +236,7 @@ pub fn viewable_step(move state: ViewableState, status: u32, body: [u8]) -> (Vie
 // --- Reusable sub-machine: ProjectOp (all project operations) ---
 
 pub enum ProjectOpStep {
-    Call { action: web.worker.Response },
+    Call { action: web.worker.Step },
     DoneJson { json: str },
     DoneObj { obj: Obj },
     DoneStr { text: str },
@@ -380,11 +380,11 @@ priv fn start_read_file_query(ctx: Ctx, p: Project, path: str, most: i64, base64
     (ProjectOpState.ReadFileQuery { ctx: ctx.clone(), p: p.clone(), want, most, base64 }, ProjectOpStep.Call { action: q })
 }
 
-pub fn proj_op_step(move state: ProjectOpState, status: u32, body: [u8]) -> (ProjectOpState, ProjectOpStep) {
+pub fn proj_op_step(move state: ProjectOpState, outcome: web.worker.Outcome) -> (ProjectOpState, ProjectOpStep) {
     match move state {
         ProjectOpState.Done => (ProjectOpState.Done, ProjectOpStep.DoneEmpty),
         ProjectOpState.FindOwned { ctx, by_id, raw_ref, after } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectOpState.Done, ProjectOpStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() != 1 {
@@ -445,7 +445,7 @@ pub fn proj_op_step(move state: ProjectOpState, status: u32, body: [u8]) -> (Pro
             }
         },
         ProjectOpState.Summary { ctx, profile_cleared } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectOpState.Done, ProjectOpStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (ProjectOpState.Done, ProjectOpStep.Refused { why: "No project with that id." }) }
@@ -456,7 +456,7 @@ pub fn proj_op_step(move state: ProjectOpState, status: u32, body: [u8]) -> (Pro
             }
         },
         ProjectOpState.ListMine { ctx } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectOpState.Done, ProjectOpStep.Err { err }),
                 .Ok(rows) => {
                     let mine: Vec<str> = []
@@ -467,7 +467,7 @@ pub fn proj_op_step(move state: ProjectOpState, status: u32, body: [u8]) -> (Pro
             }
         },
         ProjectOpState.ListShared { ctx, mine } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectOpState.Done, ProjectOpStep.Err { err }),
                 .Ok(rows) => {
                     let shared: Vec<str> = []
@@ -480,7 +480,7 @@ pub fn proj_op_step(move state: ProjectOpState, status: u32, body: [u8]) -> (Pro
             }
         },
         ProjectOpState.SetProjUpdate { ctx, p, to } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectOpState.Done, ProjectOpStep.Err { err }),
                 .Ok(done) => {
                     if done.len() != 1 {
@@ -496,7 +496,7 @@ pub fn proj_op_step(move state: ProjectOpState, status: u32, body: [u8]) -> (Pro
             }
         },
         ProjectOpState.SetProjCheckFree { slug } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectOpState.Done, ProjectOpStep.Err { err }),
                 .Ok(rows) => {
                     if rows[0].int("taken") == 1 { return (ProjectOpState.Done, ProjectOpStep.Refused { why: "$slug is already a project." }) }
@@ -506,7 +506,7 @@ pub fn proj_op_step(move state: ProjectOpState, status: u32, body: [u8]) -> (Pro
             }
         },
         ProjectOpState.SetVisInsert { ctx, p, to } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectOpState.Done, ProjectOpStep.Err { err }),
                 .Ok(done) => {
                     if done.len() != 1 { return (ProjectOpState.Done, ProjectOpStep.Refused { why: "That project was just deleted." }) }
@@ -516,7 +516,7 @@ pub fn proj_op_step(move state: ProjectOpState, status: u32, body: [u8]) -> (Pro
             }
         },
         ProjectOpState.AddGrantInsert { ctx, p, email } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (ProjectOpState.Done, ProjectOpStep.Err { err }),
                 .Ok(_) => {
                     let q = cf.d1_query(1u32, "DB", "SELECT 1 AS yes FROM grants WHERE project = ? AND email = ?", [text(p.id.clone()), text(email)])
@@ -525,7 +525,7 @@ pub fn proj_op_step(move state: ProjectOpState, status: u32, body: [u8]) -> (Pro
             }
         },
         ProjectOpState.AddGrantCheck { ctx, p } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectOpState.Done, ProjectOpStep.Err { err }),
                 .Ok(there) => {
                     if there.len() != 1 { return (ProjectOpState.Done, ProjectOpStep.Refused { why: "A project can be shared with at most $MAX_GRANTS people." }) }
@@ -535,7 +535,7 @@ pub fn proj_op_step(move state: ProjectOpState, status: u32, body: [u8]) -> (Pro
             }
         },
         ProjectOpState.RemoveGrantDel { ctx, p } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (ProjectOpState.Done, ProjectOpStep.Err { err }),
                 .Ok(_) => {
                     let q = summary_query(ctx, p.id)
@@ -544,7 +544,7 @@ pub fn proj_op_step(move state: ProjectOpState, status: u32, body: [u8]) -> (Pro
             }
         },
         ProjectOpState.DeleteSummary { ctx, p } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectOpState.Done, ProjectOpStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (ProjectOpState.Done, ProjectOpStep.Refused { why: "No project with that id." }) }
@@ -556,19 +556,19 @@ pub fn proj_op_step(move state: ProjectOpState, status: u32, body: [u8]) -> (Pro
             }
         },
         ProjectOpState.DeleteRun { obj } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (ProjectOpState.Done, ProjectOpStep.Err { err }),
                 .Ok(_) => (ProjectOpState.Done, ProjectOpStep.DoneObj { obj }),
             }
         },
         ProjectOpState.HiddenByQuery => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectOpState.Done, ProjectOpStep.Err { err }),
                 .Ok(rows) => (ProjectOpState.Done, ProjectOpStep.DoneStrs { list: hidden_by_from_rows(rows) }),
             }
         },
         ProjectOpState.ViewLinkFind { ctx, path, seconds, sub } => {
-            let (ns, st) = viewable_step(move sub, status, body)
+            let (ns, st) = viewable_step(move sub, outcome)
             match st {
                 ViewableStep.Call { action } => (ProjectOpState.ViewLinkFind { ctx, path, seconds, sub: ns }, ProjectOpStep.Call { action }),
                 ViewableStep.Err { err } => (ProjectOpState.Done, ProjectOpStep.Err { err }),
@@ -577,7 +577,7 @@ pub fn proj_op_step(move state: ProjectOpState, status: u32, body: [u8]) -> (Pro
             }
         },
         ProjectOpState.ReadFileFind { ctx, path, most, base64, sub } => {
-            let (ns, st) = viewable_step(move sub, status, body)
+            let (ns, st) = viewable_step(move sub, outcome)
             match st {
                 ViewableStep.Call { action } => (ProjectOpState.ReadFileFind { ctx, path, most, base64, sub: ns }, ProjectOpStep.Call { action }),
                 ViewableStep.Err { err } => (ProjectOpState.Done, ProjectOpStep.Err { err }),
@@ -586,7 +586,7 @@ pub fn proj_op_step(move state: ProjectOpState, status: u32, body: [u8]) -> (Pro
             }
         },
         ProjectOpState.ReadFileQuery { ctx, p, want, most, base64 } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectOpState.Done, ProjectOpStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() != 1 {
@@ -619,7 +619,7 @@ pub fn proj_op_step(move state: ProjectOpState, status: u32, body: [u8]) -> (Pro
             }
         },
         ProjectOpState.ReadFileAvail { p, want } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ProjectOpState.Done, ProjectOpStep.Err { err }),
                 .Ok(rows) => {
                     let some: Vec<str> = []
@@ -630,7 +630,7 @@ pub fn proj_op_step(move state: ProjectOpState, status: u32, body: [u8]) -> (Pro
             }
         },
         ProjectOpState.ReadFileR2 { ctx, p, row, limit, fits, texty, base64 } => {
-            match cf.parse_r2_get("FILES", status, body) {
+            match cf.parse_r2_get("FILES", outcome) {
                 .Err(err) => (ProjectOpState.Done, ProjectOpStep.Err { err }),
                 .Ok(opt) => {
                     let .Some(found) = opt else {

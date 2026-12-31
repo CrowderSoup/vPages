@@ -3,10 +3,10 @@ Package {
     name: "vpages_worker"
     deps: [
         Dep { name: "vpages" }
-        Dep { name: "cf", source: .Git { url: "https://github.com/CrowderSoup/blood-web.git", rev: "affe1f2812357aa904e91b591cc4f3028c6245ae", path: "pkg/cf" } }
-        Dep { name: "web", source: .Git { url: "https://github.com/CrowderSoup/blood-web.git", rev: "affe1f2812357aa904e91b591cc4f3028c6245ae", path: "pkg/web" } }
+        Dep { name: "cf" }
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "35f0f90ccf02c1cb8af679c9c0a38637caad9256", path: "pkg/web" } }
     ]
     ffi: Ffi {
-        symbols: ["bw_http_start", "bw_http_resume", "bw_http_flush", "bw_http_close"]
+        symbols: ["bw_worker_call"]
     }
 }

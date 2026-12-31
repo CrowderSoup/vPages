@@ -29,7 +29,6 @@ const modules = {
 	"worker.js": { type: "esm", contents: read("worker.js") },
 	"previews.js": { type: "esm", contents: read("previews.js") },
 	"build/worker.js": { type: "esm", contents: read("build/worker.js") },
-	"build/cloudflare.js": { type: "esm", contents: read("build/cloudflare.js") },
 	"build/blood-worker.js": { type: "esm", contents: read("build/blood-worker.js") },
 	"build/static.js": { type: "esm", contents: read("build/static.js") },
 	"build/app.wasm": { type: "wasm", contents: fs.readFileSync(path.join(ROOT, "build/app.wasm")) },

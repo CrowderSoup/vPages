@@ -501,26 +501,26 @@ pub fn profile_settings_start(ctx: Ctx) -> (PagesState, Step) {
     (PagesState.ProfileDesk { ctx: ctx.clone(), sub }, step_call(act))
 }
 
-pub fn pages_step(move state: PagesState, status: u32, body: [u8]) -> (PagesState, Step) {
+pub fn pages_step(move state: PagesState, outcome: web.worker.Outcome) -> (PagesState, Step) {
     match move state {
         PagesState.Done => (PagesState.Done, step_reply(cf.Response.not_found())),
         PagesState.LoginVar { ctx, next } => {
-            (PagesState.Done, step_reply(render_log_in_page(ctx, next, parse_var(status, body))))
+            (PagesState.Done, step_reply(render_log_in_page(ctx, next, parse_var(outcome))))
         },
         PagesState.LandingDemoUrl { ctx, why, username, email } => {
-            let demo = parse_var(status, body)
+            let demo = parse_var(outcome)
             (PagesState.LandingDemoPages { ctx, demo, why, username, email }, step_var("DEMO_PAGES"))
         },
         PagesState.LandingDemoPages { ctx, demo, why, username, email } => {
-            let demo_pages = parse_var(status, body)
+            let demo_pages = parse_var(outcome)
             (PagesState.LandingApps { ctx, demo, demo_pages, why, username, email }, step_var("APPS"))
         },
         PagesState.LandingApps { ctx, demo, demo_pages, why, username, email } => {
-            let apps = parse_var(status, body)
+            let apps = parse_var(outcome)
             (PagesState.Done, step_reply(landing_render(ctx, demo, demo_pages, apps, why, username, email)))
         },
         PagesState.HomeDesk { ctx, sub } => {
-            let (ns, st) = desk_step(move sub, status, body)
+            let (ns, st) = desk_step(move sub, outcome)
             match st {
                 DeskStep.Call { action } => (PagesState.HomeDesk { ctx, sub: ns }, step_call(action)),
                 DeskStep.Err { err } => (PagesState.Done, step_err(err)),
@@ -531,13 +531,13 @@ pub fn pages_step(move state: PagesState, status: u32, body: [u8]) -> (PagesStat
             }
         },
         PagesState.HomeCounts { ctx, desk } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (PagesState.Done, step_err(err)),
                 .Ok(rows) => (PagesState.Done, step_reply(render_home(ctx, desk, rows))),
             }
         },
         PagesState.ProfileDesk { ctx, sub } => {
-            let (ns, st) = desk_step(move sub, status, body)
+            let (ns, st) = desk_step(move sub, outcome)
             match st {
                 DeskStep.Call { action } => (PagesState.ProfileDesk { ctx, sub: ns }, step_call(action)),
                 DeskStep.Err { err } => (PagesState.Done, step_err(err)),

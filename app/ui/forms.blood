@@ -254,19 +254,19 @@ priv fn handle_hist_op(ctx: Ctx, slug: str, what: str, made_at: i64, move sub: H
     }
 }
 
-pub fn dashboard_post_step(move state: FormState, status: u32, body: [u8]) -> (FormState, Step) {
+pub fn dashboard_post_step(move state: FormState, outcome: web.worker.Outcome) -> (FormState, Step) {
     match move state {
         FormState.Done => (FormState.Done, step_reply(cf.Response.not_found())),
         FormState.Logout { sub } => {
-            let (ns, st) = signin_step(move sub, status, body)
+            let (ns, st) = signin_step(move sub, outcome)
             (FormState.Logout { sub: ns }, st)
         },
         FormState.Waitlist { sub } => {
-            let (ns, st) = waitlist_step(move sub, status, body)
+            let (ns, st) = waitlist_step(move sub, outcome)
             (FormState.Waitlist { sub: ns }, st)
         },
         FormState.SealRedirect { ctx, where } => {
-            match cf.parse_bytes("crypto", status, body) {
+            match cf.parse_bytes("crypto", outcome) {
                 .Err(err) => (FormState.Done, step_err(err)),
                 .Ok(sealed_bytes) => {
                     let res = go(where)
@@ -277,7 +277,7 @@ pub fn dashboard_post_step(move state: FormState, status: u32, body: [u8]) -> (F
             }
         },
         FormState.RevokeApps { ctx, client } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (FormState.Done, step_err(err)),
                 .Ok(rows) => {
                     let name: str = "the app"
@@ -288,7 +288,7 @@ pub fn dashboard_post_step(move state: FormState, status: u32, body: [u8]) -> (F
             }
         },
         FormState.RevokeRun { ctx, name } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (FormState.Done, step_err(err)),
                 .Ok(run) => {
                     let notes: Vec<Note> = if run.changes > 0 { [Note { words: "Disconnected $name." }] } else { [] }
@@ -297,7 +297,7 @@ pub fn dashboard_post_step(move state: FormState, status: u32, body: [u8]) -> (F
             }
         },
         FormState.SaveProfile { ctx, sub } => {
-            let (ns, st) = update_profile_step(move sub, status, body)
+            let (ns, st) = update_profile_step(move sub, outcome)
             match st {
                 UpdateProfileStep.Call { action } => (FormState.SaveProfile { ctx, sub: ns }, step_call(action)),
                 UpdateProfileStep.Err { err } => (FormState.Done, step_err(err)),
@@ -306,7 +306,7 @@ pub fn dashboard_post_step(move state: FormState, status: u32, body: [u8]) -> (F
             }
         },
         FormState.FindProject { ctx, parts, form } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (FormState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() != 1 { return (FormState.Done, step_reply(missing_page(ctx))) }
@@ -315,11 +315,11 @@ pub fn dashboard_post_step(move state: FormState, status: u32, body: [u8]) -> (F
             }
         },
         FormState.DetailsSet { ctx, p, sub } => {
-            let (ns, st) = proj_op_step(move sub, status, body)
+            let (ns, st) = proj_op_step(move sub, outcome)
             handle_details_set(ctx, p, move ns, st)
         },
         FormState.DetailsHidden { ctx, p, obj } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (FormState.Done, step_err(err)),
                 .Ok(rows) => {
                     let warnings = hidden_by_from_rows(rows)
@@ -337,7 +337,7 @@ pub fn dashboard_post_step(move state: FormState, status: u32, body: [u8]) -> (F
             }
         },
         FormState.Refresh { ctx, slug, sub } => {
-            let (ns, st) = refresh_preview_step(move sub, status, body)
+            let (ns, st) = refresh_preview_step(move sub, outcome)
             match st {
                 RefreshPreviewStep.Call { action } => (FormState.Refresh { ctx, slug, sub: ns }, step_call(action)),
                 RefreshPreviewStep.Err { err } => (FormState.Done, step_err(err)),
@@ -346,25 +346,25 @@ pub fn dashboard_post_step(move state: FormState, status: u32, body: [u8]) -> (F
             }
         },
         FormState.VisUpdate { ctx, slug, note } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (FormState.Done, step_err(err)),
                 .Ok(_) => form_seal(ctx, "/projects/$slug/?tab=access", [note], ""),
             }
         },
         FormState.ShareOp { ctx, slug, ok_words, sub } => {
-            let (ns, st) = proj_op_step(move sub, status, body)
+            let (ns, st) = proj_op_step(move sub, outcome)
             handle_share_op(ctx, slug, ok_words, move ns, st)
         },
         FormState.ViewLinkOp { ctx, slug, sub } => {
-            let (ns, st) = proj_op_step(move sub, status, body)
+            let (ns, st) = proj_op_step(move sub, outcome)
             handle_view_link_op(ctx, slug, move ns, st)
         },
         FormState.DeleteOp { ctx, slug, sub } => {
-            let (ns, st) = proj_op_step(move sub, status, body)
+            let (ns, st) = proj_op_step(move sub, outcome)
             handle_delete_op(ctx, slug, move ns, st)
         },
         FormState.HistRestoreVer { ctx, p, id } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (FormState.Done, step_err(err)),
                 .Ok(rows) => {
                     if rows.len() != 1 { return form_seal(ctx, "/projects/${p.slug}/?tab=history", [Note { level: "error", words: "That version isn't there any more." }], "") }
@@ -375,7 +375,7 @@ pub fn dashboard_post_step(move state: FormState, status: u32, body: [u8]) -> (F
             }
         },
         FormState.HistOp { ctx, slug, what, made_at, sub } => {
-            let (ns, st) = hist_op_step(move sub, status, body)
+            let (ns, st) = hist_op_step(move sub, outcome)
             handle_hist_op(ctx, slug, what, made_at, move ns, st)
         },
     }

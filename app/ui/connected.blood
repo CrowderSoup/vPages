@@ -121,11 +121,11 @@ pub fn connected_page_start(ctx: Ctx) -> (ConnectedState, Step) {
     (ConnectedState.QueryApps { ctx: ctx.clone() }, step_call(linked_apps_query(ctx)))
 }
 
-pub fn connected_page_step(move state: ConnectedState, status: u32, body: [u8]) -> (ConnectedState, Step) {
+pub fn connected_page_step(move state: ConnectedState, outcome: web.worker.Outcome) -> (ConnectedState, Step) {
     match move state {
         ConnectedState.Done => (ConnectedState.Done, step_reply(cf.Response.not_found())),
         ConnectedState.QueryApps { ctx } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (ConnectedState.Done, step_err(err)),
                 .Ok(rows) => {
                     let apps = connected_apps_from_rows(rows)
@@ -135,7 +135,7 @@ pub fn connected_page_step(move state: ConnectedState, status: u32, body: [u8]) 
             }
         },
         ConnectedState.LoadDesk { ctx, apps, sub } => {
-            let (ns, st) = desk_step(move sub, status, body)
+            let (ns, st) = desk_step(move sub, outcome)
             match st {
                 DeskStep.Call { action } => (ConnectedState.LoadDesk { ctx, apps, sub: ns }, step_call(action)),
                 DeskStep.Err { err } => (ConnectedState.Done, step_err(err)),

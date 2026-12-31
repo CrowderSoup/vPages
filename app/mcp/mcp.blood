@@ -162,11 +162,11 @@ priv fn mcp_after_tool(id: str, name: str, end_str: str, move sub: ToolState, st
     }
 }
 
-pub fn mcp_step(move state: McpState, status: u32, body: [u8]) -> (McpState, Step) {
+pub fn mcp_step(move state: McpState, outcome: web.worker.Outcome) -> (McpState, Step) {
     match move state {
         McpState.Done => (McpState.Done, step_reply(cf.Response.not_found())),
         McpState.Auth { ctx, sub } => {
-            let (ns, st) = caller_step(move sub, status, body)
+            let (ns, st) = caller_step(move sub, outcome)
             match st {
                 CallerStep.Call { action } => (McpState.Auth { ctx, sub: ns }, step_call(action)),
                 CallerStep.Err { err } => (McpState.Done, step_err(err)),
@@ -174,7 +174,7 @@ pub fn mcp_step(move state: McpState, status: u32, body: [u8]) -> (McpState, Ste
             }
         },
         McpState.CallTool { id, name, end_str, sub } => {
-            let (ns, st) = call_tool_step(move sub, status, body)
+            let (ns, st) = call_tool_step(move sub, outcome)
             mcp_after_tool(id, name, end_str, move ns, st)
         },
     }

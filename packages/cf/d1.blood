@@ -1,0 +1,116 @@
+/// D1 row/value types and JSON row decoding for `web.worker` v2.
+namespace cf
+
+/// A binding that the Worker doesn't have, or a call that it refused.
+pub struct BindingError {
+    pub binding: str
+    pub reason: str
+}
+
+/// A value bound to a statement, or read from a row.
+@derive(Eq)
+pub enum Value {
+    Null,
+    Int { value: i64 },
+    Real { value: f64 },
+    Text { value: str },
+    Blob { value: Vec<u8> },
+}
+
+/// One result row: its values in column order.
+pub struct Row {
+    pub columns: Vec<str>
+    pub values: Vec<Value>
+}
+
+pub fn Row.of(columns: Vec<str>, values: Vec<Value>) -> Row { Row { columns: columns.clone(), values: values.clone() } }
+
+/// What `run` reports: rows changed, and the last inserted rowid.
+@derive(Copy)
+pub struct D1Run {
+    pub changes: u64 = 0
+    pub last_row_id: i64 = 0
+}
+
+pub struct Statement {
+    pub sql: str
+    pub params: Vec<Value> = []
+}
+
+/// The value in column `name` (`Null` when there is no such column).
+pub fn Row.get(r: Row, name: str) -> Value {
+    for i in 0..r.columns.len() {
+        if r.columns[i] == name && i < r.values.len() { return r.values[i].clone() }
+    }
+    Value.Null
+}
+
+/// Column `name` as text: text as is, numbers in decimal, `""` for null or a blob.
+pub fn Row.text(r: Row, name: str) -> str {
+    match r.get(name) {
+        Value.Text { value } => value,
+        Value.Int { value } => "$value",
+        _ => "",
+    }
+}
+
+/// Column `name` as an integer (0 for null or a non-integer).
+pub fn Row.int(r: Row, name: str) -> i64 {
+    match r.get(name) {
+        Value.Int { value } => value,
+        _ => 0,
+    }
+}
+
+/// Whether column `name` is null (or missing).
+pub fn Row.is_null(r: Row, name: str) -> bool {
+    r.get(name) is Value.Null
+}
+
+pub fn to_d1_value(v: Value) -> web.worker.D1Value {
+    match v {
+        Value.Null => .Null,
+        Value.Int { value } => .Int(value),
+        Value.Real { value } => .Float(value),
+        Value.Text { value } => .Text(value.clone()),
+        Value.Blob { value } => .Blob(value.clone()),
+    }
+}
+
+pub fn to_d1_values(params: Vec<Value>) -> Vec<web.worker.D1Value> {
+    let out: Vec<web.worker.D1Value> = []
+    for v in params { out.push(to_d1_value(v)) }
+    out
+}
+
+/// Decodes D1 `rows_json` (JSON array of row objects from `web.worker.D1Result`) into `Vec<Row>`.
+pub fn decode_rows_json(s: str) -> Vec<Row> fails { std.Malformed } {
+    let parsed = std.json.Value.parse(s) catch { _ => fail std.Malformed { at: 0 } }
+    let .List { items } = parsed else { fail std.Malformed { at: 0 } }
+    let rows: Vec<Row> = []
+    for i in 0..items.len() {
+        let .Object { keys, values } = items[i] else { fail std.Malformed { at: 0 } }
+        let vals: Vec<Value> = []
+        for j in 0..values.len() {
+            match values[j] {
+                .Null => vals.push(Value.Null),
+                .Bool { value } => vals.push(Value.Int { value: if value { 1 } else { 0 } }),
+                .Str { value } => vals.push(Value.Text { value: value.clone() }),
+                .Number { value } => {
+                    if (try std.num.parse_i64(value.text)).ok() is .Some(n) {
+                        vals.push(Value.Int { value: n })
+                    } else if (try std.num.parse_f64(value.text)).ok() is .Some(f) {
+                        vals.push(Value.Real { value: f })
+                    } else {
+                        vals.push(Value.Text { value: value.text.clone() })
+                    }
+                },
+                _ => vals.push(Value.Null),
+            }
+        }
+        let cols: Vec<str> = []
+        for k in 0..keys.len() { cols.push(keys[k].clone()) }
+        rows.push(Row { columns: cols, values: vals })
+    }
+    rows
+}

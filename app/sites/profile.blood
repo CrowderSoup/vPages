@@ -47,7 +47,7 @@ pub struct ProfileChange {
 // --- Reusable sub-machine: update_profile ---
 
 pub enum UpdateProfileStep {
-    Call { action: web.worker.Response },
+    Call { action: web.worker.Step },
     Done,
     Refused { why: str },
     Err { err: cf.BindingError },
@@ -118,11 +118,11 @@ pub fn update_profile_start(ctx: Ctx, ch: ProfileChange) -> (UpdateProfileState,
     prof_after_project(d)
 }
 
-pub fn update_profile_step(move state: UpdateProfileState, status: u32, body: [u8]) -> (UpdateProfileState, UpdateProfileStep) {
+pub fn update_profile_step(move state: UpdateProfileState, outcome: web.worker.Outcome) -> (UpdateProfileState, UpdateProfileStep) {
     match move state {
         UpdateProfileState.Done => (UpdateProfileState.Done, UpdateProfileStep.Done),
         UpdateProfileState.FindProj { d, by_id, raw_ref } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (UpdateProfileState.Done, UpdateProfileStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() != 1 {
@@ -140,7 +140,7 @@ pub fn update_profile_step(move state: UpdateProfileState, status: u32, body: [u
             }
         },
         UpdateProfileState.KeepPic { d, sub } => {
-            let (ns, st) = keep_bytes_step(move sub, status, body)
+            let (ns, st) = keep_bytes_step(move sub, outcome)
             match st {
                 KeepBytesStep.Call { action } => (UpdateProfileState.KeepPic { d, sub: ns }, UpdateProfileStep.Call { action }),
                 KeepBytesStep.Err { err } => (UpdateProfileState.Done, UpdateProfileStep.Err { err }),
@@ -152,7 +152,7 @@ pub fn update_profile_step(move state: UpdateProfileState, status: u32, body: [u
             }
         },
         UpdateProfileState.ReadBefore { d } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (UpdateProfileState.Done, UpdateProfileStep.Err { err }),
                 .Ok(rows) => {
                     d.before = rows[0].text("project")
@@ -163,7 +163,7 @@ pub fn update_profile_step(move state: UpdateProfileState, status: u32, body: [u
             }
         },
         UpdateProfileState.UpdatePerson { d } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (UpdateProfileState.Done, UpdateProfileStep.Err { err }),
                 .Ok(done) => {
                     if done.len() != 1 {
@@ -177,7 +177,7 @@ pub fn update_profile_step(move state: UpdateProfileState, status: u32, body: [u
             }
         },
         UpdateProfileState.TouchPreviews => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (UpdateProfileState.Done, UpdateProfileStep.Err { err }),
                 .Ok(_) => (UpdateProfileState.Done, UpdateProfileStep.Done),
             }

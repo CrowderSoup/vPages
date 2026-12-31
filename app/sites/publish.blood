@@ -125,7 +125,7 @@ priv fn read_item(v: std.json.Value) -> Incoming fails { Refused } {
     Incoming { entry, data }
 }
 
-pub fn files_of_query(version: i64) -> web.worker.Response {
+pub fn files_of_query(version: i64) -> web.worker.Step {
     cf.d1_query(1u32, "DB", "SELECT path, key, size, sha256, type FROM version_files WHERE version = ? ORDER BY path", [int(version)])
 }
 
@@ -137,11 +137,11 @@ pub fn files_of_rows(rows: Vec<cf.Row>) -> Vec<Entry> {
     out
 }
 
-pub fn stored_query(who: Person) -> web.worker.Response {
+pub fn stored_query(who: Person) -> web.worker.Step {
     cf.d1_query(1u32, "DB", "SELECT $STORED AS n", [int(who.id), int(0), int(0)])
 }
 
-pub fn switch_to_query(c: Ctx, p: Project, version: i64, count: u64, title: Option<str>, slug: Option<str>) -> web.worker.Response {
+pub fn switch_to_query(c: Ctx, p: Project, version: i64, count: u64, title: Option<str>, slug: Option<str>) -> web.worker.Step {
     cf.d1_query(1u32, "DB", "UPDATE OR IGNORE projects SET current = ?2, updated_at = ?5, preview_due_at = ?5 + $PREVIEW_WAIT, title = COALESCE(?8, title), slug = COALESCE(?7, slug) WHERE id = ?6 AND person = ?1 AND current = ?3 AND $WHOLE AND $STORED <= $MAX_PERSON AND (?7 IS NULL OR (NOT EXISTS (SELECT 1 FROM projects x WHERE x.person = ?1 AND x.slug = ?7 AND x.id != ?6) AND NOT EXISTS (SELECT 1 FROM aliases a WHERE a.person = ?1 AND a.slug = ?7 AND a.project != ?6))) RETURNING id",
         [int(c.person.id), int(version), int(p.current), int(count.to_i64()), int(c.now), text(p.id), maybe(slug), maybe(title)])
 }
@@ -149,7 +149,7 @@ pub fn switch_to_query(c: Ctx, p: Project, version: i64, count: u64, title: Opti
 // --- Reusable sub-machine: keep_bytes ---
 
 pub enum KeepBytesStep {
-    Call { action: web.worker.Response },
+    Call { action: web.worker.Step },
     Done { keys: Vec<str> },
     Err { err: cf.BindingError },
 }
@@ -171,10 +171,10 @@ pub fn keep_bytes_start(ctx: Ctx, folder: str, bodies: Vec<Body>) -> (KeepBytesS
     (KeepBytesState.Rand { ctx: ctx.clone(), folder: folder.clone(), bodies: bodies.clone(), keys: [] }, KeepBytesStep.Call { action: cf.crypto_random(1u32, 16) })
 }
 
-pub fn keep_bytes_step(move state: KeepBytesState, status: u32, body: [u8]) -> (KeepBytesState, KeepBytesStep) {
+pub fn keep_bytes_step(move state: KeepBytesState, outcome: web.worker.Outcome) -> (KeepBytesState, KeepBytesStep) {
     match move state {
         KeepBytesState.Rand { ctx, folder, bodies, keys } => {
-            match cf.parse_bytes("crypto", status, body) {
+            match cf.parse_bytes("crypto", outcome) {
                 .Err(err) => (KeepBytesState.PutAll { keys: [] }, KeepBytesStep.Err { err }),
                 .Ok(b) => {
                     let count = b.len() / 16
@@ -194,7 +194,7 @@ pub fn keep_bytes_step(move state: KeepBytesState, status: u32, body: [u8]) -> (
         },
         KeepBytesState.InsertObjects { ctx, bodies, keys } => {
             let _ = ctx
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (KeepBytesState.PutAll { keys: [] }, KeepBytesStep.Err { err }),
                 .Ok(_) => {
                     let items: Vec<cf.R2Item> = []
@@ -206,7 +206,7 @@ pub fn keep_bytes_step(move state: KeepBytesState, status: u32, body: [u8]) -> (
             }
         },
         KeepBytesState.PutAll { keys } => {
-            match cf.parse_ok("FILES", status, body) {
+            match cf.parse_ok("FILES", outcome) {
                 .Err(err) => (KeepBytesState.PutAll { keys: [] }, KeepBytesStep.Err { err }),
                 .Ok(_) => (KeepBytesState.PutAll { keys: keys.clone() }, KeepBytesStep.Done { keys }),
             }
@@ -217,7 +217,7 @@ pub fn keep_bytes_step(move state: KeepBytesState, status: u32, body: [u8]) -> (
 // --- Reusable sub-machine: write_version ---
 
 pub enum WriteVersionStep {
-    Call { action: web.worker.Response },
+    Call { action: web.worker.Step },
     Done { version_id: i64 },
     Err { err: cf.BindingError },
 }
@@ -227,7 +227,7 @@ pub enum WriteVersionState {
     InsertFiles { version_id: i64 },
 }
 
-pub fn write_version_start(c: Ctx, project: str, by: Origin, before: Vec<Entry>, files: Vec<Entry>) -> (WriteVersionState, web.worker.Response) {
+pub fn write_version_start(c: Ctx, project: str, by: Origin, before: Vec<Entry>, files: Vec<Entry>) -> (WriteVersionState, web.worker.Step) {
     let ch = changes_between(before, files)
     let o = Obj.new()
     o.raw("added", json_texts(ch.added))
@@ -244,10 +244,10 @@ pub fn write_version_start(c: Ctx, project: str, by: Origin, before: Vec<Entry>,
     (WriteVersionState.InsertVersion { files_json: json_list(list) }, q)
 }
 
-pub fn write_version_step(move state: WriteVersionState, status: u32, body: [u8]) -> (WriteVersionState, WriteVersionStep) {
+pub fn write_version_step(move state: WriteVersionState, outcome: web.worker.Outcome) -> (WriteVersionState, WriteVersionStep) {
     match move state {
         WriteVersionState.InsertVersion { files_json } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (WriteVersionState.InsertFiles { version_id: 0 }, WriteVersionStep.Err { err }),
                 .Ok(made) => {
                     let id = made[0].int("id")
@@ -257,7 +257,7 @@ pub fn write_version_step(move state: WriteVersionState, status: u32, body: [u8]
             }
         },
         WriteVersionState.InsertFiles { version_id } => {
-            match cf.parse_run("DB", status, body) {
+            match cf.parse_run("DB", outcome) {
                 .Err(err) => (WriteVersionState.InsertFiles { version_id }, WriteVersionStep.Err { err }),
                 .Ok(_) => (WriteVersionState.InsertFiles { version_id }, WriteVersionStep.Done { version_id }),
             }
@@ -268,7 +268,7 @@ pub fn write_version_step(move state: WriteVersionState, status: u32, body: [u8]
 // --- Reusable sub-machine: why_not ---
 
 pub enum WhyNotStep {
-    Call { action: web.worker.Response },
+    Call { action: web.worker.Step },
     Retry,
     Refused { why: str },
     Err { err: cf.BindingError },
@@ -281,15 +281,15 @@ pub enum WhyNotState {
     Pending { sub: TidyPendingState, used_path: str, full_n: i64, full_have: i64, file_count: i64 },
 }
 
-pub fn why_not_start(ctx: Ctx, version: i64, base: i64, file_count: i64) -> (WhyNotState, web.worker.Response) {
+pub fn why_not_start(ctx: Ctx, version: i64, base: i64, file_count: i64) -> (WhyNotState, web.worker.Step) {
     let q = cf.d1_query(1u32, "DB", "SELECT f.path FROM version_files f LEFT JOIN uploads u ON u.id = f.upload AND u.person = ?1 AND u.key = f.key AND u.consumed_at = 0 AND u.expires_at > ?3 WHERE f.version = ?2 AND f.upload IS NOT NULL AND u.id IS NULL ORDER BY f.path LIMIT 1", [int(ctx.person.id), int(version), int(ctx.now)])
     (WhyNotState.CheckUsed { ctx: ctx.clone(), version, base, file_count }, q)
 }
 
-pub fn why_not_step(move state: WhyNotState, status: u32, body: [u8]) -> (WhyNotState, WhyNotStep) {
+pub fn why_not_step(move state: WhyNotState, outcome: web.worker.Outcome) -> (WhyNotState, WhyNotStep) {
     match move state {
         WhyNotState.CheckUsed { ctx, version, base, file_count } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (WhyNotState.DeleteDraft { version, used_path: "", full_n: 0, full_have: 0, file_count }, WhyNotStep.Err { err }),
                 .Ok(used) => {
                     let used_path = if used.len() > 0 { used[0].text("path") } else { "" }
@@ -300,7 +300,7 @@ pub fn why_not_step(move state: WhyNotState, status: u32, body: [u8]) -> (WhyNot
         },
         WhyNotState.CheckFull { ctx, version, file_count, used_path } => {
             let _ = ctx
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (WhyNotState.DeleteDraft { version, used_path, full_n: 0, full_have: 0, file_count }, WhyNotStep.Err { err }),
                 .Ok(rows) => {
                     let full_n = rows[0].int("n")
@@ -315,7 +315,7 @@ pub fn why_not_step(move state: WhyNotState, status: u32, body: [u8]) -> (WhyNot
         },
         WhyNotState.DeleteDraft { version, used_path, full_n, full_have, file_count } => {
             let _ = version
-            match cf.parse_ok("DB", status, body) {
+            match cf.parse_ok("DB", outcome) {
                 .Err(err) => (WhyNotState.DeleteDraft { version: 0, used_path, full_n, full_have, file_count }, WhyNotStep.Err { err }),
                 .Ok(_) => {
                     let (sub, act) = tidy_pending_start()
@@ -324,7 +324,7 @@ pub fn why_not_step(move state: WhyNotState, status: u32, body: [u8]) -> (WhyNot
             }
         },
         WhyNotState.Pending { sub, used_path, full_n, full_have, file_count } => {
-            let (ns, res) = tidy_pending_step(move sub, status, body)
+            let (ns, res) = tidy_pending_step(move sub, outcome)
             match res {
                 TidyPendingStep.Call { action } => (WhyNotState.Pending { sub: ns, used_path, full_n, full_have, file_count }, WhyNotStep.Call { action }),
                 TidyPendingStep.Err { err } => (WhyNotState.Pending { sub: ns, used_path, full_n, full_have, file_count }, WhyNotStep.Err { err }),
@@ -342,7 +342,7 @@ pub fn why_not_step(move state: WhyNotState, status: u32, body: [u8]) -> (WhyNot
 // --- Reusable sub-machine: publish ---
 
 pub enum PublishStep {
-    Call { action: web.worker.Response },
+    Call { action: web.worker.Step },
     Done { res: Published },
     Refused { why: str },
     Err { err: cf.BindingError },
@@ -484,11 +484,11 @@ priv fn pub_refind(d_in: PubData) -> (PublishState, PublishStep) {
     (PublishState.Refind { d, by_id }, PublishStep.Call { action: q })
 }
 
-pub fn publish_step(move state: PublishState, status: u32, body: [u8]) -> (PublishState, PublishStep) {
+pub fn publish_step(move state: PublishState, outcome: web.worker.Outcome) -> (PublishState, PublishStep) {
     match move state {
         PublishState.Done => (PublishState.Done, PublishStep.Refused { why: BUSY }),
         PublishState.FindInit { d, by_id } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (PublishState.Done, PublishStep.Err { err }),
                 .Ok(rows) => {
                     if by_id && rows.len() != 1 { return (PublishState.Done, PublishStep.Refused { why: "No project with that id." }) }
@@ -527,7 +527,7 @@ pub fn publish_step(move state: PublishState, status: u32, body: [u8]) -> (Publi
             }
         },
         PublishState.LookupUploads { d } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (PublishState.Done, PublishStep.Err { err }),
                 .Ok(rows) => {
                     let known: Map<str, cf.Row> = Map.new()
@@ -546,7 +546,7 @@ pub fn publish_step(move state: PublishState, status: u32, body: [u8]) -> (Publi
             }
         },
         PublishState.RandProject { d } => {
-            match cf.parse_bytes("crypto", status, body) {
+            match cf.parse_bytes("crypto", outcome) {
                 .Err(err) => (PublishState.Done, PublishStep.Err { err }),
                 .Ok(b) => {
                     d.new_project = uuid_from_bytes(b)
@@ -555,7 +555,7 @@ pub fn publish_step(move state: PublishState, status: u32, body: [u8]) -> (Publi
             }
         },
         PublishState.LoadBefore { d } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (PublishState.Done, PublishStep.Err { err }),
                 .Ok(rows) => {
                     let before = files_of_rows(rows)
@@ -566,7 +566,7 @@ pub fn publish_step(move state: PublishState, status: u32, body: [u8]) -> (Publi
             }
         },
         PublishState.CheckFree { d } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (PublishState.Done, PublishStep.Err { err }),
                 .Ok(rows) => {
                     let s = d.to ?? ""
@@ -577,7 +577,7 @@ pub fn publish_step(move state: PublishState, status: u32, body: [u8]) -> (Publi
             }
         },
         PublishState.Keep { d, sub } => {
-            let (ns, st) = keep_bytes_step(move sub, status, body)
+            let (ns, st) = keep_bytes_step(move sub, outcome)
             match st {
                 KeepBytesStep.Call { action } => (PublishState.Keep { d, sub: ns }, PublishStep.Call { action }),
                 KeepBytesStep.Err { err } => (PublishState.Done, PublishStep.Err { err }),
@@ -589,7 +589,7 @@ pub fn publish_step(move state: PublishState, status: u32, body: [u8]) -> (Publi
             }
         },
         PublishState.WriteVer { d, sub } => {
-            let (ns, st) = write_version_step(move sub, status, body)
+            let (ns, st) = write_version_step(move sub, outcome)
             match st {
                 WriteVersionStep.Call { action } => (PublishState.WriteVer { d, sub: ns }, PublishStep.Call { action }),
                 WriteVersionStep.Err { err } => (PublishState.Done, PublishStep.Err { err }),
@@ -606,7 +606,7 @@ pub fn publish_step(move state: PublishState, status: u32, body: [u8]) -> (Publi
             }
         },
         PublishState.Switch { d } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (PublishState.Done, PublishStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() == 1 {
@@ -620,7 +620,7 @@ pub fn publish_step(move state: PublishState, status: u32, body: [u8]) -> (Publi
             }
         },
         PublishState.MakeProj { d } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (PublishState.Done, PublishStep.Err { err }),
                 .Ok(rows) => {
                     if rows.len() == 1 {
@@ -632,7 +632,7 @@ pub fn publish_step(move state: PublishState, status: u32, body: [u8]) -> (Publi
             }
         },
         PublishState.WhyNot { d, sub } => {
-            let (ns, st) = why_not_step(move sub, status, body)
+            let (ns, st) = why_not_step(move sub, outcome)
             match st {
                 WhyNotStep.Call { action } => (PublishState.WhyNot { d, sub: ns }, PublishStep.Call { action }),
                 WhyNotStep.Err { err } => (PublishState.Done, PublishStep.Err { err }),
@@ -641,7 +641,7 @@ pub fn publish_step(move state: PublishState, status: u32, body: [u8]) -> (Publi
             }
         },
         PublishState.Refind { d, by_id } => {
-            match cf.parse_rows("DB", status, body) {
+            match cf.parse_rows("DB", outcome) {
                 .Err(err) => (PublishState.Done, PublishStep.Err { err }),
                 .Ok(rows) => {
                     if by_id && rows.len() != 1 { return (PublishState.Done, PublishStep.Refused { why: "No project with that id." }) }

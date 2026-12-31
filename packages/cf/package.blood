@@ -1,0 +1,7 @@
+/// cf: local Cloudflare adapter over upstream blood-web's `web.worker` v2 (BWW2).
+Package {
+    name: "cf"
+    deps: [
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "35f0f90ccf02c1cb8af679c9c0a38637caad9256", path: "pkg/web" } }
+    ]
+}

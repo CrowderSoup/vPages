@@ -3,7 +3,6 @@
 namespace vpages
 
 pub enum RouteState {
-    Init { req: cf.Request },
     Done,
     Open { sub: OpenState },
     Serve { sub: ServeState },
@@ -26,14 +25,14 @@ pub enum RouteState {
 
 pub struct Machine {
     pub state: RouteState
-    pub pending_out: Vec<u8> = []
 }
 
-pub fn start_request(req: cf.Request) -> Machine {
-    Machine { state: RouteState.Init { req: req.clone() }, pending_out: [] }
+pub fn start_request(req: cf.Request) -> (Machine, web.worker.Step) {
+    let (sub, act) = open_start(req)
+    (Machine { state: RouteState.Open { sub } }, act)
 }
 
-priv fn finish_step(mut m: Machine, next: RouteState, st: Step) -> web.worker.Response {
+priv fn finish_step(mut m: Machine, next: RouteState, st: Step) -> web.worker.Step {
     match st {
         Step.Call { action } => { m.state = next.clone(); action.clone() },
         Step.Reply { res } => { m.state = RouteState.Done; res.action() },
@@ -41,7 +40,7 @@ priv fn finish_step(mut m: Machine, next: RouteState, st: Step) -> web.worker.Re
     }
 }
 
-priv fn dispatch(mut m: Machine, c: Ctx) -> web.worker.Response {
+priv fn dispatch(mut m: Machine, c: Ctx) -> web.worker.Step {
     if c.handle.len() > 0 {
         let (sub, st) = person_host_start(c)
         return finish_step(mut m, RouteState.Serve { sub }, st)
@@ -118,18 +117,12 @@ priv fn dispatch(mut m: Machine, c: Ctx) -> web.worker.Response {
     missing_page(c).action()
 }
 
-pub fn step_request(mut m: Machine, req_id: u32, status: u32, body: [u8]) -> web.worker.Response {
-    let _ = req_id
+pub fn step_request(mut m: Machine, outcome: web.worker.Outcome) -> web.worker.Step {
     let st = std.mem.replace(mut m.state, RouteState.Done)
     match move st {
-        RouteState.Init { req } => {
-            let (sub, act) = open_start(req)
-            m.state = RouteState.Open { sub }
-            act
-        },
         RouteState.Done => cf.Response.text(500, "machine already done\n").action(),
         RouteState.Open { sub } => {
-            let (ns, res) = open_step(move sub, status, body)
+            let (ns, res) = open_step(move sub, outcome)
             match res {
                 OpenStep.Call { action } => { m.state = RouteState.Open { sub: ns }; action.clone() },
                 OpenStep.Reply { res } => { m.state = RouteState.Done; res.action() },
@@ -137,21 +130,21 @@ pub fn step_request(mut m: Machine, req_id: u32, status: u32, body: [u8]) -> web
                 OpenStep.Ready { ctx } => dispatch(mut m, ctx),
             }
         },
-        RouteState.Serve { sub } => { let (ns, r) = serve_step(move sub, status, body); finish_step(mut m, RouteState.Serve { sub: ns }, r) },
-        RouteState.View { sub } => { let (ns, r) = count_view_step(move sub, status, body); finish_step(mut m, RouteState.View { sub: ns }, r) },
-        RouteState.Tidy { sub } => { let (ns, r) = tidy_step(move sub, status, body); finish_step(mut m, RouteState.Tidy { sub: ns }, r) },
-        RouteState.Mail { sub } => { let (ns, r) = mail_step(move sub, status, body); finish_step(mut m, RouteState.Mail { sub: ns }, r) },
-        RouteState.Preview { sub } => { let (ns, r) = preview_route_step(move sub, status, body); finish_step(mut m, RouteState.Preview { sub: ns }, r) },
-        RouteState.Upload { sub } => { let (ns, r) = upload_route_step(move sub, status, body); finish_step(mut m, RouteState.Upload { sub: ns }, r) },
-        RouteState.Dev { sub } => { let (ns, r) = dev_step(move sub, status, body); finish_step(mut m, RouteState.Dev { sub: ns }, r) },
-        RouteState.Mcp { sub } => { let (ns, r) = mcp_step(move sub, status, body); finish_step(mut m, RouteState.Mcp { sub: ns }, r) },
-        RouteState.OAuth { sub } => { let (ns, r) = oauth_step(move sub, status, body); finish_step(mut m, RouteState.OAuth { sub: ns }, r) },
-        RouteState.Form { sub } => { let (ns, r) = dashboard_post_step(move sub, status, body); finish_step(mut m, RouteState.Form { sub: ns }, r) },
-        RouteState.Pages { sub } => { let (ns, r) = pages_step(move sub, status, body); finish_step(mut m, RouteState.Pages { sub: ns }, r) },
-        RouteState.Signin { sub } => { let (ns, r) = signin_step(move sub, status, body); finish_step(mut m, RouteState.Signin { sub: ns }, r) },
-        RouteState.Waitlist { sub } => { let (ns, r) = waitlist_step(move sub, status, body); finish_step(mut m, RouteState.Waitlist { sub: ns }, r) },
-        RouteState.Connected { sub } => { let (ns, r) = connected_page_step(move sub, status, body); finish_step(mut m, RouteState.Connected { sub: ns }, r) },
-        RouteState.Stats { sub } => { let (ns, r) = stats_page_step(move sub, status, body); finish_step(mut m, RouteState.Stats { sub: ns }, r) },
-        RouteState.Project { sub } => { let (ns, r) = project_get_step(move sub, status, body); finish_step(mut m, RouteState.Project { sub: ns }, r) },
+        RouteState.Serve { sub } => { let (ns, r) = serve_step(move sub, outcome); finish_step(mut m, RouteState.Serve { sub: ns }, r) },
+        RouteState.View { sub } => { let (ns, r) = count_view_step(move sub, outcome); finish_step(mut m, RouteState.View { sub: ns }, r) },
+        RouteState.Tidy { sub } => { let (ns, r) = tidy_step(move sub, outcome); finish_step(mut m, RouteState.Tidy { sub: ns }, r) },
+        RouteState.Mail { sub } => { let (ns, r) = mail_step(move sub, outcome); finish_step(mut m, RouteState.Mail { sub: ns }, r) },
+        RouteState.Preview { sub } => { let (ns, r) = preview_route_step(move sub, outcome); finish_step(mut m, RouteState.Preview { sub: ns }, r) },
+        RouteState.Upload { sub } => { let (ns, r) = upload_route_step(move sub, outcome); finish_step(mut m, RouteState.Upload { sub: ns }, r) },
+        RouteState.Dev { sub } => { let (ns, r) = dev_step(move sub, outcome); finish_step(mut m, RouteState.Dev { sub: ns }, r) },
+        RouteState.Mcp { sub } => { let (ns, r) = mcp_step(move sub, outcome); finish_step(mut m, RouteState.Mcp { sub: ns }, r) },
+        RouteState.OAuth { sub } => { let (ns, r) = oauth_step(move sub, outcome); finish_step(mut m, RouteState.OAuth { sub: ns }, r) },
+        RouteState.Form { sub } => { let (ns, r) = dashboard_post_step(move sub, outcome); finish_step(mut m, RouteState.Form { sub: ns }, r) },
+        RouteState.Pages { sub } => { let (ns, r) = pages_step(move sub, outcome); finish_step(mut m, RouteState.Pages { sub: ns }, r) },
+        RouteState.Signin { sub } => { let (ns, r) = signin_step(move sub, outcome); finish_step(mut m, RouteState.Signin { sub: ns }, r) },
+        RouteState.Waitlist { sub } => { let (ns, r) = waitlist_step(move sub, outcome); finish_step(mut m, RouteState.Waitlist { sub: ns }, r) },
+        RouteState.Connected { sub } => { let (ns, r) = connected_page_step(move sub, outcome); finish_step(mut m, RouteState.Connected { sub: ns }, r) },
+        RouteState.Stats { sub } => { let (ns, r) = stats_page_step(move sub, outcome); finish_step(mut m, RouteState.Stats { sub: ns }, r) },
+        RouteState.Project { sub } => { let (ns, r) = project_get_step(move sub, outcome); finish_step(mut m, RouteState.Project { sub: ns }, r) },
     }
 }

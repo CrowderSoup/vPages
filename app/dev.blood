@@ -116,11 +116,11 @@ priv fn dev_hist(pair: (HistoryOpState, HistoryOpStep), kind: str) -> (DevState,
     }
 }
 
-pub fn dev_step(move state: DevState, status: u32, body: [u8]) -> (DevState, Step) {
+pub fn dev_step(move state: DevState, outcome: web.worker.Outcome) -> (DevState, Step) {
     match move state {
         DevState.Done => (DevState.Done, step_reply(cf.Response.not_found())),
         DevState.VarDev { ctx } => {
-            if !is_dev(parse_var(status, body), ctx.origin) || ctx.req.method != "POST" {
+            if !is_dev(parse_var(outcome), ctx.origin) || ctx.req.method != "POST" {
                 return (DevState.Done, step_reply(missing_page(ctx)))
             }
             if check_own_form(ctx) is .Some(res) { return (DevState.Done, step_reply(res)) }
@@ -135,7 +135,7 @@ pub fn dev_step(move state: DevState, status: u32, body: [u8]) -> (DevState, Ste
             dev_start_act(ctx, v)
         },
         DevState.InPerson { ctx, sub } => {
-            let (ns, st) = person_for_step(move sub, status, body)
+            let (ns, st) = person_for_step(move sub, outcome)
             match st {
                 PersonForStep.Call { action } => (DevState.InPerson { ctx, sub: ns }, step_call(action)),
                 PersonForStep.Err { err } => (DevState.Done, step_err(err)),
@@ -148,7 +148,7 @@ pub fn dev_step(move state: DevState, status: u32, body: [u8]) -> (DevState, Ste
             }
         },
         DevState.InSession { sub } => {
-            let (ns, st) = begin_session_step(move sub, status, body)
+            let (ns, st) = begin_session_step(move sub, outcome)
             match st {
                 BeginSessionStep.Call { action } => (DevState.InSession { sub: ns }, step_call(action)),
                 BeginSessionStep.Err { err } => (DevState.Done, step_err(err)),
@@ -156,7 +156,7 @@ pub fn dev_step(move state: DevState, status: u32, body: [u8]) -> (DevState, Ste
             }
         },
         DevState.DoPublish { sub } => {
-            let (ns, st) = publish_step(move sub, status, body)
+            let (ns, st) = publish_step(move sub, outcome)
             match st {
                 PublishStep.Call { action } => (DevState.DoPublish { sub: ns }, step_call(action)),
                 PublishStep.Err { err } => (DevState.Done, step_err(err)),
@@ -165,7 +165,7 @@ pub fn dev_step(move state: DevState, status: u32, body: [u8]) -> (DevState, Ste
             }
         },
         DevState.DoUpload { sub } => {
-            let (ns, st) = create_upload_step(move sub, status, body)
+            let (ns, st) = create_upload_step(move sub, outcome)
             match st {
                 CreateUploadStep.Call { action } => (DevState.DoUpload { sub: ns }, step_call(action)),
                 CreateUploadStep.Err { err } => (DevState.Done, step_err(err)),
@@ -173,10 +173,10 @@ pub fn dev_step(move state: DevState, status: u32, body: [u8]) -> (DevState, Ste
                 CreateUploadStep.Done { obj } => (DevState.Done, step_reply(dev_ok(obj.done()))),
             }
         },
-        DevState.DoProj { sub, kind } => dev_proj(proj_op_step(move sub, status, body), kind),
-        DevState.DoHist { sub, kind } => dev_hist(hist_op_step(move sub, status, body), kind),
+        DevState.DoProj { sub, kind } => dev_proj(proj_op_step(move sub, outcome), kind),
+        DevState.DoHist { sub, kind } => dev_hist(hist_op_step(move sub, outcome), kind),
         DevState.DoProfile { sub } => {
-            let (ns, st) = update_profile_step(move sub, status, body)
+            let (ns, st) = update_profile_step(move sub, outcome)
             match st {
                 UpdateProfileStep.Call { action } => (DevState.DoProfile { sub: ns }, step_call(action)),
                 UpdateProfileStep.Err { err } => (DevState.Done, step_err(err)),

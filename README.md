@@ -1,6 +1,6 @@
 # vPages
 
-One Cloudflare Worker written in Blood (`0.0.28`) with zero-import step-based [blood-web](https://github.com/CrowderSoup/blood-web), a D1 database, and a private R2 bucket.
+One Cloudflare Worker written in Blood (`0.0.28`) with zero-import step-based [blood-web](https://github.com/anomalyco/blood-web), a D1 database, and a private R2 bucket.
 
 It has publishing, versions, serving, private pages, uploads, sign-in, pictures of pages, the dashboard with History, stats and the waitlist, and MCP with its own OAuth server.
 
@@ -73,18 +73,15 @@ Browser Run is billed by the time browsers are open, and needs no setting beside
 ## Where things are
 
 - `worker.js`: sends files from R2, takes uploads, serves `static/`, counts views and sends email after the answer, the timer
-- `app/app.blood`: top-level `Machine` and routing to per-domain state machines; `step.blood`: step-machine helpers; `sha256.blood`: pure-Blood SHA-256 and HMAC-SHA-256; `context.blood`: whose address it is and who is signed in
-- `publish.blood`, `history.blood`, `projects.blood`, `uploads.blood`, `profile.blood`: what the dashboard and MCP call
-- `serve.blood`: people's addresses, private pages, older versions, downloads
-- `mcp.blood`: the protocol; `mcp_tools.blood`: the tools and their descriptions
-- `oauth.blood`: registering, codes and tokens; `oauth_consent.blood`: the question, and connected apps
-- `stats_read.blood`: reading views and visits back
-- `previews.js`: takes the pictures; `previews.blood`: when, and whose they are
-- `signin.blood`, `tokens.blood`, `stats.blood`, `tidy.blood`
-- `shell.blood`: the frame around a page, its policy, and what was just done; `frame.blood`: its markup
-- `pages.blood`, `project_pages.blood`, `history_pages.blood`, `landing.blood`, `connected.blood`: the pages; `forms.blood`: what their forms do
-- `stats_data.blood`, `stats_pages.blood`, `charts.blood`; `waitlist.blood`, `mail.blood`
-- `dev.blood`: the doors for developing
+- `app/`: entry (`app.blood`), request context (`context.blood`), step helpers (`step.blood`), and dev routes (`dev.blood`)
+  - `app/core/`: pure helpers (`util.blood`, `sha256.blood`, `tokens.blood`, `content.blood`, `names.blood`, `words.blood`) and unit tests
+  - `app/auth/`: sign-in (`signin.blood`), OAuth (`oauth.blood`, `oauth_consent.blood`), and `waitlist.blood`
+  - `app/sites/`: `projects.blood`, `publish.blood`, `history.blood`, `serve.blood`, `uploads.blood`, `profile.blood`
+  - `app/mcp/`: MCP protocol (`mcp.blood`) and tools (`mcp_tools.blood`)
+  - `app/stats/`: view counting (`stats.blood`), queries (`stats_data.blood`, `stats_read.blood`), `charts.blood`, `stats_pages.blood`
+  - `app/ui/`: `shell.blood`, `frame.blood`, `landing.blood`, `pages.blood`, `project_pages.blood`, `history_pages.blood`, `connected.blood`, `forms.blood`
+  - `app/jobs/`: background jobs (`tidy.blood`, `mail.blood`, `previews.blood`) alongside `previews.js`
 - `dev/`: the Miniflare runner (`serve.mjs`), checks, and their stand-ins (`oidc.py`, `chrome.mjs`, `fake_web.js` and others)
 - `static/`: the vSuite theme, scripts and pictures. `tools/static.mjs` puts them in the Worker, which serves them only at the dashboard's address, so that they never hide a file of someone's
-- `packages/worker`: the zero-import `blood-web` Worker entry (`bw_http_start`/`resume`/`flush`/`close`) boxing `vpages.Machine`
+- `packages/cf`: thin Cloudflare Workers adapter over upstream `blood-web`'s `web.worker` v2 (`BWW2`) protocol
+- `packages/worker`: the zero-import `blood-web` Worker entry (`bw_worker_call`) running `vpages.Machine`
